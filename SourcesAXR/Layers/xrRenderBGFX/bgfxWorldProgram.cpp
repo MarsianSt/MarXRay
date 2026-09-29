@@ -20,6 +20,7 @@
 static bgfx_program_handle_t s_worldProgram = BGFX_INVALID_HANDLE;
 static bgfx_program_handle_t s_worldDecalProgram = BGFX_INVALID_HANDLE;
 static bgfx_program_handle_t s_worldTerrainProgram = BGFX_INVALID_HANDLE;
+static bgfx_program_handle_t s_worldDistortProgram = BGFX_INVALID_HANDLE;
 static bgfx_program_handle_t s_skinProgram[4] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
 						  BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
 
@@ -98,6 +99,33 @@ bgfx_program_handle_t bgfxWorldTerrainProgramGet()
     if (s_valid(s_worldTerrainProgram))
         LogInfo("[BGFX] World terrain program created: %u", s_worldTerrainProgram.idx);
     return s_worldTerrainProgram;
+}
+
+// Distortion models. r3/models_xdistort.s l_special declares
+// shader:begin ("model_distort","particle_distort"), so the vertex stage is the
+// model's own and the pixel stage is the distortion one the particles use too.
+// The pixel stage is a second file rather than the shared particle_distort_ps.sc
+// only because of the port's shader linker: model_distort.vs publishes no fog
+// varying and particle_fwd_vs.sc does, and bgfx_create_program refuses a pair
+// whose varying sets differ. Both files hold the same arithmetic as
+// r3/particle_distort.ps and neither reads fog, so the mask is identical to the
+// reference on both paths.
+//
+// The pair writes one SV_Target: the mask, not a surface. r__dsgraph_build.cpp:69-78
+// never lets a bDistort visual reach the normal G-buffer walk; it goes to
+// mapDistort and is drawn by r_dsgraph_render_distort into rt_Generic_1
+// (r4_rendertarget_phase_combine.cpp:411-437).
+bgfx_program_handle_t bgfxWorldDistortProgramGet()
+{
+    if (s_valid(s_worldDistortProgram))
+        return s_worldDistortProgram;
+
+    ShaderBlob vs = CompileStage("model_distort_vs.sc", 'v');
+    ShaderBlob ps = CompileStage("model_distort_ps.sc", 'f');
+    s_worldDistortProgram = BuildProgram(vs, ps);
+    if (s_valid(s_worldDistortProgram))
+        LogInfo("[BGFX] World distort program created: %u", s_worldDistortProgram.idx);
+    return s_worldDistortProgram;
 }
 
 // Skinned models (vertHW_1W..4W, SkeletonX._Load_hw) index their bones through
