@@ -25,6 +25,17 @@ typedef IDirect3DBaseTexture9		ID3DBaseTexture;
 typedef ID3DVertexBuffer	ID3DVertexBuffer;
 typedef ID3DIndexBuffer		ID3DIndexBuffer;
 
+// ---- fixed-function light types (d3d9types.h _D3DLIGHTTYPE, values 1:1) ----
+// Read by Light_DB.cpp out of "$level$/build.lights", so the values are
+// load-bearing against the baked level format, not just names.
+enum _D3DLIGHTTYPE : unsigned int
+{
+	D3DLIGHT_POINT			= 1,
+	D3DLIGHT_SPOT			= 2,
+	D3DLIGHT_DIRECTIONAL	= 3,
+	D3DLIGHT_FORCE_DWORD	= 0x7fffffff
+};
+
 #endif // !__d3d11_h__
 
 #endif	//	xrD3DDefs_included

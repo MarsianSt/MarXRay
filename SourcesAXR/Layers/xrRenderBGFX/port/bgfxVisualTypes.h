@@ -316,6 +316,7 @@ class IDirect3DSurface9      { public: u32 dummy; ULONG AddRef(){return 1;} ULON
 class IDirect3DTexture9      { public: u32 dummy; ULONG AddRef(){return 1;} ULONG Release(){return 0;} };
 class IDirect3DVolumeTexture9{ public: u32 dummy; ULONG AddRef(){return 1;} ULONG Release(){return 0;} };
 class IDirect3DBaseTexture9  { public: u32 dummy; ULONG AddRef(){return 1;} ULONG Release(){return 0;} };
+typedef IDirect3DBaseTexture9 ID3DBaseTexture;	// dx11 name (SH_Texture.h uses it unguarded)
 class ID3DRenderTargetView   { public: u32 dummy; ULONG AddRef(){return 1;} ULONG Release(){return 0;} };
 class ID3DDepthStencilView   { public: u32 dummy; ULONG AddRef(){return 1;} ULONG Release(){return 0;} };
 class ID3DQuery              { public: u32 dummy; ULONG AddRef(){return 1;} ULONG Release(){return 0;} };
