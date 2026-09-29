@@ -503,6 +503,19 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kReservedVolumetricView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kReservedVolumetricView);
 
+    // Screen-space rain drops on the HUD glass (AXR PhaseRainDrops). The view
+    // always exists in the order so the pass order stays stable;
+    // bgfxHDR::RainDropsPass rebinds it to the drops target and submits only
+    // when the eased rain factor is above zero, otherwise an empty view draws
+    // nothing. It sits after the reserved volumetric slot and before the SMAA
+    // edge view: the drops refract the finished combine LDR ahead of SMAA (see
+    // the ORDER NOTE on RainDropsPass in port/bgfxHDR.h).
+    bgfx_set_view_frame_buffer(bgfxHDR::kRainDropsView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kRainDropsView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kRainDropsView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kRainDropsView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kRainDropsView);
+
     // Frame order, 1:1 with AXR R4:
     //
     //   casters -> scene (level / lods / Details) -> world dynamics ->
@@ -570,6 +583,7 @@ void bgfxRenderDeviceRender::Begin()
         bgfxHDR::kDistortView,
         bgfxHDR::kCombineView, bgfxHDR::kRainView, bgfxHDR::kForwardView,
         bgfxHDR::kSunshaftsView, bgfxHDR::kReservedVolumetricView,
+        bgfxHDR::kRainDropsView,
         bgfxHDR::kSmaaEdgeView, bgfxHDR::kSmaaBlendView,
         bgfxHDR::kSmaaResolveView, bgfxHDR::kGbufDebugView,
         bgfxHDR::kIntroView, bgfxHDR::kHudView, bgfxHDR::kUiView, bgfxHDR::kImguiView };

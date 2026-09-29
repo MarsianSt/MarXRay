@@ -351,6 +351,12 @@ public:
         // nothing when gated off, and the SMAA edge pass then reads the plain
         // combine output.
         bgfxHDR::SunshaftsPass();
+        // Screen-space rain drops on the HUD glass (AXR PhaseRainDrops,
+        // r4_rendertarget_phase_combine.cpp:548-549): refracts the combine LDR
+        // ahead of SMAA when the eased rain factor is above zero, draws nothing
+        // otherwise, and the SMAA edge pass then reads the plain sunshafts
+        // output as before.
+        bgfxHDR::RainDropsPass((u16)Device.dwWidth, (u16)Device.dwHeight);
         // r2_RT_luminance_cur / _dest swap (r4_rendertarget_phase_combine.cpp:678): the
         // value the sky, the high pass and the combine just used stays current for the
         // whole frame, the result of this frame's chain becomes it for the next one.
