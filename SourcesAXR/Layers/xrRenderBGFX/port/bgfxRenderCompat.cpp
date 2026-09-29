@@ -54,6 +54,9 @@ u32			ps_r_sun_shafts = 2;
 u32			ps_sunshafts_mode = 1;
 float		ps_r2_ss_sunshafts_length = 1.f;
 float		ps_r2_ss_sunshafts_radius = 1.f;
+// Motion-blur scale (xrRender_console.cpp:293, default .1f). Feeds the combine
+// m_blur uniform (r4_rendertarget_phase_combine.cpp:112-113).
+float		ps_r2_mblur = .1f;
 Flags32		ps_r2_ls_flags = { R2FLAG_SUN									// xrRender_console.cpp:247-265
 	| R2FLAG_EXP_DONT_TEST_UNSHADOWED
 	| R2FLAG_USE_NVSTENCIL | R2FLAG_EXP_SPLIT_SCENE
