@@ -540,6 +540,16 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kPpView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kPpView);
 
+    // Spot shadow-map atlas (AXR r2_R_lights.cpp:118-180). Always in the order
+    // so the pass order stays stable; SpotSmapBegin rebinds it to the atlas and
+    // per-light SpotSmapSpot repoints the rect/projection at each slot. Draws
+    // nothing when no shadowed spot is packed.
+    bgfx_set_view_frame_buffer(bgfxHDR::kSpotSmapView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kSpotSmapView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kSpotSmapView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kSpotSmapView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kSpotSmapView);
+
     // Frame order, 1:1 with AXR R4:
     //
     //   casters -> scene (level / lods / Details) -> world dynamics ->
@@ -598,7 +608,7 @@ void bgfxRenderDeviceRender::Begin()
     //     and high targets it therefore has to stay a G-buffer writer, and its id
     //     8 slot becomes correct as soon as that move lands. TODO: move the submit
     //     to the low/high targets, then restore the ascending order.
-    const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
+    const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSpotSmapView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
         bgfxHDR::kWallmarkView, bgfxHDR::kSkyView,
         bgfxHDR::kSsaoView, bgfxHDR::kResolveView,
         bgfxHDR::kHighView, bgfxHDR::kBloomBuildView,

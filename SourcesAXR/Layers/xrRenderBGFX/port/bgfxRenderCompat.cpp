@@ -1523,7 +1523,8 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 	//            The depth test is LESS with depth writes on, which is the
 	//            "nearest caster wins" the D32F map gets from its own buffer.
 	//   program  shadow_vs.sc / shadow_ps.sc, i.e. shadow_direct_base.
-	void bgfxWorldDrawMeshShadow(IRender_Mesh* _mesh, int _vi, int _ii, const float* _treeXform, WorldDiag& dg)
+	void bgfxWorldDrawMeshShadow(IRender_Mesh* _mesh, int _vi, int _ii, const float* _treeXform, WorldDiag& dg,
+		bgfx_view_id_t _view = bgfxHDR::kShadowView)
 	{
 		const bgfx_program_handle_t prog = bgfxHDR::GetShadowProgram();
 		if (!bgfxIsValid(prog))
@@ -1534,7 +1535,7 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 		bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_WRITE_Z, 0);
 		if (_treeXform)
 			bgfx_set_transform(_treeXform, 1);
-		bgfx_submit(bgfxHDR::kShadowView, prog, 0, BGFX_DISCARD_ALL);
+		bgfx_submit(_view, prog, 0, BGFX_DISCARD_ALL);
 		if (_treeXform)
 		{
 			static const float s_identityXform[16] =
@@ -1598,7 +1599,7 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 	const bool isDistort = bgfxWorldIsDistortShader(sh);
 	if (isDistort != s_worldDistortPass)
 		return;
-	if (isDistort && bgfxHDR::ShadowPassActive())
+	if (isDistort && (bgfxHDR::ShadowPassActive() || bgfxHDR::SpotSmapActive()))
 		return;
 	const WorldDecalKind decalKind = bgfxWorldDecalKind(sh);
         const bool isDecal = (decalKind != WDK_NONE);
@@ -1622,9 +1623,10 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
         // r2_R_sun.cpp at all) and the wall marks. MT_LOD is also left out: it draws
         // an 8-facet impostor quad (bgfxWorldDrawLod), not the tree geometry AXR casts
         // from Blender_tree.cpp:156.
-        if (bgfxHDR::ShadowPassActive())
+        if (bgfxHDR::ShadowPassActive() || bgfxHDR::SpotSmapActive())
         {
-            bgfxWorldDrawMeshShadow(mesh, vi, ii, treeXform, dg);
+            bgfxWorldDrawMeshShadow(mesh, vi, ii, treeXform, dg,
+                bgfxHDR::SpotSmapActive() ? bgfxHDR::kSpotSmapView : bgfxHDR::kShadowView);
             return;
         }
 		const bool isTerrain = !isDecal && bgfxWorldIsTerrainShader(sh);
@@ -1882,7 +1884,7 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 		// shadow pass draws the tree with Blender_tree.cpp:156 (shadow_direct_tree),
 		// and the 8-facet quad below is a camera-distance stand-in for it, so
 		// casting it would drop a square where the canopy is.
-		if (bgfxHDR::ShadowPassActive())
+		if (bgfxHDR::ShadowPassActive() || bgfxHDR::SpotSmapActive())
 			return;
 
 		const u16 shaderId = lod->shader_id;
@@ -2088,7 +2090,7 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 			// frame marker and would otherwise submit them twice. The sun shadow pass
 			// re-walks them a third time, and the reference keeps particles out of
 			// mapNormalPasses (r2_R_sun.cpp:725-726), so they are skipped there too.
-			if (!s_worldDecalPass && !bgfxHDR::ShadowPassActive())
+			if (!s_worldDecalPass && !bgfxHDR::ShadowPassActive() && !bgfxHDR::SpotSmapActive())
 			{
 				bgfxDrawParticleVisual(v);
 		++dg.drawn;
@@ -2279,6 +2281,35 @@ extern "C"
 				bgfxWorldDrawVisual(v, g_worldDiag);
 			}
 			bgfxHDR::ShadowEnd();
+		}
+
+		// pass 0b: spot shadow-map atlas, the bgfx twin of the r2_R_lights.cpp:118-180
+		// loop (phase_smap_spot_clear + phase_smap_spot + r_dsgraph_render_graph(0)
+		// per light). SpotSmapCollect() packs the slots, SpotSmapSpot() points the
+		// atlas view at the slot with the light's X.S.combine, and the same world
+		// walk casts with the shadow program into that viewport - one walk per
+		// light, exactly like the reference's per-light render_graph.
+		{
+			const u32 n_spot = bgfxHDR::SpotSmapCollect();
+			if (n_spot > 0 && bgfxHDR::SpotSmapBegin())
+			{
+				for (u32 si = 0; si < n_spot; ++si)
+				{
+					struct light* L = bgfxHDR::SpotSmapLight(si);
+					if (!L)
+						continue;
+					bgfxHDR::SpotSmapSpot(L);
+					++s_worldFrameMarker;
+					for (IRenderVisual* V0 : RImplementation.Visuals)
+					{
+						dxRender_Visual* v = static_cast<dxRender_Visual*>(V0);
+						if (s_flodChildren.find(v) != s_flodChildren.end())
+							continue;
+						bgfxWorldDrawVisual(v, g_worldDiag);
+					}
+				}
+				bgfxHDR::SpotSmapEnd();
+			}
 		}
 
 		// pass 1: opaque / alpha-tested / transparent world geometry

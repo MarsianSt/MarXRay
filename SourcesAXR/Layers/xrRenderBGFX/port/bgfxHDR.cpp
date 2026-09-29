@@ -3,6 +3,7 @@
 
 #include "bgfxHDR.h"
 #include "Light_Render_Direct.h"
+#include "SMAP_Allocator.h"
 #include "../bgfxShaderCompiler.h"
 #include "../bgfxUIShader.h"
 #include "../bgfxRenderInterface.h"
@@ -16,6 +17,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <vector>
 
 namespace
@@ -87,6 +89,17 @@ namespace
     // 1 once a map has been rendered into this frame, so the resolve knows whether
     // s_smap holds anything. Reset by ShadowBegin() on the next frame.
     bool s_shadowMapValid = false;
+    // Spot shadow-map atlas (kSpotSmapView): same 2048 R32F + depth layout as
+    // the sun map above, own target so the sun map survives the spot clear.
+    bgfx_frame_buffer_handle_t s_spotSmapFb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_spotSmapDepth = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_spotSmap = BGFX_INVALID_HANDLE;
+    // 1 between SpotSmapBegin() and SpotSmapEnd().
+    bool s_spotSmapActive = false;
+    // This frame's packed shadowed spot/omnipart lights, in decreasing smap
+    // area (r2_R_lights.cpp:79). Valid between SpotSmapCollect() and the next
+    // frame's collect.
+    xr_vector<light*> s_spotShadowed;
 
     // Screen-space ambient occlusion, the AXR r2_RT_ssao_temp
     // (r4_rendertarget.cpp:861, D3DFMT_R16F) written by CRenderTarget::phase_ssao
@@ -3115,6 +3128,172 @@ namespace bgfxHDR
     bgfx_program_handle_t GetShadowProgram()
     {
         return s_shadowProgram;
+    }
+
+    bool EnsureSpotSmapTargets()
+    {
+        if (bgfxIsValid(s_spotSmapFb) && bgfxIsValid(s_spotSmap) && bgfxIsValid(s_spotSmapDepth))
+            return true;
+
+        const u32 size = kSunSmapSize;
+        if (!IsTextureSupported(BGFX_TEXTURE_FORMAT_R32F))
+        {
+            LogError("[BGFX] Spot smap atlas: R32F unavailable");
+            return false;
+        }
+        const uint64_t colorFlags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        s_spotSmap = bgfx_create_texture_2d(size, size, false, 1, BGFX_TEXTURE_FORMAT_R32F, colorFlags, nullptr, 0);
+        s_spotSmapDepth = bgfx_create_texture_2d(size, size, false, 1, s_depthFormat, BGFX_TEXTURE_RT, nullptr, 0);
+        if (!bgfxIsValid(s_spotSmap) || !bgfxIsValid(s_spotSmapDepth))
+        {
+            LogError("[BGFX] Spot smap atlas texture create failed (%ux%u)", size, size);
+            if (bgfxIsValid(s_spotSmap))
+                bgfx_destroy_texture(s_spotSmap);
+            s_spotSmap = BGFX_INVALID_HANDLE;
+            if (bgfxIsValid(s_spotSmapDepth))
+                bgfx_destroy_texture(s_spotSmapDepth);
+            s_spotSmapDepth = BGFX_INVALID_HANDLE;
+            return false;
+        }
+        bgfx_texture_handle_t attachments[2] = { s_spotSmap, s_spotSmapDepth };
+        s_spotSmapFb = bgfx_create_frame_buffer_from_handles(2, attachments, true);
+        if (!bgfxIsValid(s_spotSmapFb))
+        {
+            LogError("[BGFX] Spot smap atlas framebuffer create failed (%ux%u)", size, size);
+            bgfx_destroy_texture(s_spotSmap);
+            s_spotSmap = BGFX_INVALID_HANDLE;
+            bgfx_destroy_texture(s_spotSmapDepth);
+            s_spotSmapDepth = BGFX_INVALID_HANDLE;
+            return false;
+        }
+        LogInfo("[BGFX] Spot smap atlas created: %ux%u", size, size);
+        return true;
+    }
+
+    u32 SpotSmapCollect()
+    {
+        s_spotShadowed.clear();
+        if (!g_pGameLevel || !g_SpatialSpace)
+            return 0;
+
+        static CLight_Compute_XFORM_and_VIS s_spotXF;
+        const float kOptDist = 100.f;
+        const Fvector bb_size = { kOptDist, kOptDist, kOptDist };
+        g_SpatialSpace->q_box(RImplementation.lstSpatial, 0, STYPE_LIGHTSOURCE, Device.vCameraPosition, bb_size);
+        for (u32 i = 0; i < RImplementation.lstSpatial.size(); ++i)
+        {
+            ISpatial* spatial = RImplementation.lstSpatial[i];
+            if (!spatial)
+                continue;
+            light* L = (light*)(spatial->dcast_Light());
+            if (!L)
+                continue;
+            if (!L->flags.bShadow)
+                continue;
+            if (L->flags.type != IRender_Light::SPOT && L->flags.type != IRender_Light::OMNIPART)
+                continue;
+            Fvector toLight;
+            toLight.sub(L->position, Device.vCameraPosition);
+            const float distance = toLight.magnitude();
+            toLight.normalize();
+            if (distance > kOptDist)
+                continue;
+            if (Device.vCameraDirection.dotproduct(toLight) < 0.f && distance > L->range)
+                continue;
+            s_spotXF.compute_xf_spot(L);
+            s_spotShadowed.push_back(L);
+        }
+
+        std::sort(s_spotShadowed.begin(), s_spotShadowed.end(),
+            [](light* _1, light* _2) { return _1->X.S.size > _2->X.S.size; });
+
+        SMAP_Allocator pool;
+        pool.initialize(kSunSmapSize);
+        u32 packed = 0;
+        for (u32 i = 0; i < (u32)s_spotShadowed.size(); ++i)
+        {
+            light* L = s_spotShadowed[i];
+            SMAP_Rect R{};
+            if (!pool.push(R, L->X.S.size))
+                continue;
+            L->X.S.posX = (u32)R.min.x;
+            L->X.S.posY = (u32)R.min.y;
+            L->vis.smap_ID = 0;
+            s_spotShadowed[packed++] = L;
+        }
+        s_spotShadowed.resize(packed);
+
+        static int s_spotdiag = 0;
+        if (s_spotdiag < 5 && !s_spotShadowed.empty())
+        {
+            ++s_spotdiag;
+            light* L0 = s_spotShadowed[0];
+            LogInfo("[BGFX][diag] spot smap: shadowed=%u packed=%u first size=%u at (%u,%u)",
+                (u32)s_spotShadowed.size(), packed, L0->X.S.size, L0->X.S.posX, L0->X.S.posY);
+        }
+        return packed;
+    }
+
+    struct light* SpotSmapLight(u32 _index)
+    {
+        if (_index >= (u32)s_spotShadowed.size())
+            return nullptr;
+        return s_spotShadowed[_index];
+    }
+
+    bool SpotSmapBegin()
+    {
+        s_spotSmapActive = false;
+        if (!EnsureSpotSmapTargets() || !EnsureShadowProgram())
+            return false;
+        if (s_spotShadowed.empty())
+            return false;
+
+        bgfx_set_view_frame_buffer(kSpotSmapView, s_spotSmapFb);
+        bgfx_set_view_rect(kSpotSmapView, 0, 0, (int)kSunSmapSize, (int)kSunSmapSize);
+        bgfx_set_view_clear(kSpotSmapView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0xffffffff, 1.0f, 0);
+        bgfx_set_view_mode(kSpotSmapView, BGFX_VIEW_MODE_SEQUENTIAL);
+        static const float s_identity[16] =
+        {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        bgfx_set_view_transform(kSpotSmapView, s_identity, s_identity);
+        bgfx_touch(kSpotSmapView);
+
+        s_spotSmapActive = true;
+        return true;
+    }
+
+    void SpotSmapSpot(struct light* L)
+    {
+        if (!L)
+            return;
+        bgfx_set_view_rect(kSpotSmapView,
+            (uint16_t)L->X.S.posX, (uint16_t)L->X.S.posY,
+            (uint16_t)L->X.S.size, (uint16_t)L->X.S.size);
+        static const float s_identity[16] =
+        {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        bgfx_set_view_transform(kSpotSmapView, s_identity,
+            reinterpret_cast<const float*>(&L->X.S.combine));
+        bgfx_touch(kSpotSmapView);
+    }
+
+    void SpotSmapEnd()
+    {
+        s_spotSmapActive = false;
+    }
+
+    bool SpotSmapActive()
+    {
+        return s_spotSmapActive;
     }
 
     // Feeds deferred_light_ps.sc the m_shadow of r4_rendertarget_accum_direct.cpp:152-180:

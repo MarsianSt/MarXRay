@@ -239,6 +239,30 @@ namespace bgfxHDR
     // The caster program (shadow_vs.sc / shadow_ps.sc), invalid when the shadow
     // targets or the program could not be built.
     bgfx_program_handle_t GetShadowProgram();
+    // Spot shadow-map atlas: one 2048 R32F + depth target, one view (31) that
+    // re-walks the world once per shadowed spot light with that light's
+    // X.S.combine as the projection. The reference packs the spots into the
+    // shared rt_smap_depth (r2_R_lights.cpp:77-100, phase_smap_spot); this port
+    // keeps them in a separate atlas instead, because the sun pass occupies the
+    // whole sun map and a shared clear would wipe it. Same texel budget, same
+    // slot layout, no cross-talk.
+    const bgfx_view_id_t kSpotSmapView = 31;
+    // Collects the frame's shadowed spot/omnipart lights (spatial q_box +
+    // isLightVisible, r2_R_lights.cpp:33-67), fits each with compute_xf_spot
+    // and packs the atlas slots (descending-size first-fit, :77-100). Returns
+    // the packed count; the lights stay valid until the next call.
+    u32 SpotSmapCollect();
+    // The packed light by index, valid between SpotSmapCollect() and the next
+    // frame's collect.
+    struct light* SpotSmapLight(u32 _index);
+    // Binds the atlas and clears it (phase_smap_spot_clear). False when the
+    // targets are unavailable - the caller then skips the caster walk.
+    bool SpotSmapBegin();
+    // Points the atlas view at this light's slot with its X.S.combine as the
+    // projection (phase_smap_spot); the caller re-walks the world once.
+    void SpotSmapSpot(struct light* L);
+    void SpotSmapEnd();
+    bool SpotSmapActive();
 
     bool CreateHDRTarget(uint16_t _width, uint16_t _height);
     void DestroyHDRTarget();
