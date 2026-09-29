@@ -23,6 +23,33 @@ SAMPLER2D(s_bloom, 3);
 SAMPLER2D(s_distort, 4);
 uniform vec4 u_exposure;
 
+// game_unpacked/shaders/r3/mblur.h:13-15,13-15 m_current/m_previous/m_blur. The
+// reference compiles the live branch only with USE_MBLUR, which r4.cpp:1136-1141
+// defines from o.mblur; the port has no o.* options, so the live branch is
+// unconditional (with m_blur ~ 0 it collapses to the passthrough by construction).
+// mul(M, v) with the Fmatrix bytes as-is follows the u_shadowMat precedent
+// (deferred_light_ps.sc:725, bgfxHDR.cpp:3106): on the D3D11 backend this is the
+// same row-major mul as the reference mblur.h:28-29.
+uniform mat4 u_mCurrent;
+uniform mat4 u_mPrevious;
+uniform vec4 u_mBlur;
+// Post-screen switches (xrRender_console.cpp:363-367): x = R_FLAG_VIGNETTE,
+// y = R_FLAG_FILM_GRAIN. Both default off; rain drops ride a separate pass.
+// pp_img_corrections = (ps_r2_img_exposure, ps_r2_img_gamma, ps_r2_img_saturation)
+// (Blender_Recorder_StandartBinding.cpp:252-258, defaults 1,1,1) and pp_img_cg =
+// ps_r2_img_cg (default 0.5^3, xrRender_console.cpp:411-414).
+uniform vec4 u_ppFlags;
+uniform vec4 u_ppImg;
+uniform vec4 u_ppCg;
+// r_color_drag = ps_color_grading + weather color_grading (def_hdr in the w? no:
+// xyz = rgb, w = saturation; default 1,1,1,0, xrRender_console.cpp:355).
+// The weather fold (phase_combine.cpp:641-647) has no port counterpart yet -
+// the console value rides alone.
+uniform vec4 u_colorDrag;
+// timers.x = Device.fTimeGlobal for the film grain (film_grain.ps:12, no
+// STATIC_FILM_GRAIN in the AXR build).
+uniform vec4 u_ppTime;
+
 // Anomaly r3 fog globals, fed from CEnvironment::CurrentEnv by bgfxHDR::SetFogUniforms.
 //   fog_params         game_unpacked/shaders/r3 -> Blender_Recorder_StandartBinding.cpp:177
 //   fog_color          -> Blender_Recorder_StandartBinding.cpp:190
@@ -143,6 +170,42 @@ vec3 tonemap(vec3 rgb, float scale)
     return saturate(rgb);
 }
 
+// game_unpacked/shaders/r3/mblur.h:20-46, ported 1:1 (HLSL float3 param ->
+// explicit return). s_image@smp_rtlinear in the reference is the linear sampler
+// the port already binds on s_hdr, so the 11 taps match. isSecondVPActive
+// (combine_2_naa.ps:97, m_blender_mode.z == 1) has no port counterpart - there
+// is no second viewport - so the blur always runs, as on MAIN_VIEWPORT.
+vec3 mblur_apply(vec2 uv, vec3 pos, vec3 c0)
+{
+    if (pos.z < 0.00001)
+        pos.z = 10000.0; // SKY_DEPTH, common_defines.h:20
+    vec4 p_cur = mul(u_mCurrent, vec4(pos, 1.0));
+    vec4 p_prev = mul(u_mPrevious, vec4(pos, 1.0));
+    vec2 vel = u_mBlur.xy * ((p_cur.xy / p_cur.w) - (p_prev.xy / p_prev.w));
+    vel = clamp(vel, vec2(-0.001), vec2(0.001)); // MBLUR_CLAMP
+    if (pos.z < 2.0) // MBLUR_WPN: disable for hud
+        vel = vec2(0.0, 0.0);
+    vec3 blurred = c0;
+    for (int i = 1; i < 12; i++)
+        blurred += texture2D(s_hdr, uv + vel * float(i)).rgb;
+    return blurred / 12.0; // MBLUR_SAMPLES
+}
+
+// game_unpacked/shaders/r3/img_corrections.h:6-29, ported 1:1.
+// LUMINANCE_VECTOR = (0.2125, 0.7154, 0.0721), anomaly_shaders.h:9.
+vec3 img_corrections(vec3 img)
+{
+    img *= u_ppImg.x; // exposure
+    float fLum = dot(img, vec3(0.2125, 0.7154, 0.0721));
+    vec3 cColor = lerp(vec3(0.0, 0.0, 0.0), u_ppCg.rgb, saturate(fLum * 2.0));
+    cColor = lerp(cColor, vec3(1.0, 1.0, 1.0), saturate(fLum - 0.5) * 2.0);
+    if (u_ppCg.r > 0.0 || u_ppCg.g > 0.0 || u_ppCg.b > 0.0)
+        img = saturate(lerp(img, cColor, saturate(fLum * 0.15)));
+    img = saturate(lerp(img, vec3(dot(img, vec3(0.2125, 0.7154, 0.0721))), 1.0 - u_ppImg.z)); // saturation
+    img = pow(img, vec3(1.0 / u_ppImg.y)); // gamma
+    return img;
+}
+
 void main()
 {
     vec2 tc = v_texcoord0;
@@ -183,6 +246,12 @@ void main()
         center = tc;
     vec3 c = texture2D(s_hdr, center).rgb;
 
+    // game_unpacked/shaders/r3/combine_2_naa.ps:97-98, fused: the reference
+    // blurs the s_image HDR tap at the distort center before everything else.
+    // Ptc is the un-offset view-space position, i.e. the reference gbd.P read
+    // at I.Tex0 while the blur taps run at center (combine_2_naa.ps:71/:89).
+    c = mblur_apply(center, Ptc, c);
+
     // Anomaly reads P.xyz from the G-buffer position target (combine_1.ps:194); the bgfx
     // port writes the same view-space position into attachment 1 of the scene FB, so no
     // depth reconstruction is needed and the depth attachment is only there for the
@@ -210,11 +279,36 @@ void main()
     // game_unpacked/shaders/r3/combine_1.ps:213 tonemap(o.low, o.high, color, tm_scale).
     vec3 low = tonemap(c, u_exposure.x * scale);
 
+    // game_unpacked/shaders/r3/vignette.ps:5-6, fused: PhaseVignette darkens
+    // rt_Generic_0 (= this low) in its own pass ahead of combine_2
+    // (RenderTargetPhaseVignette.cpp), so the factor lands here, before the
+    // bloom add. Off by default (xrRender_console.cpp:363-367).
+    if (u_ppFlags.x > 0.5)
+        low *= 1.4 - 1.4 * saturate(distance(tc, vec2(0.5, 0.5)));
+
+    // game_unpacked/shaders/r3/film_grain.ps:9-22, fused on the low ahead of
+    // the bloom add (phase_film_grain runs on rt_Generic_0 ahead of combine_2).
+    // uv = hpos * screen_res.zw is the 0..1 quad coord, i.e. tc. Off by default.
+    if (u_ppFlags.y > 0.5)
+    {
+        float gx = (tc.x + 4.0) * (tc.y + 4.0) * (u_ppTime.x * 10.0);
+        float grain = (mod((mod(gx, 13.0) + 1.0) * (mod(gx, 123.0) + 1.0), 0.01) - 0.005) * 16.0;
+        low *= 1.0 - grain;
+    }
+
     // game_unpacked/shaders/r3/combine_2_aa.ps:123 - combine_bloom(final, s_bloom.Sample(...)),
     // sampled at the offset center, 1:1 with combine_2_naa.ps:89-95 (s_image and
     // s_bloom are both read at center there).
     vec4 bloomTex = texture2D(s_bloom, center);
     gl_FragColor = combine_bloom(low, bloomTex);
+
+    // game_unpacked/shaders/r3/combine_2_naa.ps:147-155, fused: s_flares has no
+    // port counterpart (bgfxLensFlareRender::Render is a stub,
+    // bgfxLensFlareRender.cpp:11), so the flares add is a deliberate gap, while
+    // img_corrections lands here, after the bloom add exactly as :136/:155.
+    // The Uncharted2 branch (:140-144) is dead in the reference itself
+    // (tonemapping.h:20 returns 0) and the SSFX_LUT branch is mod code.
+    gl_FragColor.rgb = img_corrections(gl_FragColor.rgb);
 
     // game_unpacked/shaders/r3/combine_2_naa.ps:162-165, ported 1:1:
     //   blurred = bloom * def_hdr; img = lerp(img, blurred, distort.z)
@@ -223,4 +317,11 @@ void main()
     // exactly as the reference does. With the neutral mask distort.z is 0 and
     // this line is a no-op by construction.
     gl_FragColor.rgb = lerp(gl_FragColor.rgb, bloomTex.rgb * 9.0, distort.z);
+
+    // game_unpacked/shaders/r3/combine_2_naa.ps:173-174, the final vanilla step:
+    // r_color_drag = ps_color_grading + weather color_grading (default 1,1,1,0,
+    // xrRender_console.cpp:355). The weather fold (phase_combine.cpp:641-647)
+    // has no port counterpart yet, the console value rides alone.
+    float oluma = dot(gl_FragColor.rgb, vec3(0.2125, 0.7154, 0.0721));
+    gl_FragColor.rgb = lerp(gl_FragColor.rgb, vec3(oluma), -u_colorDrag.w) * u_colorDrag.xyz;
 }
