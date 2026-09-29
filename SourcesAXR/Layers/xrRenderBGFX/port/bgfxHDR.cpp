@@ -168,6 +168,12 @@ namespace
     bgfx_uniform_handle_t s_lightParams = BGFX_INVALID_HANDLE;
     std::vector<float> s_lightData;       // 3 * kMaxDynamicLights vec4
     std::vector<float> s_lightParamData;  // 1 * kMaxDynamicLights vec4
+    // Per-light spot m_Shadow matrices (r4_rendertarget_accum_spot.cpp:89-101),
+    // column-major for the u_spotShadow mat4 array. Zero for lights without a
+    // shadow map; only read when the matching u_lightParams.z is 1.
+    bgfx_uniform_handle_t s_spotShadowMat = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_spotSmapSampler = BGFX_INVALID_HANDLE;
+    std::vector<float> s_spotShadowData;  // kMaxDynamicLights mat4
     // Split-HDR high channel, the /9 encoding of the pre-tonemap image
     // (common_functions.h:32). Its own full-res target for the same reason the lit
     // one has its own: the pass reads the lit image, so it cannot write into it.
@@ -1158,6 +1164,10 @@ namespace
             bgfx_destroy_uniform(s_lights);
         if (bgfxIsValid(s_lightParams))
             bgfx_destroy_uniform(s_lightParams);
+        if (bgfxIsValid(s_spotShadowMat))
+            bgfx_destroy_uniform(s_spotShadowMat);
+        if (bgfxIsValid(s_spotSmapSampler))
+            bgfx_destroy_uniform(s_spotSmapSampler);
         s_resolveProgram = BGFX_INVALID_HANDLE;
         s_litSampler = BGFX_INVALID_HANDLE;
         s_litPositionSampler = BGFX_INVALID_HANDLE;
@@ -1171,8 +1181,11 @@ namespace
         s_lightCount = BGFX_INVALID_HANDLE;
         s_lights = BGFX_INVALID_HANDLE;
         s_lightParams = BGFX_INVALID_HANDLE;
+        s_spotShadowMat = BGFX_INVALID_HANDLE;
+        s_spotSmapSampler = BGFX_INVALID_HANDLE;
         s_lightData.clear();
         s_lightParamData.clear();
+        s_spotShadowData.clear();
         s_resolveLayoutReady = false;
         s_resolveOk = false;
     }
@@ -1230,6 +1243,12 @@ namespace
     // shadow_pcss() directly (shadow.h:283-294); the shader reads the same value
     // through u_shadowParams, so the two cannot disagree.
     const u32   kSunQuality           = 1;
+    // Spot depth range/bias, ps_r2_ls_depth_scale / ps_r2_ls_depth_bias
+    // (xrRender_console.cpp:300-301, defaults 1.0 / -0.0001). Same story as the
+    // sun constants above: read at runtime by r4_rendertarget_accum_spot.cpp:87-88,
+    // repeated here verbatim.
+    const float kSpotDepthScale       = 1.0f;
+    const float kSpotDepthBias        = -0.0001f;
 
     void DestroyShadow()
     {
@@ -2171,12 +2190,15 @@ namespace
         s_lightCount = bgfx_create_uniform("u_lightCount", BGFX_UNIFORM_TYPE_VEC4, 1);
         s_lights = bgfx_create_uniform("u_lights", BGFX_UNIFORM_TYPE_VEC4, 3 * kMaxDynamicLights);
         s_lightParams = bgfx_create_uniform("u_lightParams", BGFX_UNIFORM_TYPE_VEC4, kMaxDynamicLights);
+        s_spotShadowMat = bgfx_create_uniform("u_spotShadow", BGFX_UNIFORM_TYPE_MAT4, kMaxDynamicLights);
+        s_spotSmapSampler = bgfx_create_uniform("s_spotSmap", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         if (!bgfxIsValid(s_litSampler) || !bgfxIsValid(s_litPositionSampler) ||
             !bgfxIsValid(s_litGbufSampler) || !bgfxIsValid(s_litOccSampler) ||
             !bgfxIsValid(s_hemiColor) ||
             !bgfxIsValid(s_ambientColor) || !bgfxIsValid(s_envCube0) ||
             !bgfxIsValid(s_envCube1) || !bgfxIsValid(s_cubeValid) ||
-            !bgfxIsValid(s_lightCount) || !bgfxIsValid(s_lights) || !bgfxIsValid(s_lightParams))
+            !bgfxIsValid(s_lightCount) || !bgfxIsValid(s_lights) || !bgfxIsValid(s_lightParams) ||
+            !bgfxIsValid(s_spotShadowMat) || !bgfxIsValid(s_spotSmapSampler))
         {
             LogError("[BGFX] Lighting resolve uniforms create failed");
             DestroyResolveProgram();
@@ -2530,7 +2552,19 @@ namespace
     // values into three separate 4*kMaxDynamicLights-apart blocks instead leaves every
     // colour at zero and every axis at zero, which is invisible: a POINT lamp then
     // accumulates exactly 0 and a SPOT one is culled by the z <= 0 test.
-    u32 CollectDynamicLights(float* _lights, float* _params, u32 _capacity)
+    // Defined with the spot atlas below; the resolve-time check whether this
+    // frame packed a slot for the light.
+    bool SpotSmapHasSlot(light* L)
+    {
+        for (u32 i = 0; i < (u32)s_spotShadowed.size(); ++i)
+        {
+            if (s_spotShadowed[i] == L)
+                return true;
+        }
+        return false;
+    }
+
+    u32 CollectDynamicLights(float* _lights, float* _params, float* _shadow, u32 _capacity)
     {
         // ps_r__opt_dist, the reference's own cull distance (xrRender_console.cpp:472).
         const float kOptDist = 100.f;
@@ -2597,17 +2631,6 @@ namespace
                 continue;
             }
 
-            // r2_R_lights.cpp:64-66, the shadowed branch computes the spot smap
-            // fit before anything else. The fit (X.S.view/project/combine/size)
-            // has no consumer yet - the caster walk and the sampler come next -
-            // but it has to ride the same walk, so it is computed here.
-            if (L->flags.bShadow &&
-                (L->flags.type == IRender_Light::SPOT || L->flags.type == IRender_Light::OMNIPART))
-            {
-                static CLight_Compute_XFORM_and_VIS s_spotXF;
-                s_spotXF.compute_xf_spot(L);
-            }
-
             // L_R = range * 0.95, the range both accumulators attenuate over
             // (r4_rendertarget_accum_point.cpp:35, r4_rendertarget_accum_spot.cpp:148).
             const float range = L->range * 0.95f;
@@ -2652,8 +2675,56 @@ namespace
             // light.cpp:281, s = 2*range*tanf(cone/2) - the very factor the spot volume
             // is scaled with, so this is the reference's own half-angle, not a fit.
             q[1] = tanf(L->cone * 0.5f);
-            q[2] = 0.f;
+            // SE_L_NORMAL / SE_L_FULLSIZE vs SE_L_UNSHADOWED
+            // (r4_rendertarget_accum_spot.cpp:134-142): a shadowed spot with a
+            // packed atlas slot samples it, everything else runs unshadowed.
+            // OMNIPART is the six-face point shadow path - a later stage, always 0.
+            const bool spotShadowed = L->flags.bShadow &&
+                L->flags.type == IRender_Light::SPOT && SpotSmapHasSlot(L);
+            q[2] = spotShadowed ? 1.f : 0.f;
             q[3] = 0.f;
+
+            // m_Shadow of r4_rendertarget_accum_spot.cpp:82-101, as an abstract
+            // matrix product (row/column storage is converted below):
+            //   m_Shadow = m_TexelAdjust * X.S.project * X.S.view * inverse(mView)
+            // with the slot-box TexelAdjust of :89-94. Only valid when
+            // spotShadowed - the fit rode this same walk (SpotSmapCollect ran in
+            // the world pass before the resolve), so X.S is this frame's.
+            float* m = _shadow + count * 16;
+            if (spotShadowed)
+            {
+                const float smapsize = float(kSunSmapSize);
+                const float fTexelOffs = (.5f / smapsize);
+                const float view_dim = float(L->X.S.size - 2) / smapsize;
+                const float view_sx = float(L->X.S.posX + 1) / smapsize;
+                const float view_sy = float(L->X.S.posY + 1) / smapsize;
+                Fmatrix mTexelAdjust;
+                mTexelAdjust._11 = view_dim / 2.f; mTexelAdjust._12 = 0.0f;              mTexelAdjust._13 = 0.0f;             mTexelAdjust._14 = 0.0f;
+                mTexelAdjust._21 = 0.0f;            mTexelAdjust._22 = -view_dim / 2.f;   mTexelAdjust._23 = 0.0f;             mTexelAdjust._24 = 0.0f;
+                mTexelAdjust._31 = 0.0f;            mTexelAdjust._32 = 0.0f;              mTexelAdjust._33 = kSpotDepthScale; mTexelAdjust._34 = 0.0f;
+                mTexelAdjust._41 = view_dim / 2.f + view_sx + fTexelOffs;
+                mTexelAdjust._42 = view_dim / 2.f + view_sy + fTexelOffs;
+                mTexelAdjust._43 = kSpotDepthBias; mTexelAdjust._44 = 1.0f;
+
+                Fmatrix xf_world;
+                xf_world.invert(Device.mView);
+                Fmatrix xf_project;
+                xf_project.mul(mTexelAdjust, L->X.S.project);
+                Fmatrix mShadow;
+                mShadow.mul(L->X.S.view, xf_world);
+                mShadow.mulA_44(xf_project);
+                // Fmatrix stores row-major (_rc is row r, column c); the bgfx
+                // mat4 uniform wants column-major, i.e. each column in sequence.
+                m[0] = mShadow._11; m[1] = mShadow._21; m[2] = mShadow._31; m[3] = mShadow._41;
+                m[4] = mShadow._12; m[5] = mShadow._22; m[6] = mShadow._32; m[7] = mShadow._42;
+                m[8] = mShadow._13; m[9] = mShadow._23; m[10] = mShadow._33; m[11] = mShadow._43;
+                m[12] = mShadow._14; m[13] = mShadow._24; m[14] = mShadow._34; m[15] = mShadow._44;
+            }
+            else
+            {
+                for (int k = 0; k < 16; ++k)
+                    m[k] = 0.f;
+            }
 
             ++count;
         }
@@ -2677,15 +2748,19 @@ namespace
 
         s_lightData.assign(4 * 3 * kMaxDynamicLights, 0.f);
         s_lightParamData.assign(4 * kMaxDynamicLights, 0.f);
+        s_spotShadowData.assign(16 * kMaxDynamicLights, 0.f);
         const u32 count = CollectDynamicLights(
             s_lightData.data(),
             s_lightParamData.data(),
+            s_spotShadowData.data(),
             kMaxDynamicLights);
 
         const float count4[4] = { (float)count, 0.f, 0.f, 0.f };
         bgfx_set_uniform(s_lightCount, count4, 1);
         bgfx_set_uniform(s_lights, s_lightData.data(), 3 * kMaxDynamicLights);
         bgfx_set_uniform(s_lightParams, s_lightParamData.data(), kMaxDynamicLights);
+        if (bgfxIsValid(s_spotShadowMat))
+            bgfx_set_uniform(s_spotShadowMat, s_spotShadowData.data(), kMaxDynamicLights);
 
         // One line, the first frame that has lights: the only visible evidence that
         // the accumulators are fed, since from inside the resolve they are just a sum.
@@ -3544,6 +3619,10 @@ namespace bgfxHDR
         const bgfx_texture_handle_t occ = GetSsaoTexture();
         if (bgfxIsValid(occ))
             bgfx_set_texture(6, s_litOccSampler, occ, 0);
+        // The spot atlas (s_spotSmap, stage 7). Unbound until the first packed
+        // spot renders into it - the shader only reads it for u_lightParams.z.
+        if (bgfxIsValid(s_spotSmapSampler) && bgfxIsValid(s_spotSmap))
+            bgfx_set_texture(7, s_spotSmapSampler, s_spotSmap, 0);
         bgfx_submit(kResolveView, s_resolveProgram, 0, BGFX_DISCARD_ALL);
         s_resolveOk = true;
         return true;

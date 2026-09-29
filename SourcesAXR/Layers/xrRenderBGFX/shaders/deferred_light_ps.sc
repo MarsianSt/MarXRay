@@ -63,6 +63,14 @@ SAMPLER2D(s_smap, 5);
 // the value is 1, i.e. no occlusion, which is the constant the reference kernel
 // converges to for an unoccluded surface.
 SAMPLER2D(s_occ, 6);
+// s_spotSmap: the spot shadow-map atlas. The reference packs the spots into
+// the shared rt_smap_depth and reads them through s_smap (shadow.h:9, bound
+// at ps t0 by whichever accumulator runs); this port keeps the spots in a
+// separate atlas (see kSpotSmapView in port/bgfxHDR.h), so they need their
+// own sampler stage. Same content - the light-space depth of the nearest
+// caster per slot - and the same hand-rolled comparison as s_smap above.
+// Sampler stage 7, after the occlusion.
+SAMPLER2D(s_spotSmap, 7);
 
 // Environment sun, fed from CEnvironment::CurrentEnv by bgfxHDR.
 //   u_sunDir   normalize(mView * CEnvDescriptor::sun_dir) - already view space,
@@ -148,9 +156,22 @@ uniform vec4 u_lights[MAX_DYN_LIGHTS * 3];
 //        (light.cpp:364-365), which is the reference's own omni/spot split.
 //   .y  tan(cone/2), the very factor light::xform_calc scales the cone with
 //        (light.cpp:281, s = 2*range*tanf(cone/2)).
+//   .z  1 when this spot carries a shadow map (the SE_L_NORMAL / SE_L_FULLSIZE
+//       elements of accum_spot, r4_rendertarget_accum_spot.cpp:134-138), 0 for
+//       the unshadowed element (:139-142, m_Shadow = m_Lmap). POINT lights are
+//       always 0 here - the omni shadow path is a later stage.
 uniform vec4 u_lightParams[MAX_DYN_LIGHTS];
 //   .x  number of lights in u_lights / u_lightParams this frame.
 uniform vec4 u_lightCount;
+// m_Shadow per dynamic light, the r4_rendertarget_accum_spot.cpp:89-101 matrix
+// (and the accum_point.cpp twin for the omni path that comes later):
+//   m_Shadow = m_TexelAdjust * L->X.S.project * L->X.S.view * inverse(Device.mView)
+// with the slot-box TexelAdjust of :89-94 (view_dim from L->X.S.size over the
+// atlas edge, view_sx/sy from L->X.S.posX/posY). The reference binds one per
+// light before drawing its volume; here the volumes collapse into one loop,
+// so the matrices travel in an array indexed the same way. Unused slots are
+// zero, but they are only read when the matching u_lightParams.z is 1.
+uniform mat4 u_spotShadow[MAX_DYN_LIGHTS];
 
 // u_invView is the bgfx predefined per-view uniform (bgfx_shader.sh:836), the
 // mirror of the AXR m_inv_V that hmodel.h:48 multiplies the normal with; the
@@ -752,6 +773,7 @@ void main()
         vec4 LdynColor = u_lights[i * 3 + 1];
         vec4 LdynDir = u_lights[i * 3 + 2];
         vec4 lparam = u_lightParams[i];
+        float spotS = 1.0;
 
         if (lparam.x > 0.5)
         {
@@ -779,13 +801,25 @@ void main()
             float tanHalf = lparam.y;
             if (lateralSq > z * z * tanHalf * tanHalf)
                 continue;
+            // SE_L_NORMAL / SE_L_FULLSIZE (r4_rendertarget_accum_spot.cpp:134-138):
+            // accum_base.ps:62-66, PS = mul(m_shadow, P4) then s = shadow(PS).
+            // P here is the view-space G-buffer position, the same space P4 is
+            // (accum_base.ps:44 builds P4 out of the unpacked view-space P), so
+            // the matrix applies directly. One hand-rolled tap instead of the
+            // reference's PCSS - the atlas texel budget is per-spot, not per-sun.
+            if (lparam.z > 0.5)
+            {
+                vec4 spotPS = mul(u_spotShadow[i], vec4(P, 1.0));
+                vec3 spotTc = spotPS.xyz / spotPS.w;
+                spotS = step(spotTc.z, texture2D(s_spotSmap, spotTc.xy).r);
+            }
         }
         // POINT needs no test: du_sphere (r4_rendertarget_accum_point_geom.cpp)
         // scaled by range (light.cpp:270-276) is the ball of radius range, which
         // is exactly the region where att is non-zero, so the geometry and the
         // attenuation describe the same solid and the shader is free of it.
 
-        dynamic += plight_local(P, N, alb_gloss, LdynPos, LdynColor, mtl);
+        dynamic += plight_local(P, N, alb_gloss, LdynPos, LdynColor, mtl) * spotS;
     }
 
     // ----- hemi ambient: hmodel.h, the diffuse half of combine_1.ps:166
