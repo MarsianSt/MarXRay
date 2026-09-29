@@ -1,9 +1,11 @@
 $input a_position, a_normal, a_texcoord0
-$output v_texcoord0, v_viewPos, v_viewNormal
+$output v_texcoord0, v_viewPos, v_viewNormal, v_hemi
 #include <bgfx_shader.sh>
 #include <gbuf_pack.h>
 
 uniform vec4 u_bones[255];
+uniform vec4 hemi_cube_pos_faces;
+uniform vec4 hemi_cube_neg_faces;
 
 void main()
 {
@@ -36,8 +38,15 @@ void main()
     // reference normalizes in the pixel stage (deffer_base_flat.ps:44
     // normalize((float3)I.N.xyz)), and so does skin_ps.sc.
     vec3 U = unpack_bx2(a_normal.xyz.zyx);
-    v_viewNormal = mul((mat3)u_modelView, vec3(
+    vec3 objN = vec3(
         dot(u_bones[i + 0].xyz, U),
         dot(u_bones[i + 1].xyz, U),
-        dot(u_bones[i + 2].xyz, U)));
+        dot(u_bones[i + 2].xyz, U));
+    v_viewNormal = mul((mat3)u_modelView, objN);
+    vec3 Nw = mul((mat3)u_model[0], objN);
+    vec3 hc_mixed = vec3(
+        Nw.x < 0.0 ? hemi_cube_neg_faces.x : hemi_cube_pos_faces.x,
+        Nw.y < 0.0 ? hemi_cube_neg_faces.y : hemi_cube_pos_faces.y,
+        Nw.z < 0.0 ? hemi_cube_neg_faces.z : hemi_cube_pos_faces.z);
+    v_hemi = clamp(dot(hc_mixed, abs(Nw)), 0.0, 1.0);
 }

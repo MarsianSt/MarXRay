@@ -1,4 +1,4 @@
-$input v_texcoord0, v_viewPos, v_viewNormal
+$input v_texcoord0, v_viewPos, v_viewNormal, v_hemi
 #include <bgfx_shader.sh>
 #include <gbuf_pack.h>
 
@@ -36,16 +36,13 @@ void main()
     //   O.position        = float4(Pe, hemi_val);
     // and the pixel stage only reads it back, deffer_base_flat.ps:41 (the
     // duplicate cube block in that PS at :29-40 is the commented-out one, the
-    // VS block is the live one). Both halves of the cube are R4 constants this
-    // port does not bind: hemi_cube_pos_faces / hemi_cube_neg_faces are filled
-    // per object from CROS_impl::get_hemi_cube() (r4.h apply_lmaterial ->
-    // RCache.hemi.set_pos_faces / set_neg_faces, R_Backend_hemi.cpp:16-26,
-    // Blender_Recorder_StandartBinding.cpp:45-58/:938-939), a six-face
-    // light-track LUT the object-specific stub only fakes with a constant
-    // (bgfxRenderInterface.h:150), and reading that fake as a cube would be a
-    // brightness fudge, not the reference. The hemi therefore stays the
-    // normal's world-space up factor (gbuf_pack.h, calc_model_hemi_r1) until
-    // the CROS hemi cube is ported.
+    // VS block is the live one). Both halves of the cube are bound per object
+    // from the ported light track (port/bgfxCROS.h, stage-1 sky cube fed by
+    // CROS_impl::get_hemi_cube() equivalent, set in bgfxSkinDrawMesh), under
+    // the reference constant names hemi_cube_pos_faces / hemi_cube_neg_faces
+    // (r4.h apply_lmaterial -> RCache.hemi.set_pos_faces / set_neg_faces,
+    // R_Backend_hemi.cpp:16-26, Blender_Recorder_StandartBinding.cpp:45-58/
+    // :938-939). The pixel stage reads back v_hemi like deffer_base_flat.ps:41.
     gl_FragData[2] = gbuf_pack_gbuffer(normalize(v_viewNormal), v_viewPos.z,
-                                       gbuf_calc_hemi(v_viewNormal), GBUF_MTL);
+                                       v_hemi, GBUF_MTL);
 }

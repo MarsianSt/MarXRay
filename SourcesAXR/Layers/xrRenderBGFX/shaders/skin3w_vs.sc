@@ -1,9 +1,11 @@
 $input a_position, a_normal, a_tangent, a_bitangent, a_texcoord0, a_texcoord2
-$output v_texcoord0, v_viewPos, v_viewNormal
+$output v_texcoord0, v_viewPos, v_viewNormal, v_hemi
 #include <bgfx_shader.sh>
 #include <gbuf_pack.h>
 
 uniform vec4 u_bones[255];
+uniform vec4 hemi_cube_pos_faces;
+uniform vec4 hemi_cube_neg_faces;
 
 void main()
 {
@@ -37,5 +39,12 @@ void main()
     // goes through the same accumulated rows, deffer_model_flat.vs:13 turns the
     // result into the eye normal and deffer_base_flat.ps:44 normalizes it.
     vec3 U = unpack_bx2(a_normal.xyz.zyx);
-    v_viewNormal = mul((mat3)u_modelView, vec3(dot(m0.xyz, U), dot(m1.xyz, U), dot(m2.xyz, U)));
+    vec3 objN = vec3(dot(m0.xyz, U), dot(m1.xyz, U), dot(m2.xyz, U));
+    v_viewNormal = mul((mat3)u_modelView, objN);
+    vec3 Nw = mul((mat3)u_model[0], objN);
+    vec3 hc_mixed = vec3(
+        Nw.x < 0.0 ? hemi_cube_neg_faces.x : hemi_cube_pos_faces.x,
+        Nw.y < 0.0 ? hemi_cube_neg_faces.y : hemi_cube_pos_faces.y,
+        Nw.z < 0.0 ? hemi_cube_neg_faces.z : hemi_cube_pos_faces.z);
+    v_hemi = clamp(dot(hc_mixed, abs(Nw)), 0.0, 1.0);
 }
