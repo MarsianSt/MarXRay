@@ -4,6 +4,7 @@
 #include "bgfxRenderCompat.h"
 #include "bgfxVisualTypes.h"
 #include "bgfxVisualCompat.h"
+#include "bgfxCROS.h"
 #include "bgfxD3DX.h"
 #include "ModelPool.h"
 #include "FBasicVisual.h"
@@ -35,12 +36,53 @@
 #include "bgfxModelBridge.h"
 #include "bgfxHDR.h"
 
+// Ported light database (AXR R4 1:1): CLight_DB, light, light_Package.
+#include "Light_DB.h"
+#include "Light_Package.h"
+
+// ============================================================================
+// xrRender console variables used by the ported light files.
+// The xrRender module (xrRender_console.cpp) is not part of this solution,
+// so the ECORE_API externs from Layers/xrRender/xrRender_console.h are defined
+// here with the reference defaults (xrRender_console.cpp line numbers kept).
+// ============================================================================
+int			ps_r__LightSleepFrames = 10;										// xrRender_console.cpp:200
+Flags32		ps_r2_ls_flags = { R2FLAG_SUN									// xrRender_console.cpp:247-265
+	| R2FLAG_EXP_DONT_TEST_UNSHADOWED
+	| R2FLAG_USE_NVSTENCIL | R2FLAG_EXP_SPLIT_SCENE
+	| R2FLAG_EXP_MT_CALC | R3FLAG_DYN_WET_SURF
+	| R3FLAG_VOLUMETRIC_SMOKE
+	| R3FLAG_MSAA_OPT
+	| R3FLAG_GBUFFER_OPT
+	| R2FLAG_DETAIL_BUMP
+	| R2FLAG_DOF
+	| R2FLAG_SOFT_PARTICLES
+	| R2FLAG_SOFT_WATER
+	| R2FLAG_STEEP_PARALLAX
+	| R2FLAG_SUN_FOCUS
+	| R2FLAG_SUN_TSM
+	| R2FLAG_TONEMAP
+	| R2FLAG_EXP_MT_DETAILS
+	};
+int			ps_r2_GI_photons = 16;											// xrRender_console.cpp:295
+float		ps_r2_GI_clip = EPS_L;											// xrRender_console.cpp:296
+float		ps_r2_GI_refl = .9f;											// xrRender_console.cpp:297
+float		ps_r2_slight_fade = 0.5f;										// xrRender_console.cpp:325
+float		ps_r2_sun_lumscale = 1.0f;	// xrRender_console.cpp:312 fallback ("start_settings"/"sun_lumscale", no advanced_settings in this layer)
+float		r_ssaGLOD_start = 0.f, r_ssaGLOD_end = 0.f;	// r__dsgraph_build.cpp:20 (runtime-computed in r2_R_calculate, not ported)
+
 // ============================================================================
 // Global instances
 // ============================================================================
 CRender RImplementation;
 
-CRender::CRender() : phase(PHASE_NONE), pool(nullptr) {}
+static CLightTarget g_lightTarget;	// live target for light::set_texture (port/light.cpp:84)
+
+CRender::CRender() : phase(PHASE_NONE), pool(nullptr)
+{
+	ZeroMemory(&o, sizeof(o));	// dx10_msaa=0: bgfx has no D3D MSAA accumulator path
+	Target = &g_lightTarget;
+}
 CRender::~CRender()
 {
 	if (pool)
@@ -51,6 +93,25 @@ void bgfxEnsureModelPool()
 {
 	if (!RImplementation.pool)
 		RImplementation.pool = xr_new<CModelPool>();
+}
+
+// CRender::LoadLights — archive_sourse/Layers/xrRenderPC_R4/r4_loader.cpp:325-330, verbatim.
+void CRender::LoadLights(IReader* fs)
+{
+	// lights
+	Lights.Load(fs);
+	Lights.LoadHemi();
+}
+
+// light_Package::clear — SourcesAXR/Layers/xrRender/Light_Package.cpp:4-9, verbatim.
+// Only clear() is defined here: sort/vis_prepare/vis_update need
+// light::vis_prepare/vis_update (light_vis.cpp, not ported), and nothing in
+// this layer calls them (CLight_DB::Update calls clear() only).
+void	light_Package::clear()
+{
+	v_point.clear();
+	v_spot.clear();
+	v_shadowed.clear();
 }
 
 // Submits one particle visual. CParticleEffect::Render feeds its live PAPI
@@ -444,6 +505,7 @@ namespace
 	int                                 s_worldUploaded = 0;
 	int                                 g_worldDiagLogN = 0;
 	bgfx_program_handle_t               s_worldProgram = BGFX_INVALID_HANDLE;
+	bgfx_program_handle_t               s_worldDistortProgram = BGFX_INVALID_HANDLE;
 	bgfx_program_handle_t               s_worldDecalProgram = BGFX_INVALID_HANDLE;
 	bgfx_program_handle_t               s_worldTerrainProgram = BGFX_INVALID_HANDLE;
 
@@ -606,6 +668,16 @@ namespace
 	// names like "effects\glow/glow\glow_red2" (texture paths, mixed slashes).
 	xr_vector<xr_string> g_levelShaders;
 	bool s_worldDecalPass = false;
+// The distortion walk. r4_R_render.cpp collects bDistort visuals into mapDistort
+// during the same build that fills the normal lists, and
+// r__dsgraph_render_distort (r__dsgraph_render.cpp:696-702) replays that list
+// into the mask target later, from phase_combine
+// (r4_rendertarget_phase_combine.cpp:411-437). The port walks the same visual
+// tree once per pass, so the mask geometry is its own walk: kDistortView is
+// ordered right before the combine that reads the mask, which is what keeps
+// "filled before read" true without a second scene submission.
+bool s_worldDistortPass = false;
+bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 
 	// Children of flora impostors (MT_LOD / FLOD) are present in the level's
 	// Visuals array as top-level entries too (referenced by OGF_CHILDREN_L),
@@ -1458,6 +1530,23 @@ namespace
 		++dg.drawn;
 	}
 
+	// Space-warp models. In the reference this is a flag on the shader element,
+	// not on its name: r__dsgraph_build.cpp:70-71 reads the l_special element
+	// (E[4]) and files the visual into mapDistort when
+	//   RImplementation.o.distortion && sh_d && sh_d->flags.bDistort
+	//                            && pmask[sh_d->flags.iPriority/2]
+	// The port has no shader-flag table, so the materials that declare
+	// ": distort (true)" in l_special are matched by name. That set is closed and
+	// small - r3/models_xdistort.s, models_xdistortinv.s, models_xdistortcolor.s,
+	// models_xdistortcolorl.s, models_xdistortcolorlinv.s, plus the two particle
+	// scripts the particle module claims (particles_xadd.s, particles_xdistort.s) -
+	// and the level carries the bare "models\xdistort*" spellings, so a substring
+	// test on "xdistort" covers every one of them regardless of path separator.
+	static bool bgfxWorldIsDistortShader(const char* sh)
+	{
+		return sh && sh[0] && strstr(sh, "xdistort") != nullptr;
+	}
+
 	void bgfxWorldDrawMesh(IRender_Mesh* mesh, u16 shaderId, WorldDiag& dg, bool isTree, const float* treeXform = nullptr)
 	{
 		if (!mesh || !mesh->p_rm_Vertices || !mesh->p_rm_Indices)
@@ -1481,8 +1570,18 @@ namespace
 			return;
 		}
 
-        const char* sh = bgfxLevelShaderName(shaderId);
-        const WorldDecalKind decalKind = bgfxWorldDecalKind(sh);
+	const char* sh = bgfxLevelShaderName(shaderId);
+	// Space-warp models never touch the G-buffer. In the reference the l_special
+	// element is pulled out into mapDistort at build time (r__dsgraph_build.cpp:70-77)
+	// and the normal selection below then never sees that visual again; the sun
+	// shadow map likewise only walks the ordinary lists, so a distortion model
+	// casts no shadow there either.
+	const bool isDistort = bgfxWorldIsDistortShader(sh);
+	if (isDistort != s_worldDistortPass)
+		return;
+	if (isDistort && bgfxHDR::ShadowPassActive())
+		return;
+	const WorldDecalKind decalKind = bgfxWorldDecalKind(sh);
         const bool isDecal = (decalKind != WDK_NONE);
         if (isDecal != s_worldDecalPass)
             return;
@@ -1590,6 +1689,14 @@ namespace
 		}
 		if (bgfxIsValid(g_worldSampler))
 			bgfx_set_texture(0, g_worldSampler, tex, UINT32_MAX);
+		// A space-warp model reads its own base texture as the mask source:
+		// r3/models_xdistort.s l_special binds BOTH s_base and s_distort to
+		// t_base, so the distortion field is the model's own texture, not a
+		// separate sampler slot. The uniform name still has to differ, because
+		// bgfx binds a texture by the uniform the program declares - the distort
+		// pixel stage declares s_distort (particle_distort.ps:19), not s_base.
+		if (isDistort && bgfxIsValid(s_worldDistortSampler))
+			bgfx_set_texture(0, s_worldDistortSampler, tex, UINT32_MAX);
 		// Level lightmap (the reference `s_hemi`). The G-buffer writer needs
 		// BOTH halves of the reference's USE_LM_HEMI split: a lightmap texture
 		// and the lightmap uv to sample it with, which is the vertex TEXCOORD1
@@ -1637,7 +1744,23 @@ namespace
 			bgfx_set_uniform(g_worldAlphaCtrl, alphaCtrl, 1);
 
 		uint64_t st = WORLD_STATE;
-		if (decalKind == WDK_ALPHA)
+		if (isDistort)
+		{
+			// r3/models_xdistort.s l_special:
+			//   : blend (true, blend.srccolor, blend.invsrcalpha)
+			//   : zb    (true, false)   - depth test on, depth write off
+			// The mask is a field, not a surface: writing depth would occlude the
+			// overlapping anomalies, and the reference pairs the blend with
+			// z-write off for exactly that reason. CULL_CCW is set by the pass
+			// itself (r4_rendertarget_phase_combine.cpp:430), not per material.
+			st = BGFX_STATE_WRITE_RGB
+				| BGFX_STATE_WRITE_A
+				| BGFX_STATE_DEPTH_TEST_LEQUAL
+				| BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_COLOR, BGFX_STATE_BLEND_INV_SRC_ALPHA)
+				| BGFX_STATE_CULL_CCW
+				| BGFX_STATE_MSAA;
+		}
+		else if (decalKind == WDK_ALPHA)
 		{
 			st = BGFX_STATE_WRITE_RGB
 				| BGFX_STATE_DEPTH_TEST_LEQUAL
@@ -1659,15 +1782,17 @@ namespace
 				| BGFX_STATE_MSAA;
 		}
 		bgfx_set_state(st, 0);
-		bgfx_program_handle_t prog = s_worldProgram;
-		if (isDecal && bgfxIsValid(s_worldDecalProgram))
-			prog = s_worldDecalProgram;
-		else if (hasValidTerrain)
-			prog = s_worldTerrainProgram;
+	bgfx_program_handle_t prog = s_worldProgram;
+	if (isDistort)
+		prog = s_worldDistortProgram;
+	else if (isDecal && bgfxIsValid(s_worldDecalProgram))
+		prog = s_worldDecalProgram;
+	else if (hasValidTerrain)
+		prog = s_worldTerrainProgram;
 		if (treeXform)
 			bgfx_set_transform(treeXform, 1);
 		bgfxSetFogUniforms();
-		bgfx_submit(bgfxHDR::kSceneView, prog, 0, BGFX_DISCARD_ALL);
+		bgfx_submit(isDistort ? bgfxHDR::kDistortView : bgfxHDR::kSceneView, prog, 0, BGFX_DISCARD_ALL);
 		if (treeXform)
 		{
 			static const float s_identityXform[16] =
@@ -1947,8 +2072,9 @@ namespace
 			if (!s_worldDecalPass && !bgfxHDR::ShadowPassActive())
 			{
 				bgfxDrawParticleVisual(v);
-				++dg.drawn;
-			}
+		++dg.drawn;
+	}
+
 			break;
 		default:
 			++dg.skipType;
@@ -1982,6 +2108,7 @@ extern "C"
 	void bgfxModelDelete(void** V, int bDiscard)
 	{
 		IRenderVisual* v = static_cast<IRenderVisual*>(*V);
+		bgfxCROSErase(v);
 		RImplementation.model_Delete(v, bDiscard);
 		*V = v;
 	}
@@ -2093,6 +2220,16 @@ extern "C"
 			s_worldDecalProgram = bgfxWorldDecalProgramGet();
 		if (s_worldTerrainProgram.idx == 0xFFFF)
 			s_worldTerrainProgram = bgfxWorldTerrainProgramGet();
+		if (s_worldDistortProgram.idx == 0xFFFF)
+		{
+			s_worldDistortProgram = bgfxWorldDistortProgramGet();
+			// The distortion pixel stage samples s_distort (particle_distort.ps:19)
+			// while the static path binds s_base at the same slot, so the warp pass
+			// needs its own uniform handle. Created lazily so a level with no
+			// space-warp geometry never allocates one.
+			if (bgfxIsValid(s_worldDistortProgram) && s_worldDistortSampler.idx == 0xFFFF)
+				s_worldDistortSampler = bgfx_create_uniform("s_distort", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+		}
 
 		if (!s_flodChildrenReady)
 		{
@@ -2136,7 +2273,29 @@ extern "C"
 			bgfxWorldDrawVisual(v, g_worldDiag);
 		}
 
-		// pass 2: projected decals (wallmark blend/multiply), on top of base surfaces
+		// pass 2: space-warp models into the distortion mask.
+		//   r4_rendertarget_phase_combine.cpp:411-437 fills rt_Generic_1 (cleared
+		//   to 127,127,0,127) by replaying mapDistort, which r__dsgraph_build.cpp:70-77
+		//   filled during the same walk that built the ordinary lists. kDistortView
+		//   is ordered immediately before the combine that samples the mask, so the
+		//   mask is always filled before it is read - the same ordering guarantee
+		//   the reference gets from running the pass inside phase_combine.
+		//   Skipped entirely when the level has no space-warp geometry, which is
+		//   the common case and costs one shader-name test per visual.
+		{
+			s_worldDistortPass = true;
+			++s_worldFrameMarker;
+			for (IRenderVisual* V0 : RImplementation.Visuals)
+			{
+				dxRender_Visual* v = static_cast<dxRender_Visual*>(V0);
+				if (s_flodChildren.find(v) != s_flodChildren.end())
+					continue;
+				bgfxWorldDrawVisual(v, g_worldDiag);
+			}
+			s_worldDistortPass = false;
+		}
+
+		// pass 3: projected decals (wallmark blend/multiply), on top of base surfaces
 		s_worldDecalPass = true;
 		++s_worldFrameMarker;
 		for (IRenderVisual* V0 : RImplementation.Visuals)
@@ -2282,6 +2441,8 @@ extern "C"
 	xr_map<const void*, bgfx_index_buffer_handle_t>  s_modelIbh;
 	bgfx_uniform_handle_t s_skinBones = BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t s_skinSampler = BGFX_INVALID_HANDLE;
+	bgfx_uniform_handle_t s_hemiCubePos = BGFX_INVALID_HANDLE;
+	bgfx_uniform_handle_t s_hemiCubeNeg = BGFX_INVALID_HANDLE;
 
 	bgfx_vertex_layout_handle_t bgfxSkinLayoutGet(u32 mode)
 	{
@@ -2427,6 +2588,23 @@ extern "C"
 		}
 		if (bgfxIsValid(s_skinSampler))
 			bgfx_set_texture(0, s_skinSampler, tex, UINT32_MAX);
+
+		if (!bgfxIsValid(s_hemiCubePos))
+			s_hemiCubePos = bgfx_create_uniform("hemi_cube_pos_faces", BGFX_UNIFORM_TYPE_VEC4, 1);
+		if (!bgfxIsValid(s_hemiCubeNeg))
+			s_hemiCubeNeg = bgfx_create_uniform("hemi_cube_neg_faces", BGFX_UNIFORM_TYPE_VEC4, 1);
+		Fmatrix objectXform;
+		CopyMemory(&objectXform, xform, sizeof(objectXform));
+		const float* hemiCube = bgfxCROSForSubmit(K, objectXform, K->getVisData(), (CObject*)K);
+		if (hemiCube)
+		{
+			const float pos[4] = { hemiCube[BGFX_CROS_POS_X], hemiCube[BGFX_CROS_POS_Y], hemiCube[BGFX_CROS_POS_Z], 0.f };
+			const float neg[4] = { hemiCube[BGFX_CROS_NEG_X], hemiCube[BGFX_CROS_NEG_Y], hemiCube[BGFX_CROS_NEG_Z], 0.f };
+			if (bgfxIsValid(s_hemiCubePos))
+				bgfx_set_uniform(s_hemiCubePos, pos, 1);
+			if (bgfxIsValid(s_hemiCubeNeg))
+				bgfx_set_uniform(s_hemiCubeNeg, neg, 1);
+		}
 
 		bgfx_set_vertex_buffer_with_layout(0, vbh, fv->vBase, vCount, layout);
 		bgfx_set_index_buffer(ibh, iBase, iCount);
