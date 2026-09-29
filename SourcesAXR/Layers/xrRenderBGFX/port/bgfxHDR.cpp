@@ -33,6 +33,7 @@ namespace
     bgfx_uniform_handle_t s_tonemapSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_positionSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_bloomSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_distortSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_exposure = BGFX_INVALID_HANDLE;
     // AXR r3 fog globals (game_unpacked/shaders/r3 -> Blender_Recorder_StandartBinding.cpp).
     // u_view is NOT here on purpose: bgfx_shader.sh already declares it as a predefined
@@ -146,6 +147,19 @@ namespace
     // one has its own: the pass reads the lit image, so it cannot write into it.
     bgfx_frame_buffer_handle_t s_hdrHighFb = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_hdrHigh = BGFX_INVALID_HANDLE;
+    // Distortion mask (AXR rt_Generic_1, D3DFMT_A8R8G8B8,
+    // r4_rendertarget.cpp:490, cleared to the neutral 127,127,0,127,
+    // r4_rendertarget_phase_combine.cpp:419-423). Full-res 8-bit, its own
+    // target: the combine samples it while the distort quads write it, so it
+    // cannot share the combine's target. s_distortOk is the per-frame switch:
+    // 1 when this frame's distort pass bound the target, so the combine knows
+    // whether s_distort holds a value or the neutral fallback.
+    bgfx_frame_buffer_handle_t s_hdrDistortFb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_hdrDistort = BGFX_INVALID_HANDLE;
+    bool s_distortOk = false;
+    // 1x1 texture holding the neutral 127,127,0,127, handed out by
+    // GetDistortTexture() when the pass could not run this frame.
+    bgfx_texture_handle_t s_distortFallback = BGFX_INVALID_HANDLE;
     bgfx_program_handle_t s_highProgram = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_highSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_highTonemapSampler = BGFX_INVALID_HANDLE;
@@ -286,13 +300,17 @@ namespace
             bgfx_destroy_texture(s_hdrLit);
         if (bgfxIsValid(s_hdrHigh))
             bgfx_destroy_texture(s_hdrHigh);
+        if (bgfxIsValid(s_hdrDistort))
+            bgfx_destroy_texture(s_hdrDistort);
         s_hdrColor = BGFX_INVALID_HANDLE;
         s_hdrPosition = BGFX_INVALID_HANDLE;
         s_hdrGbuf = BGFX_INVALID_HANDLE;
         s_hdrDepth = BGFX_INVALID_HANDLE;
         s_hdrLit = BGFX_INVALID_HANDLE;
         s_hdrHigh = BGFX_INVALID_HANDLE;
+        s_hdrDistort = BGFX_INVALID_HANDLE;
         s_highOk = false;
+        s_distortOk = false;
     }
 
     void DestroyLuminanceTargets()
@@ -566,6 +584,8 @@ namespace
             bgfx_destroy_uniform(s_positionSampler);
         if (bgfxIsValid(s_bloomSampler))
             bgfx_destroy_uniform(s_bloomSampler);
+        if (bgfxIsValid(s_distortSampler))
+            bgfx_destroy_uniform(s_distortSampler);
         if (bgfxIsValid(s_exposure))
             bgfx_destroy_uniform(s_exposure);
         if (bgfxIsValid(s_fogParams))
@@ -585,6 +605,7 @@ namespace
         s_tonemapSampler = BGFX_INVALID_HANDLE;
         s_positionSampler = BGFX_INVALID_HANDLE;
         s_bloomSampler = BGFX_INVALID_HANDLE;
+        s_distortSampler = BGFX_INVALID_HANDLE;
         s_exposure = BGFX_INVALID_HANDLE;
         s_fogParams = BGFX_INVALID_HANDLE;
         s_fogColor = BGFX_INVALID_HANDLE;
@@ -1504,8 +1525,9 @@ namespace
 
     bool EnsureCombineProgram()
     {
-        if (bgfxIsValid(s_combineProgram) && bgfxIsValid(s_hdrSampler) && bgfxIsValid(s_tonemapSampler) &&
-            bgfxIsValid(s_positionSampler) && bgfxIsValid(s_bloomSampler) && bgfxIsValid(s_exposure) &&
+    if (bgfxIsValid(s_combineProgram) && bgfxIsValid(s_hdrSampler) && bgfxIsValid(s_tonemapSampler) &&
+        bgfxIsValid(s_positionSampler) && bgfxIsValid(s_bloomSampler) && bgfxIsValid(s_distortSampler) &&
+        bgfxIsValid(s_exposure) &&
             bgfxIsValid(s_fogParams) && bgfxIsValid(s_fogColor) && bgfxIsValid(s_lowlandFogParams) &&
             bgfxIsValid(s_sunDir) && bgfxIsValid(s_sunColor) && bgfxIsValid(s_sunSpec))
             return true;
@@ -1554,6 +1576,7 @@ namespace
         s_tonemapSampler = bgfx_create_uniform("s_tonemap", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         s_positionSampler = bgfx_create_uniform("s_position", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         s_bloomSampler = bgfx_create_uniform("s_bloom", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_distortSampler = bgfx_create_uniform("s_distort", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         s_exposure = bgfx_create_uniform("u_exposure", BGFX_UNIFORM_TYPE_VEC4, 1);
         s_fogParams = bgfx_create_uniform("u_fogParams", BGFX_UNIFORM_TYPE_VEC4, 1);
         s_fogColor = bgfx_create_uniform("u_fogColor", BGFX_UNIFORM_TYPE_VEC4, 1);
@@ -1562,7 +1585,7 @@ namespace
         s_sunColor = bgfx_create_uniform("u_sunColor", BGFX_UNIFORM_TYPE_VEC4, 1);
     s_sunSpec = bgfx_create_uniform("u_sunSpec", BGFX_UNIFORM_TYPE_VEC4, 1);
         if (!bgfxIsValid(s_hdrSampler) || !bgfxIsValid(s_tonemapSampler) || !bgfxIsValid(s_positionSampler) ||
-            !bgfxIsValid(s_bloomSampler) ||
+            !bgfxIsValid(s_bloomSampler) || !bgfxIsValid(s_distortSampler) ||
             !bgfxIsValid(s_exposure) || !bgfxIsValid(s_fogParams) || !bgfxIsValid(s_fogColor) ||
     !bgfxIsValid(s_lowlandFogParams) || !bgfxIsValid(s_sunDir) || !bgfxIsValid(s_sunColor) ||
     !bgfxIsValid(s_sunSpec))
@@ -1961,9 +1984,10 @@ namespace
     //                                between package.v_point and package.v_spot
     //   r2_R_lights.cpp:33-48        isLightVisible(): the distance / behind-camera test
     //   r2_R_lights.cpp:191-271      accum_point / accum_spot over those two vectors
-    // The registry this walks is bgfxDynamicLights() (bgfxRenderInterface.h), the port's
-    // stand-in for the reference's spatial query, which it cannot have: the port's light
-    // class is a plain IRender_Light and never registers a spatial.
+    // The lamp set comes from the spatial DB through RImplementation.lstSpatial,
+    // refilled here every frame by g_SpatialSpace->q_box (r2_R_calculate.cpp:58-73
+    // pattern): every light set_active() registers (light.cpp:113-137) is visible
+    // to it, level v_static lamps and game-created dynamics alike.
     //
     // Not carried over, all of it a per-light shadow-map feature the port does not have
     // and which is a separate stage: the bShadow split (light.cpp:305), the six omniparts
@@ -1984,9 +2008,15 @@ namespace
         // ps_r__opt_dist, the reference's own cull distance (xrRender_console.cpp:472).
         const float kOptDist = 100.f;
 
-        const std::vector<bgfxLight*>& all = bgfxDynamicLights();
+        if (!g_pGameLevel || !g_SpatialSpace)
+            return 0;
+        const Fvector bb_size = { kOptDist, kOptDist, kOptDist };
+        g_SpatialSpace->q_box(RImplementation.lstSpatial, 0, STYPE_LIGHTSOURCE, Device.vCameraPosition, bb_size);
         u32 count = 0;
-        for (u32 i = 0; i < all.size(); ++i)
+        u32 n_static_skip = 0;
+        u32 n_type_skip = 0;
+        u32 n_dist_skip = 0;
+        for (u32 i = 0; i < RImplementation.lstSpatial.size(); ++i)
         {
             if (count >= _capacity)
             {
@@ -1994,41 +2024,62 @@ namespace
                 if (!s_warned)
                 {
                     s_warned = true;
-                    LogInfo("[BGFX] dynamic lights: %u in the registry, only the first %u are accumulated",
-                        (u32)all.size(), _capacity);
+                    LogInfo("[BGFX] dynamic lights: %u in the spatial query, only the first %u are accumulated",
+                        (u32)RImplementation.lstSpatial.size(), _capacity);
                 }
                 break;
             }
-            bgfxLight* L = all[i];
+            ISpatial* spatial = RImplementation.lstSpatial[i];
+            if (!spatial)
+                continue;
+            light* L = (light*)(spatial->dcast_Light());
             if (!L)
                 continue;
             // light::export_to, the unshadowed branch (light.cpp:362-367): only the
             // omni and spot types reach the accumulators; DIRECT is the sun (the two
             // CLight_DB sun objects, r2_types.h) and REFLECTED is render_indirect's
             // synthetic light (r2_R_lights.cpp:274-313, driven by ps_r2_ls_flags GI).
-            if (L->m_type != IRender_Light::POINT && L->m_type != IRender_Light::SPOT)
+            if (L->flags.type != IRender_Light::POINT && L->flags.type != IRender_Light::SPOT)
+            {
+                ++n_type_skip;
                 continue;
+            }
+
+            // CLight_DB::add_light (Light_DB.cpp:225): static level lamps are
+            // skipped unless R1LIGHTS is set - they live in the lightmaps,
+            // not in the dynamic accumulation pass.
+            if (L->flags.bStatic && !ps_r2_ls_flags.test(R2FLAG_R1LIGHTS))
+            {
+                ++n_static_skip;
+                continue;
+            }
 
             // r2_R_lights.cpp:33-48, isLightVisible.
             Fvector toLight;
-            toLight.sub(L->m_position, Device.vCameraPosition);
+            toLight.sub(L->position, Device.vCameraPosition);
             const float distance = toLight.magnitude();
             toLight.normalize();
             if (distance > kOptDist)
+            {
+                ++n_dist_skip;
                 continue;
-            if (Device.vCameraDirection.dotproduct(toLight) < 0.f && distance > L->m_range)
+            }
+            if (Device.vCameraDirection.dotproduct(toLight) < 0.f && distance > L->range)
+            {
+                ++n_dist_skip;
                 continue;
+            }
 
             // L_R = range * 0.95, the range both accumulators attenuate over
             // (r4_rendertarget_accum_point.cpp:35, r4_rendertarget_accum_spot.cpp:148).
-            const float range = L->m_range * 0.95f;
+            const float range = L->range * 0.95f;
             Fvector L_pos, L_dir;
             // accum_point.cpp:38 / accum_spot.cpp:126, the view-space position, and
             // accum_spot.cpp:127-129, the view-space axis (transform_dir, then the
             // normalize the reference spells out but never reaches - the cone lives in
             // the vertices there, so this port needs the vector itself).
-            Device.mView.transform_tiny(L_pos, L->m_position);
-            Device.mView.transform_dir(L_dir, L->m_direction);
+            Device.mView.transform_tiny(L_pos, L->position);
+            Device.mView.transform_dir(L_dir, L->direction);
             L_dir.normalize_safe();
 
             // accum_point.cpp:104, "Ldynamic_pos" = (L_pos.xyz, att_factor)
@@ -2043,10 +2094,10 @@ namespace
             // by get_LOD() at :124, which is 1 for an unshadowed light (light.cpp:384),
             // so both accumulators see the colour as it is here.
             // accum_point.cpp:105 / accum_spot.cpp:151, "Ldynamic_color" = (L_clr.rgb, L_spec)
-            const float spec = u_diffuse2s(L->m_color.r, L->m_color.g, L->m_color.b);
-            p[4] = L->m_color.r;
-            p[5] = L->m_color.g;
-            p[6] = L->m_color.b;
+            const float spec = u_diffuse2s(L->color.r, L->color.g, L->color.b);
+            p[4] = L->color.r;
+            p[5] = L->color.g;
+            p[6] = L->color.b;
             p[7] = spec;                    // L_spec = u_diffuse2s(L_clr)
 
             // accum_spot.cpp:126-129, the view-space axis of the cone (transform_dir +
@@ -2059,14 +2110,22 @@ namespace
             p[11] = 0.f;
 
             float* q = _params + count * 4;
-            q[0] = (L->m_type == IRender_Light::SPOT) ? 1.f : 0.f;
+            q[0] = (L->flags.type == IRender_Light::SPOT) ? 1.f : 0.f;
             // light.cpp:281, s = 2*range*tanf(cone/2) - the very factor the spot volume
             // is scaled with, so this is the reference's own half-angle, not a fit.
-            q[1] = tanf(L->m_cone * 0.5f);
+            q[1] = tanf(L->cone * 0.5f);
             q[2] = 0.f;
             q[3] = 0.f;
 
             ++count;
+        }
+        // First frames only: why the accumulators see nothing (if they do).
+        static int s_accdiag = 0;
+        if (s_accdiag < 5)
+        {
+            ++s_accdiag;
+            LogInfo("[BGFX][diag] accum walk: spatial=%u count=%u skip_static=%u skip_type=%u skip_dist=%u",
+                (u32)RImplementation.lstSpatial.size(), count, n_static_skip, n_type_skip, n_dist_skip);
         }
         return count;
     }
@@ -2096,8 +2155,8 @@ namespace
         if (count > 0 && !s_logged)
         {
             s_logged = 1;
-            LogInfo("[BGFX] dynamic point/spot accumulators: %u of %u registered lights, first = pos(%f %f %f) range=%f cone=%f",
-                count, (u32)bgfxDynamicLights().size(),
+            LogInfo("[BGFX] dynamic point/spot accumulators: %u of %u spatial lights, first = pos(%f %f %f) range=%f cone=%f",
+                count, (u32)RImplementation.lstSpatial.size(),
                 s_lightData[0], s_lightData[1], s_lightData[2],
                 sqrtf(1.f / s_lightData[3]) / 0.95f,
                 atanf(s_lightParamData[1]) * 2.f);
@@ -2208,6 +2267,12 @@ namespace bgfxHDR
         // which is why the bright pass has to run before the luminance chain and
         // before the high target is reused for anything else.
         s_hdrHigh = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
+        // Distortion mask (AXR rt_Generic_1, r4_rendertarget.cpp:490): full-res
+        // 8-bit, 1:1 with the reference D3DFMT_A8R8G8B8 - the offset encoding
+        // (127 = zero, def_distort = 0.05) is defined against 8-bit steps, so
+        // this is the one target that does NOT follow the 16F colour policy.
+        s_hdrDistort = bgfx_create_texture_2d(_width, _height, false, 1,
+            BGFX_TEXTURE_FORMAT_RGBA8, colorFlags, nullptr, 0);
         // SSAO target: half resolution, because the reference renders
         // r2_RT_ssao_temp through a viewport of dwWidth/2 x dwHeight/2
         // (r4_rendertarget_phase_ssao.cpp:52-55) and reads the result back
@@ -2215,7 +2280,8 @@ namespace bgfxHDR
         // the same values. R16F, as D3DFMT_R16F (r4_rendertarget.cpp:861);
         // EnsureSsaoTargets() below builds it once the size is known.
         if (!bgfxIsValid(s_hdrColor) || !bgfxIsValid(s_hdrPosition) || !bgfxIsValid(s_hdrGbuf) ||
-            !bgfxIsValid(s_hdrDepth) || !bgfxIsValid(s_hdrLit) || !bgfxIsValid(s_hdrHigh))
+            !bgfxIsValid(s_hdrDepth) || !bgfxIsValid(s_hdrLit) || !bgfxIsValid(s_hdrHigh) ||
+            !bgfxIsValid(s_hdrDistort))
         {
             LogError("[BGFX] HDR target texture create failed (%ux%u)", _width, _height);
             DestroyTextures();
@@ -2273,6 +2339,21 @@ namespace bgfxHDR
             DestroyTextures();
             return false;
         }
+        // Distort target: the 8-bit mask plus the scene depth, i.e. the bgfx
+        // twin of u_setrt(rt_Generic_1,0,0,HW.pBaseZB)
+        // (r4_rendertarget_phase_combine.cpp:422) - the same attachment pair
+        // the forward target uses (GetForwardFrameBuffer), because the distort
+        // materials are `: zb (true,false)` (particles_xadd.s:23,
+        // particles_xdistort.s:5): depth test on, depth write off.
+        bgfx_texture_handle_t distortAttachment[2] = { s_hdrDistort, s_hdrDepth };
+        s_hdrDistortFb = bgfx_create_frame_buffer_from_handles(2, distortAttachment, false);
+        if (!bgfxIsValid(s_hdrDistortFb))
+        {
+            LogError("[BGFX] Distort framebuffer create failed (%ux%u)", _width, _height);
+            s_hdrDistortFb = BGFX_INVALID_HANDLE;
+            DestroyTextures();
+            return false;
+        }
         LogInfo("[BGFX] HDR target created: %ux%u color=%d position=%d gbuf=%d depth=%d fb=%u litfb=%u highfb=%u",
             _width, _height, (int)s_colorFormat, (int)s_positionFormat, (int)s_gbufFormat,
             (int)s_depthFormat, s_hdrFb.idx, s_hdrLitFb.idx, s_hdrHighFb.idx);
@@ -2288,6 +2369,8 @@ namespace bgfxHDR
         return true;
     }
 
+    void DestroyDistort();
+
     void DestroyHDRTarget()
     {
         if (bgfxIsValid(s_hdrFb))
@@ -2299,6 +2382,9 @@ namespace bgfxHDR
         if (bgfxIsValid(s_hdrHighFb))
             bgfx_destroy_frame_buffer(s_hdrHighFb);
         s_hdrHighFb = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_hdrDistortFb))
+            bgfx_destroy_frame_buffer(s_hdrDistortFb);
+        s_hdrDistortFb = BGFX_INVALID_HANDLE;
         if (bgfxIsValid(s_hdrAlbedoFb))
             bgfx_destroy_frame_buffer(s_hdrAlbedoFb);
         s_hdrAlbedoFb = BGFX_INVALID_HANDLE;
@@ -2309,6 +2395,7 @@ namespace bgfxHDR
         DestroyCombineProgram();
         DestroyResolveProgram();
         DestroyHighProgram();
+        DestroyDistort();
         DestroyGbufDebugProgram();
         DestroyBloomPrograms();
         DestroyBloomTargets();
@@ -2822,6 +2909,68 @@ namespace bgfxHDR
         return BGFX_INVALID_HANDLE;
     }
 
+    void DestroyDistort()
+    {
+        if (bgfxIsValid(s_distortFallback))
+            bgfx_destroy_texture(s_distortFallback);
+        s_distortFallback = BGFX_INVALID_HANDLE;
+        s_distortOk = false;
+    }
+
+    bgfx_frame_buffer_handle_t GetDistortFrameBuffer()
+    {
+        if (bgfxIsValid(s_hdrDistortFb))
+            return s_hdrDistortFb;
+        return BGFX_INVALID_HANDLE;
+    }
+
+    // The 1x1 neutral 127,127,0,127 the combine falls back to when the distort
+    // pass could not run: the reference clears rt_Generic_1 to exactly this
+    // value every frame (r4_rendertarget_phase_combine.cpp:419-423), so a frame
+    // with no distort geometry reads the clear value there - and the same clear
+    // value here. With it bound the combine math (offset 0, distort.z 0) is a
+    // no-op by construction.
+    bgfx_texture_handle_t GetDistortTexture()
+    {
+        if (s_distortOk && bgfxIsValid(s_hdrDistort))
+            return s_hdrDistort;
+        if (!bgfxIsValid(s_distortFallback))
+        {
+            const uint64_t flags = BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP |
+                BGFX_TEXTURE_MIN_POINT | BGFX_TEXTURE_MAG_POINT | BGFX_TEXTURE_MIP_POINT;
+            // 127,127,0,127 in RGBA8 bytes: the neutral zero-offset mask.
+            const uint8_t neutral[4] = { 127, 127, 0, 127 };
+            const bgfx_memory_t* mem = bgfx_copy(neutral, (uint32_t)sizeof(neutral));
+            s_distortFallback = bgfx_create_texture_2d(1, 1, false, 1,
+                BGFX_TEXTURE_FORMAT_RGBA8, flags, mem, 0);
+            if (!bgfxIsValid(s_distortFallback))
+            {
+                s_distortFallback = BGFX_INVALID_HANDLE;
+                return BGFX_INVALID_HANDLE;
+            }
+        }
+        return s_distortFallback;
+    }
+
+    bool DistortPass()
+    {
+        s_distortOk = false;
+        if (!IsReady() || !bgfxIsValid(s_hdrDistortFb))
+            return false;
+
+        bgfx_set_view_frame_buffer(kDistortView, s_hdrDistortFb);
+        bgfx_set_view_rect(kDistortView, 0, 0, s_width, s_height);
+        // r4_rendertarget_phase_combine.cpp:419-423, the neutral clear. bgfx
+        // clear colour is 0xRRGGBBAA: 127,127,0,127.
+        bgfx_set_view_clear(kDistortView, BGFX_CLEAR_COLOR, 0x7F7F007F, 1.0f, 0);
+        bgfx_set_view_mode(kDistortView, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(kDistortView, Device.mView.m, Device.mProject.m);
+        bgfx_touch(kDistortView);
+
+        s_distortOk = true;
+        return true;
+    }
+
     // The swap of r2_RT_luminance_cur / r2_RT_luminance_dest. The reference performs it
     // at the end of phase_combine (r4_rendertarget_phase_combine.cpp:678), which is why
     // the sky, the high pass and combine_1 all read the previous frame's tm_scale. The
@@ -2999,6 +3148,15 @@ namespace bgfxHDR
         const bgfx_texture_handle_t bloom = GetBloomTexture();
         if (bgfxIsValid(bloom))
             bgfx_set_texture(3, s_bloomSampler, bloom, 0);
+        // The distortion mask (AXR s_distort -> r2_RT_generic1,
+        // blender_combine.cpp:125/:152): the distort target when the pass ran,
+        // the neutral 1x1 127,127,0,127 otherwise - the reference clear value
+        // on a frame with no distort geometry
+        // (r4_rendertarget_phase_combine.cpp:419-423). The sampler is always
+        // bound: with the neutral the combine math is a no-op by construction.
+        const bgfx_texture_handle_t distort = GetDistortTexture();
+        if (bgfxIsValid(distort))
+            bgfx_set_texture(4, s_distortSampler, distort, 0);
         bgfx_set_uniform(s_exposure, exposure, 1);
         bgfx_submit(kCombineView, s_combineProgram, 0, BGFX_DISCARD_ALL);
         return true;
