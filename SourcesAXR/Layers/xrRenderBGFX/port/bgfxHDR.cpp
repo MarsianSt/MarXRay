@@ -2564,6 +2564,44 @@ namespace
         return false;
     }
 
+    // m_Shadow of r4_rendertarget_accum_spot.cpp:82-101, as an abstract
+    // matrix product (row/column storage is converted below):
+    //   m_Shadow = m_TexelAdjust * X.S.project * X.S.view * inverse(mView)
+    // with the slot-box TexelAdjust of :89-94. Only valid for a packed light -
+    // the fit rode the world pass (SpotSmapCollect), so X.S is this frame's.
+    // OMNIPART faces use the same formula: the reference accumulates them
+    // through accum_spot (r2_R_lights.cpp:219), whose :82-101 block does not
+    // special-case the face type.
+    void SpotShadowMatrix(light* L, float* m)
+    {
+        const float smapsize = float(kSunSmapSize);
+        const float fTexelOffs = (.5f / smapsize);
+        const float view_dim = float(L->X.S.size - 2) / smapsize;
+        const float view_sx = float(L->X.S.posX + 1) / smapsize;
+        const float view_sy = float(L->X.S.posY + 1) / smapsize;
+        Fmatrix mTexelAdjust;
+        mTexelAdjust._11 = view_dim / 2.f; mTexelAdjust._12 = 0.0f;              mTexelAdjust._13 = 0.0f;             mTexelAdjust._14 = 0.0f;
+        mTexelAdjust._21 = 0.0f;            mTexelAdjust._22 = -view_dim / 2.f;   mTexelAdjust._23 = 0.0f;             mTexelAdjust._24 = 0.0f;
+        mTexelAdjust._31 = 0.0f;            mTexelAdjust._32 = 0.0f;              mTexelAdjust._33 = kSpotDepthScale; mTexelAdjust._34 = 0.0f;
+        mTexelAdjust._41 = view_dim / 2.f + view_sx + fTexelOffs;
+        mTexelAdjust._42 = view_dim / 2.f + view_sy + fTexelOffs;
+        mTexelAdjust._43 = kSpotDepthBias; mTexelAdjust._44 = 1.0f;
+
+        Fmatrix xf_world;
+        xf_world.invert(Device.mView);
+        Fmatrix xf_project;
+        xf_project.mul(mTexelAdjust, L->X.S.project);
+        Fmatrix mShadow;
+        mShadow.mul(L->X.S.view, xf_world);
+        mShadow.mulA_44(xf_project);
+        // Fmatrix stores row-major (_rc is row r, column c); the bgfx
+        // mat4 uniform wants column-major, i.e. each column in sequence.
+        m[0] = mShadow._11; m[1] = mShadow._21; m[2] = mShadow._31; m[3] = mShadow._41;
+        m[4] = mShadow._12; m[5] = mShadow._22; m[6] = mShadow._32; m[7] = mShadow._42;
+        m[8] = mShadow._13; m[9] = mShadow._23; m[10] = mShadow._33; m[11] = mShadow._43;
+        m[12] = mShadow._14; m[13] = mShadow._24; m[14] = mShadow._34; m[15] = mShadow._44;
+    }
+
     u32 CollectDynamicLights(float* _lights, float* _params, float* _shadow, u32 _capacity)
     {
         // ps_r__opt_dist, the reference's own cull distance (xrRender_console.cpp:472).
@@ -2631,6 +2669,14 @@ namespace
                 continue;
             }
 
+            // A shadowed POINT never accumulates itself: light::export_to fans
+            // it out into six OMNIPART faces (light.cpp:307-355) and the faces
+            // accumulate through accum_spot (r2_R_lights.cpp:214-221). The faces
+            // arrive below from this frame's s_spotShadowed; taking the original
+            // here too would light the scene twice.
+            if (L->flags.bShadow && L->flags.type == IRender_Light::POINT)
+                continue;
+
             // L_R = range * 0.95, the range both accumulators attenuate over
             // (r4_rendertarget_accum_point.cpp:35, r4_rendertarget_accum_spot.cpp:148).
             const float range = L->range * 0.95f;
@@ -2678,54 +2724,64 @@ namespace
             // SE_L_NORMAL / SE_L_FULLSIZE vs SE_L_UNSHADOWED
             // (r4_rendertarget_accum_spot.cpp:134-142): a shadowed spot with a
             // packed atlas slot samples it, everything else runs unshadowed.
-            // OMNIPART is the six-face point shadow path - a later stage, always 0.
             const bool spotShadowed = L->flags.bShadow &&
-                L->flags.type == IRender_Light::SPOT && SpotSmapHasSlot(L);
+                (L->flags.type == IRender_Light::SPOT || L->flags.type == IRender_Light::OMNIPART) &&
+                SpotSmapHasSlot(L);
             q[2] = spotShadowed ? 1.f : 0.f;
             q[3] = 0.f;
 
-            // m_Shadow of r4_rendertarget_accum_spot.cpp:82-101, as an abstract
-            // matrix product (row/column storage is converted below):
-            //   m_Shadow = m_TexelAdjust * X.S.project * X.S.view * inverse(mView)
-            // with the slot-box TexelAdjust of :89-94. Only valid when
-            // spotShadowed - the fit rode this same walk (SpotSmapCollect ran in
-            // the world pass before the resolve), so X.S is this frame's.
             float* m = _shadow + count * 16;
             if (spotShadowed)
-            {
-                const float smapsize = float(kSunSmapSize);
-                const float fTexelOffs = (.5f / smapsize);
-                const float view_dim = float(L->X.S.size - 2) / smapsize;
-                const float view_sx = float(L->X.S.posX + 1) / smapsize;
-                const float view_sy = float(L->X.S.posY + 1) / smapsize;
-                Fmatrix mTexelAdjust;
-                mTexelAdjust._11 = view_dim / 2.f; mTexelAdjust._12 = 0.0f;              mTexelAdjust._13 = 0.0f;             mTexelAdjust._14 = 0.0f;
-                mTexelAdjust._21 = 0.0f;            mTexelAdjust._22 = -view_dim / 2.f;   mTexelAdjust._23 = 0.0f;             mTexelAdjust._24 = 0.0f;
-                mTexelAdjust._31 = 0.0f;            mTexelAdjust._32 = 0.0f;              mTexelAdjust._33 = kSpotDepthScale; mTexelAdjust._34 = 0.0f;
-                mTexelAdjust._41 = view_dim / 2.f + view_sx + fTexelOffs;
-                mTexelAdjust._42 = view_dim / 2.f + view_sy + fTexelOffs;
-                mTexelAdjust._43 = kSpotDepthBias; mTexelAdjust._44 = 1.0f;
-
-                Fmatrix xf_world;
-                xf_world.invert(Device.mView);
-                Fmatrix xf_project;
-                xf_project.mul(mTexelAdjust, L->X.S.project);
-                Fmatrix mShadow;
-                mShadow.mul(L->X.S.view, xf_world);
-                mShadow.mulA_44(xf_project);
-                // Fmatrix stores row-major (_rc is row r, column c); the bgfx
-                // mat4 uniform wants column-major, i.e. each column in sequence.
-                m[0] = mShadow._11; m[1] = mShadow._21; m[2] = mShadow._31; m[3] = mShadow._41;
-                m[4] = mShadow._12; m[5] = mShadow._22; m[6] = mShadow._32; m[7] = mShadow._42;
-                m[8] = mShadow._13; m[9] = mShadow._23; m[10] = mShadow._33; m[11] = mShadow._43;
-                m[12] = mShadow._14; m[13] = mShadow._24; m[14] = mShadow._34; m[15] = mShadow._44;
-            }
+                SpotShadowMatrix(L, m);
             else
             {
                 for (int k = 0; k < 16; ++k)
                     m[k] = 0.f;
             }
 
+            ++count;
+        }
+        // The OMNIPART faces a shadowed POINT fanned out into (light.cpp:307-355).
+        // The reference accumulates them through accum_spot (r2_R_lights.cpp:214-221)
+        // with the s_point shader (accum_spot.cpp:15-22) but the spot m_Shadow
+        // (:82-101, no face special-case), so here they ride the SPOT branch of
+        // the merged loop: cone is PI/2 per face (export_to :319), the axis is
+        // the face direction, and the colour carries get_LOD() (accum_spot.cpp:124,
+        // which the unshadowed path above skips because it is 1 there).
+        for (u32 i = 0; i < (u32)s_spotShadowed.size() && count < _capacity; ++i)
+        {
+            light* L = s_spotShadowed[i];
+            if (!L || L->flags.type != IRender_Light::OMNIPART)
+                continue;
+            const float range = L->range * 0.95f;
+            Fvector L_pos, L_dir;
+            Device.mView.transform_tiny(L_pos, L->position);
+            Device.mView.transform_dir(L_dir, L->direction);
+            L_dir.normalize_safe();
+
+            const float lod = L->get_LOD();
+            float* p = _lights + count * 12;
+            p[0] = L_pos.x;
+            p[1] = L_pos.y;
+            p[2] = L_pos.z;
+            p[3] = 1.f / (range * range);
+            const float spec = u_diffuse2s(L->color.r * lod, L->color.g * lod, L->color.b * lod);
+            p[4] = L->color.r * lod;
+            p[5] = L->color.g * lod;
+            p[6] = L->color.b * lod;
+            p[7] = spec;
+            p[8] = L_dir.x;
+            p[9] = L_dir.y;
+            p[10] = L_dir.z;
+            p[11] = 0.f;
+
+            float* q = _params + count * 4;
+            q[0] = 1.f;
+            q[1] = tanf(L->cone * 0.5f);
+            q[2] = 1.f;
+            q[3] = 0.f;
+
+            SpotShadowMatrix(L, _shadow + count * 16);
             ++count;
         }
         // First frames only: why the accumulators see nothing (if they do).
@@ -3255,6 +3311,13 @@ namespace bgfxHDR
         const float kOptDist = 100.f;
         const Fvector bb_size = { kOptDist, kOptDist, kOptDist };
         g_SpatialSpace->q_box(RImplementation.lstSpatial, 0, STYPE_LIGHTSOURCE, Device.vCameraPosition, bb_size);
+        // The shadowed branch of light::export_to (light.cpp:305-361): a
+        // shadowed POINT fans out into its six OMNIPART faces, a shadowed SPOT
+        // exports itself. Unshadowed lights never reach v_shadowed - they ride
+        // the merged accumulator directly. The engine's own add_light path
+        // (Light_DB.cpp:226) is dead in this layer, so the export runs here,
+        // on the same spatial walk the reference's r2_R_calculate does it on.
+        light_Package spotPkg;
         for (u32 i = 0; i < RImplementation.lstSpatial.size(); ++i)
         {
             ISpatial* spatial = RImplementation.lstSpatial[i];
@@ -3265,7 +3328,13 @@ namespace bgfxHDR
                 continue;
             if (!L->flags.bShadow)
                 continue;
-            if (L->flags.type != IRender_Light::SPOT && L->flags.type != IRender_Light::OMNIPART)
+            if (L->flags.type != IRender_Light::SPOT && L->flags.type != IRender_Light::POINT)
+                continue;
+            // CLight_DB::add_light (Light_DB.cpp:225): static level lamps live
+            // in the lightmaps, never in the dynamic shadow path. Without this
+            // the atlas fills with static spots and the merged loop lights them
+            // a second time.
+            if (L->flags.bStatic && !ps_r2_ls_flags.test(R2FLAG_R1LIGHTS))
                 continue;
             Fvector toLight;
             toLight.sub(L->position, Device.vCameraPosition);
@@ -3275,6 +3344,11 @@ namespace bgfxHDR
                 continue;
             if (Device.vCameraDirection.dotproduct(toLight) < 0.f && distance > L->range)
                 continue;
+            L->export_to(spotPkg);
+        }
+        for (u32 i = 0; i < (u32)spotPkg.v_shadowed.size(); ++i)
+        {
+            light* L = spotPkg.v_shadowed[i];
             s_spotXF.compute_xf_spot(L);
             s_spotShadowed.push_back(L);
         }
