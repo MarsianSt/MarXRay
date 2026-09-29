@@ -408,16 +408,35 @@ void bgfxRenderDeviceRender::Begin()
     // Rain (AXR render_rain, r4_R_render.cpp:505). It draws rain and
     // thunderbolts, and the reference renders it forward with blending off
     // (dx10RainBlender.cpp:13) straight into rt_Generic_0
-    // (r4_rendertarget_draw_rain.cpp), i.e. it is NOT deferred G-buffer geometry.
-    // The framebuffer here is still the scene one: moving the pass to the
-    // reference's own forward stage is the rain port's job, this renumbering
-    // only gave it a view of its own. It sits right after the wallmarks, where
-    // r4_R_render.cpp:505 calls it, and before the lighting accumulation.
+    // (r4_rendertarget_draw_rain.cpp), i.e. it is NOT deferred G-buffer
+    // geometry. The streak pass is LDR forward: RenderLast runs inside
+    // phase_combine between combine_1 and render_forward
+    // (r4_rendertarget_phase_combine.cpp:365 before :386) into rt_Generic_0
+    // with the scene depth attached (:358), so the view sits between
+    // kCombineView and kForwardView and draws into GetForwardFrameBuffer().
+    // The view always exists in the order; the pass rebinds it to the forward
+    // target and submits only when that target is available.
     bgfx_set_view_frame_buffer(bgfxHDR::kRainView, BGFX_INVALID_HANDLE);
     bgfx_set_view_rect(bgfxHDR::kRainView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
     bgfx_set_view_clear(bgfxHDR::kRainView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
     bgfx_set_view_mode(bgfxHDR::kRainView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kRainView);
+
+    // Distortion mask (AXR rt_Generic_1, r4_rendertarget.cpp:490). The view
+    // always exists in the order so the pass order stays stable;
+    // bgfxHDR::DistortPass rebinds it to the mask target with the neutral
+    // 127,127,0,127 clear and bgfxParticles::RenderDistortPass submits the
+    // mask quads into it, both only when the target is available - otherwise
+    // an empty view draws nothing. It sits between the last bloom gaussian
+    // and the combine, so the mask is filled before the combine reads it
+    // (collapsed 1:1: the reference fills it at
+    // r4_rendertarget_phase_combine.cpp:411-437 and reads it in combine_2 at
+    // :557-657, which this port folds into combine_ps.sc).
+    bgfx_set_view_frame_buffer(bgfxHDR::kDistortView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kDistortView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kDistortView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kDistortView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kDistortView);
 
     // Wallmarks (AXR CRenderTarget::phase_wallmarks,
     // r4_rendertarget_phase_combine.cpp:791-804). The view always exists in the
@@ -521,12 +540,13 @@ void bgfxRenderDeviceRender::Begin()
     //     8 slot becomes correct as soon as that move lands. TODO: move the submit
     //     to the low/high targets, then restore the ascending order.
     const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
-        bgfxHDR::kWallmarkView, bgfxHDR::kRainView, bgfxHDR::kSkyView,
+        bgfxHDR::kWallmarkView, bgfxHDR::kSkyView,
         bgfxHDR::kSsaoView, bgfxHDR::kResolveView,
         bgfxHDR::kHighView, bgfxHDR::kBloomBuildView,
         bgfxHDR::kLuminance64View, bgfxHDR::kLuminance8View, bgfxHDR::kLuminance1View,
         bgfxHDR::kBloomBlurHView, bgfxHDR::kBloomBlurVView,
-        bgfxHDR::kCombineView, bgfxHDR::kForwardView,
+        bgfxHDR::kDistortView,
+        bgfxHDR::kCombineView, bgfxHDR::kRainView, bgfxHDR::kForwardView,
         bgfxHDR::kSmaaEdgeView, bgfxHDR::kSmaaBlendView,
         bgfxHDR::kSmaaResolveView, bgfxHDR::kGbufDebugView,
         bgfxHDR::kIntroView, bgfxHDR::kHudView, bgfxHDR::kUiView, bgfxHDR::kImguiView };
