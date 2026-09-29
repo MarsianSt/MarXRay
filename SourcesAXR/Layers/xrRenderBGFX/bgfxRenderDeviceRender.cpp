@@ -451,6 +451,28 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kWallmarkView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kWallmarkView);
 
+    // Sky and clouds (AXR skybox_2t.ps / clouds.ps, drawn by
+    // CEnvDescriptorMixerRender into rt_Generic_0 / rt_Generic_1 at
+    // r4_rendertarget_phase_combine.cpp:143-145, :166, :170 with CULL_NONE and no
+    // stencil). This port keeps them where the reference-order comment below says
+    // they have to stay for now - inside the G-buffer block, before the resolve -
+    // so the target is the albedo framebuffer: attachment 0 is the rt_Color surface
+    // the reference writes the low channel into, and it carries the scene depth, so
+    // the LEQUAL test in RenderSky keeps the sky behind the geometry. The high
+    // channel needs no target here: HighPass derives it from the lit image, and the
+    // resolve passes the sky radiance through untouched (deferred_light_ps.sc's
+    // P == 0 branch).
+    //
+    // This view has to be bound once per frame, like every other one in the order:
+    // bgfx drops the submits of a view that was never given a framebuffer, which is
+    // what made the sky black - the cube, the clouds and the program were all
+    // loaded and the sky was simply never rasterized.
+    bgfx_set_view_frame_buffer(bgfxHDR::kSkyView, bgfxHDR::GetWallmarkFrameBuffer());
+    bgfx_set_view_rect(bgfxHDR::kSkyView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kSkyView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kSkyView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kSkyView);
+
     // SMAA (AXR blender_smaa + rendertarget_phase_smaa.cpp): edge -> weights ->
     // resolve. Views always exist in the order; bgfxHDR::SMAAPass submits into
     // them only when its targets/programs/textures are ready, otherwise the
