@@ -17,6 +17,8 @@
 #include "port\bgfxModelBridge.h"
 #include "port\bgfxDetails.h"
 #include "port\bgfxHDR.h"
+#include "port\bgfxRenderCompat.h"	// RImplementation (CLight_DB, LoadLights, light_create)
+#include "port\light.h"				// REAL light type (AXR R4 1:1)
 #include "port\bgfxWallMarks.h"
 #include "port\bgfxParticleRender.h"
 
@@ -190,6 +192,7 @@ public:
     {
         bgfxLoadGeometry();
         bgfxLoadVisuals(fs);
+        RImplementation.LoadLights(fs);	// CRender::LoadLights, r4_loader.cpp:325-330
         bgfxDetailsLoad();
     }
     virtual void level_Unload() override { bgfxDetailsUnload(); }
@@ -255,17 +258,19 @@ public:
     virtual IRender_ObjectSpecific* ros_create(IRenderable* parent) override { (void)parent; return xr_new<bgfxObjectSpecific>(); }
     virtual void ros_destroy(IRender_ObjectSpecific*& p) override { xr_delete(p); }
 
-    // Lighting/glowing
+    // Lighting/glowing: REAL R4 light (CRender::light_create, r4.cpp:651).
     virtual IRender_Light* light_create() override
     {
-        bgfxLight* L = xr_new<bgfxLight>();
-        bgfxDynamicLights().push_back(L);
-        return L;
+        return RImplementation.light_create();
     }
     virtual void light_destroy(IRender_Light* p_) override
     {
-        std::vector<bgfxLight*>& v = bgfxDynamicLights();
-        v.erase(std::remove(v.begin(), v.end(), static_cast<bgfxLight*>(p_)), v.end());
+        (void)p_;
+        // 1:1 with R4: CRender has NO light_destroy (r4.cpp has only
+        // light_create:651); the empty IRender_interface base hook applies.
+        // Deleting here is fatal: ~IRender_Light (xrEngine/Render.cpp:9)
+        // re-enters this hook, so delete-in-hook recurses forever (stack
+        // overflow). Deletion happens via ref_light/resptr + virtual dtor.
     }
     virtual IRender_Glow* glow_create() override { return xr_new<bgfxGlow>(); }
     virtual void glow_destroy(IRender_Glow* p_) override {}
@@ -323,6 +328,15 @@ public:
         // phase_bloom:131 - the middle-grey measurement reads the bright-pass output,
         // so the luminance chain runs after the bright pass and before the gaussians.
         bgfxHDR::LuminancePass();
+        // Distortion mask fill (r_dsgraph_render_distort,
+        // r4_rendertarget_phase_combine.cpp:411-437): binds the mask target with
+        // the neutral 127,127,0,127 clear and draws the queued particle_distort
+        // quads back-to-front into it. Runs before the combine reads the mask;
+        // when the target is unavailable both calls draw nothing and the
+        // combine samples the neutral fallback, i.e. a no-op by construction.
+        bgfxHDR::DistortPass();
+        bgfxParticles::SetDistortFrameBuffer(bgfxHDR::GetDistortFrameBuffer());
+        bgfxParticles::RenderDistortPass();
         bgfxHDR::CombinePass((u16)Device.dwWidth, (u16)Device.dwHeight);
         // render_forward (r4_rendertarget_phase_combine.cpp:374-388, call at :386 ->
         // r4_R_render.cpp:617-640) runs after combine_1 and before phase_bloom, into
