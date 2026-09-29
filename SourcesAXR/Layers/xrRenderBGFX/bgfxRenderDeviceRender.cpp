@@ -516,6 +516,17 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kRainDropsView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kRainDropsView);
 
+    // LDR post-process (AXR CRenderTarget::phase_pp). The view always exists
+    // in the order so the pass order stays stable; bgfxHDR::PpPass rebinds it
+    // to the backbuffer and submits the s_color quad always (PP_Complex is
+    // TRUE by the HOLGER-HACK). It sits after the SMAA resolve view and
+    // before the G-buffer inspector: the backbuffer present lands here now.
+    bgfx_set_view_frame_buffer(bgfxHDR::kPpView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kPpView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kPpView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kPpView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kPpView);
+
     // Frame order, 1:1 with AXR R4:
     //
     //   casters -> scene (level / lods / Details) -> world dynamics ->
@@ -585,7 +596,7 @@ void bgfxRenderDeviceRender::Begin()
         bgfxHDR::kSunshaftsView, bgfxHDR::kReservedVolumetricView,
         bgfxHDR::kRainDropsView,
         bgfxHDR::kSmaaEdgeView, bgfxHDR::kSmaaBlendView,
-        bgfxHDR::kSmaaResolveView, bgfxHDR::kGbufDebugView,
+        bgfxHDR::kSmaaResolveView, bgfxHDR::kPpView, bgfxHDR::kGbufDebugView,
         bgfxHDR::kIntroView, bgfxHDR::kHudView, bgfxHDR::kUiView, bgfxHDR::kImguiView };
     bgfx_set_view_order(bgfxHDR::kSceneView, sizeof(order) / sizeof(order[0]), order);
 }

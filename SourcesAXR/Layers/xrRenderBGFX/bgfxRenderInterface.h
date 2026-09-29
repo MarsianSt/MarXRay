@@ -32,21 +32,21 @@ public:
     u32 m_width = 0;
     u32 m_height = 0;
 
-    virtual void set_blur(float f) override {}
-    virtual void set_gray(float f) override {}
-    virtual void set_duality_h(float f) override {}
-    virtual void set_duality_v(float f) override {}
-    virtual void set_noise(float f) override {}
-    virtual void set_noise_scale(float f) override {}
-    virtual void set_noise_fps(float f) override {}
-    virtual void set_color_base(u32 f) override {}
-    virtual void set_color_gray(u32 f) override {}
-    virtual void set_color_add(const Fvector &f) override {}
+    virtual void set_blur(float f) override { bgfxHDR::SetPpBlur(f); }
+    virtual void set_gray(float f) override { bgfxHDR::SetPpGray(f); }
+    virtual void set_duality_h(float f) override { bgfxHDR::SetPpDualityH(f); }
+    virtual void set_duality_v(float f) override { bgfxHDR::SetPpDualityV(f); }
+    virtual void set_noise(float f) override { bgfxHDR::SetPpNoise(f); }
+    virtual void set_noise_scale(float f) override { bgfxHDR::SetPpNoiseScale(f); }
+    virtual void set_noise_fps(float f) override { bgfxHDR::SetPpNoiseFps(f); }
+    virtual void set_color_base(u32 f) override { bgfxHDR::SetPpColorBase(f); }
+    virtual void set_color_gray(u32 f) override { bgfxHDR::SetPpColorGray(f); }
+    virtual void set_color_add(const Fvector &f) override { bgfxHDR::SetPpColorAdd(f); }
     virtual u32 get_width() override { return m_width; }
     virtual u32 get_height() override { return m_height; }
-    virtual void set_cm_imfluence(float f) override {}
-    virtual void set_cm_interpolate(float f) override {}
-    virtual void set_cm_textures(const shared_str &tex0, const shared_str &tex1) override {}
+    virtual void set_cm_imfluence(float f) override { bgfxHDR::SetPpCmInfluence(f); }
+    virtual void set_cm_interpolate(float f) override { bgfxHDR::SetPpCmInterpolate(f); }
+    virtual void set_cm_textures(const shared_str &tex0, const shared_str &tex1) override { bgfxHDR::SetPpCmTextures(tex0, tex1); }
 };
 
 extern bgfxRenderTarget g_bgfxRenderTarget;
@@ -362,6 +362,12 @@ public:
         // whole frame, the result of this frame's chain becomes it for the next one.
         bgfxHDR::EndFrameLuminance();
         bgfxHDR::SMAAPass((u16)Device.dwWidth, (u16)Device.dwHeight);
+        // LDR post-process (AXR CRenderTarget::phase_pp,
+        // r4_rendertarget_phase_combine.cpp:667-671): the s_color (rt_Color)
+        // image to the backbuffer - gamma/brightness/contrast, noise and the
+        // color-map path. Always runs (PP_Complex is TRUE by the HOLGER-HACK);
+        // UI draws on top of it as before.
+        bgfxHDR::PpPass((u16)Device.dwWidth, (u16)Device.dwHeight);
         // Stage-1 G-buffer inspector. Off unless XRGBUF_DEBUG is set, in which
         // case it repaints the finished frame with one attachment view. It has
         // to come after the combine (own view kGbufDebugView, ordered in
