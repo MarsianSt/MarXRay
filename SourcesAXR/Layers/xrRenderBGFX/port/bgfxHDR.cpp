@@ -51,6 +51,17 @@ namespace
     // lmodel.h:116 multiplies specular by it - so a zero here silently kills
     // the sun's specular while leaving roughpow at the reference 0.5.
     bgfx_uniform_handle_t s_sunSpec = BGFX_INVALID_HANDLE;
+    // combine_2 vanilla tail (combine_2_naa.ps, mblur.h, img_corrections.h):
+    // motion matrices, blur scale, post-screen switches, img/cg grading,
+    // r_color_drag and the grain clock.
+    bgfx_uniform_handle_t s_mCurrent = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_mPrevious = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_mBlur = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ppFlags = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ppImg = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ppCg = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_colorDrag = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ppTime = BGFX_INVALID_HANDLE;
 
     // Sun shadow map (AXR r2_RT_smap_depth, r4_rendertarget.cpp:636: smapsize x
     // smapsize, HW_smap_FORMAT = D32F_LOCKABLE under r4.cpp:221). bgfx has no
@@ -1051,6 +1062,22 @@ namespace
             bgfx_destroy_uniform(s_sunColor);
         if (bgfxIsValid(s_sunSpec))
             bgfx_destroy_uniform(s_sunSpec);
+        if (bgfxIsValid(s_mCurrent))
+            bgfx_destroy_uniform(s_mCurrent);
+        if (bgfxIsValid(s_mPrevious))
+            bgfx_destroy_uniform(s_mPrevious);
+        if (bgfxIsValid(s_mBlur))
+            bgfx_destroy_uniform(s_mBlur);
+        if (bgfxIsValid(s_ppFlags))
+            bgfx_destroy_uniform(s_ppFlags);
+        if (bgfxIsValid(s_ppImg))
+            bgfx_destroy_uniform(s_ppImg);
+        if (bgfxIsValid(s_ppCg))
+            bgfx_destroy_uniform(s_ppCg);
+        if (bgfxIsValid(s_colorDrag))
+            bgfx_destroy_uniform(s_colorDrag);
+        if (bgfxIsValid(s_ppTime))
+            bgfx_destroy_uniform(s_ppTime);
         s_combineProgram = BGFX_INVALID_HANDLE;
         s_hdrSampler = BGFX_INVALID_HANDLE;
         s_tonemapSampler = BGFX_INVALID_HANDLE;
@@ -1064,6 +1091,14 @@ namespace
         s_sunDir = BGFX_INVALID_HANDLE;
         s_sunColor = BGFX_INVALID_HANDLE;
         s_sunSpec = BGFX_INVALID_HANDLE;
+        s_mCurrent = BGFX_INVALID_HANDLE;
+        s_mPrevious = BGFX_INVALID_HANDLE;
+        s_mBlur = BGFX_INVALID_HANDLE;
+        s_ppFlags = BGFX_INVALID_HANDLE;
+        s_ppImg = BGFX_INVALID_HANDLE;
+        s_ppCg = BGFX_INVALID_HANDLE;
+        s_colorDrag = BGFX_INVALID_HANDLE;
+        s_ppTime = BGFX_INVALID_HANDLE;
         s_combineLayoutReady = false;
         }
 
@@ -1980,7 +2015,10 @@ namespace
         bgfxIsValid(s_positionSampler) && bgfxIsValid(s_bloomSampler) && bgfxIsValid(s_distortSampler) &&
         bgfxIsValid(s_exposure) &&
             bgfxIsValid(s_fogParams) && bgfxIsValid(s_fogColor) && bgfxIsValid(s_lowlandFogParams) &&
-            bgfxIsValid(s_sunDir) && bgfxIsValid(s_sunColor) && bgfxIsValid(s_sunSpec))
+            bgfxIsValid(s_sunDir) && bgfxIsValid(s_sunColor) && bgfxIsValid(s_sunSpec) &&
+            bgfxIsValid(s_mCurrent) && bgfxIsValid(s_mPrevious) && bgfxIsValid(s_mBlur) &&
+            bgfxIsValid(s_ppFlags) && bgfxIsValid(s_ppImg) && bgfxIsValid(s_ppCg) &&
+            bgfxIsValid(s_colorDrag) && bgfxIsValid(s_ppTime))
             return true;
 
         if (!s_combineLayoutReady)
@@ -2035,11 +2073,21 @@ namespace
         s_sunDir = bgfx_create_uniform("u_sunDir", BGFX_UNIFORM_TYPE_VEC4, 1);
         s_sunColor = bgfx_create_uniform("u_sunColor", BGFX_UNIFORM_TYPE_VEC4, 1);
     s_sunSpec = bgfx_create_uniform("u_sunSpec", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_mCurrent = bgfx_create_uniform("u_mCurrent", BGFX_UNIFORM_TYPE_MAT4, 1);
+        s_mPrevious = bgfx_create_uniform("u_mPrevious", BGFX_UNIFORM_TYPE_MAT4, 1);
+        s_mBlur = bgfx_create_uniform("u_mBlur", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ppFlags = bgfx_create_uniform("u_ppFlags", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ppImg = bgfx_create_uniform("u_ppImg", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ppCg = bgfx_create_uniform("u_ppCg", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_colorDrag = bgfx_create_uniform("u_colorDrag", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ppTime = bgfx_create_uniform("u_ppTime", BGFX_UNIFORM_TYPE_VEC4, 1);
         if (!bgfxIsValid(s_hdrSampler) || !bgfxIsValid(s_tonemapSampler) || !bgfxIsValid(s_positionSampler) ||
             !bgfxIsValid(s_bloomSampler) || !bgfxIsValid(s_distortSampler) ||
             !bgfxIsValid(s_exposure) || !bgfxIsValid(s_fogParams) || !bgfxIsValid(s_fogColor) ||
     !bgfxIsValid(s_lowlandFogParams) || !bgfxIsValid(s_sunDir) || !bgfxIsValid(s_sunColor) ||
-    !bgfxIsValid(s_sunSpec))
+    !bgfxIsValid(s_sunSpec) || !bgfxIsValid(s_mCurrent) || !bgfxIsValid(s_mPrevious) ||
+    !bgfxIsValid(s_mBlur) || !bgfxIsValid(s_ppFlags) || !bgfxIsValid(s_ppImg) ||
+    !bgfxIsValid(s_ppCg) || !bgfxIsValid(s_colorDrag) || !bgfxIsValid(s_ppTime))
     {
         LogError("[BGFX] Combine uniforms create failed");
             DestroyCombineProgram();
@@ -3783,6 +3831,44 @@ namespace bgfxHDR
         if (bgfxIsValid(distort))
             bgfx_set_texture(4, s_distortSampler, distort, 0);
         bgfx_set_uniform(s_exposure, exposure, 1);
+        // combine_2 vanilla tail (r4_rendertarget_phase_combine.cpp:95-114,
+        // combine_2_naa.ps:97-98,152-155,173-174): motion matrices, blur scale,
+        // post-screen switches, img/cg grading, r_color_drag, grain clock. The
+        // port renders MAIN_VIEWPORT only, so Matrix_previous always advances
+        // (no SECONDARY_WEAPON_SCOPE branch) and isSecondVPActive is 0.
+        {
+            static Fmatrix m_saved_viewproj;
+            Fmatrix m_invview;
+            m_invview.invert(Device.mView);
+            Fmatrix m_prev;
+            m_prev.mul(m_saved_viewproj, m_invview); // Matrix_previous
+            Fmatrix m_cur;
+            m_cur.set(Device.mProject); // Matrix_current
+            m_saved_viewproj.set(Device.mFullTransform);
+            bgfx_set_uniform(s_mCurrent, m_cur.m, 1);
+            bgfx_set_uniform(s_mPrevious, m_prev.m, 1);
+            // m_blur_scale = (ps_r2_mblur / 2) * !cubemap, div 12 (mblur.h:15).
+            // ScreenshotImpl is a no-op in the port, so the cubemap factor is 1.
+            const float scale = (ps_r2_mblur / 2.f) / 12.f;
+            const float mblur[4] = { scale, -scale, 0.0f, 0.0f };
+            bgfx_set_uniform(s_mBlur, mblur, 1);
+            // R_FLAG_VIGNETTE/R_FLAG_FILM_GRAIN both default off
+            // (xrRender_console.cpp:363-367); the port carries no postscreen
+            // flags yet, so the fused factors stay off.
+            const float ppflags[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_ppFlags, ppflags, 1);
+            // pp_img_corrections/pp_img_cg defaults (xrRender_console.cpp:411-414).
+            const float ppimg[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            bgfx_set_uniform(s_ppImg, ppimg, 1);
+            const float ppcg[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+            bgfx_set_uniform(s_ppCg, ppcg, 1);
+            // ps_color_grading default (xrRender_console.cpp:355); the weather
+            // fold has no port counterpart yet.
+            const float drag[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+            bgfx_set_uniform(s_colorDrag, drag, 1);
+            const float ppt[4] = { Device.fTimeGlobal, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_ppTime, ppt, 1);
+        }
         bgfx_submit(kCombineView, s_combineProgram, 0, BGFX_DISCARD_ALL);
         return true;
     }
