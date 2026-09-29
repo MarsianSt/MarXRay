@@ -32,11 +32,23 @@
 // so live console values are unreachable; the defaults are used.
 //
 // STAGE 2 (this file): the cube is the reference's sky term plus the
-// reference's lamp term. Deliberately NOT ported:
-//   - calc_sun_value() (LightTrack.cpp:370-385): writes only the sun_value
-//     scalar, never the cube; needs RImplementation.Lights: skipped.
-//   - env/approximate (LightTrack.cpp:217-224): feeds the scalars
-//     (approximate/luminocity), not the cube: skipped.
+// reference's lamp term, and the scalars are the reference's sun value plus
+// the reference's ambient/approximate fold:
+//   - calc_sun_value() (LightTrack.cpp:370-385): the sun visibility ray
+//     against RImplementation.Lights.sun_adapted, 1:1. MODE is the reference
+//     default TRACE_ALL (LightTrack.cpp:49), so the TRACE_SUN branch is taken
+//     unconditionally - the same substitution the .cpp documents for the sky
+//     rays, whose TRACE_HEMI branch the reference likewise always takes here.
+//   - the update() ambient fold (LightTrack.cpp:217-227, :274-286): accum out
+//     of desc.ambient/hemi_color/sun_color scaled by hemi_smooth/sun_smooth
+//     plus the lamp lacc, stored into approximate; the first-time snapshot
+//     also seeds hemi_smooth from hemi_value (:279-283).
+//   - the update_smooth() scalar lerp (LightTrack.cpp:359-363): hemi_smooth
+//     and sun_smooth ride the same ps_r2_lt_smooth tick as the cube.
+// Deliberately NOT ported:
+//   - the RENDER==R_R1 arms (#else branches): this layer is R4-only.
+//   - env/approximate as a separate call: it is inline in update() in the
+//     reference too (:217-286), and so it is here.
 //   - prepare_lights()'s IRenderable gates (LightTrack.cpp:435-436, MODE &
 //     TRACE_LIGHTS, renderable_ShadowGenerate/Receive): this layer's submit
 //     path carries no IRenderable and no per-object mode, and its ROS is the
@@ -102,6 +114,19 @@ public:
     const float* get_hemi_cube() const { return hemi_cube_smooth; }
     const float* get_raw_cube() const { return hemi_cube; }
     float get_hemi_value() const { return hemi_value; }
+    // Reference CROS_impl::get_hemi/get_sun/get_approximate/get_luminocity
+    // (LightTrack.h:78, :86-97). The refresh-on-frame-change lives in
+    // update_object()/bgfxCROSForSubmit in this layer, so the getters below
+    // only read the state update() smoothed last.
+    float get_hemi() const { return hemi_smooth; }
+    float get_sun() const { return sun_smooth; }
+    const Fvector& get_approximate() const { return approximate; }
+    float get_luminocity() const
+    {
+        float result = _max(approximate.x, _max(approximate.y, approximate.z));
+        clamp(result, 0.f, 1.f);
+        return result;
+    }
     s32 get_result_count() const { return result_count; }
     s32 get_light_count() const { return (s32)lights.size(); }
     s32 get_track_count() const { return (s32)track.size(); }
@@ -110,7 +135,8 @@ private:
     static void accum_hemi(float* cube, const Fvector& dir, float scale);
     void add(light* source); // LightTrack.cpp:55-71
     void prepare_lights(const Fvector& position, CObject* object, float radius); // LightTrack.cpp:427-518
-    void accum_lamp_hemi(const Fvector& position); // LightTrack.cpp:225-268
+    void accum_lamp_hemi(const Fvector& position, Fvector& lacc); // LightTrack.cpp:225-268
+    void calc_sun_value(const Fvector& position, CObject* object); // LightTrack.cpp:370-385
     void calc_sky_hemi_value(const Fvector& position);
     void update(const Fvector& position, CObject* object);
     void update_smooth(const Fvector& position, CObject* object);
@@ -126,8 +152,10 @@ private:
 
     bool result[26]; // lt_hemisamples (LightTrack.h:11)
     collide::ray_cache cache[26]; // LightTrack.h:50
+    collide::ray_cache cache_sun; // LightTrack.h:50
     s32 result_count; // LightTrack.h:52
     u32 result_iterator; // LightTrack.h:53
+    s32 result_sun; // LightTrack.h:55
 
     s32 ticks_to_update; // LightTrack.h:73
     s32 sky_rays_uptodate; // LightTrack.h:74
@@ -141,6 +169,10 @@ private:
     float hemi_cube[BGFX_CROS_NUM_FACES]; // LightTrack.h:61
     float hemi_cube_smooth[BGFX_CROS_NUM_FACES]; // LightTrack.h:62
     float hemi_value; // LightTrack.h:64
+    float hemi_smooth; // LightTrack.h:65
+    float sun_value; // LightTrack.h:66
+    float sun_smooth; // LightTrack.h:67
+    Fvector approximate; // LightTrack.h:69
 };
 
 // Per-object registry (replaces the per-ROS storage). Keyed by the submitted
