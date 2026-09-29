@@ -80,19 +80,13 @@ namespace bgfxHDR
     // thunderbolts, and the reference renders it forward with blending off
     // (dx10RainBlender.cpp:13) straight into rt_Generic_0
     // (r4_rendertarget_draw_rain.cpp), i.e. it is NOT deferred G-buffer
-    // geometry. This view still carries the scene G-buffer as its framebuffer -
-    // moving the pass to the reference's own forward stage is the rain port's job,
-    // this renumbering only gave it a view.
-    //
-    // DEVIATION, by result and on purpose until the rain gets its own 1:1 task.
-    // In R4 the rain is drawn in r4_Render.cpp:502-506 - between phase_wallmarks
-    // (:475) and render_sun_cascades (:509) - into rt_Color + rt_Accumulator, i.e.
-    // BEFORE the light accumulation, which is why the reference rain is lit by the
-    // sun. The rain pass here submits into kForwardView instead, on the
-    // {s_smaaInput, s_hdrDepth} target, i.e. onto the already combined and
-    // tone-mapped image, so it receives no direct sunlight. Id 4 stays reserved as
-    // the rain's slot in order[]; if the rain is moved back to it, order[] has to
-    // change with it.
+    // geometry. The streak pass itself is LDR forward: RenderLast runs inside
+    // phase_combine between combine_1 and render_forward
+    // (r4_rendertarget_phase_combine.cpp:365 before :386) into rt_Generic_0
+    // with the scene depth attached (:358), so order[] puts kRainView between
+    // kCombineView and kForwardView and the pass draws into
+    // GetForwardFrameBuffer() (s_smaaInput + s_hdrDepth), the port's twin of
+    // that rt_Generic_0 + HW.pBaseZB pair.
     const bgfx_view_id_t kRainView = 4;
     // Wallmarks (AXR CRenderTarget::phase_wallmarks,
     // r4_rendertarget_phase_combine.cpp:791-804, called from r4_R_render.cpp:472
@@ -191,6 +185,37 @@ namespace bgfxHDR
     const bgfx_view_id_t kUiView = 23;
     // ImGui (was the bare 5, bgfxImGuiRender.cpp:141-233).
     const bgfx_view_id_t kImguiView = 24;
+    // Distortion mask (AXR rt_Generic_1, D3DFMT_A8R8G8B8,
+    // r4_rendertarget.cpp:490, cleared to the neutral 127,127,0,127,
+    // r4_rendertarget_phase_combine.cpp:419-423, written by
+    // r_dsgraph_render_distort, r__dsgraph_render.cpp:696-703, and read back
+    // as s_distort by combine_2, blender_combine.cpp:125/:152).
+    //
+    // ORDER NOTE (deliberate, documented deviation): in the reference the mask
+    // is filled AFTER combine_1, forward, volumetric and phase_bloom
+    // (r4_rendertarget_phase_combine.cpp:411-437) and read by the LATER
+    // combine_2 pass (:557-657). This port has no combine_2 pass at all -
+    // combine_ps.sc is combine_1+bloom - so the mask is filled BEFORE the
+    // combine and read inside it. The target is independent (its own texture,
+    // cleared every frame, written by its own shader out of its own particle
+    // textures) and is only ever read as a UV offset, so its position relative
+    // to forward/volumetric/bloom changes nothing on screen; the reference
+    // invariant "filled before it is read" holds. A full 1:1 would need a
+    // separate combine_2 pass, which does not exist here yet.
+    // o.distortion defaults to TRUE (r4.cpp:287-288, off only via -nodistort),
+    // so the pass is always on, 1:1 with the default - there is no console
+    // flag for it in this port.
+    const bgfx_view_id_t kDistortView = 25;
+    // Reserved view ids for passes the port has not built yet (volumetric
+    // combine at r4_rendertarget_phase_combine.cpp:390-393, sunshafts at
+    // :448-452, DOF/phase_pp). They are NOT in order[] - the table holds
+    // exactly ids 0..count-1 - they only pin the numbers 26..28 so the next
+    // stream does not collide with kDistortView. Whoever builds one of these
+    // passes defines its k...View here and inserts it into order[] at its
+    // reference slot.
+    const bgfx_view_id_t kReservedVolumetricView = 26;
+    const bgfx_view_id_t kReservedSunshaftsView = 27;
+    const bgfx_view_id_t kReservedDofView = 28;
 
     // Binds the shadow-map view, its sun transform and its clear, then lets the
     // caller re-walk the world with bgfxWorldShadowPass() on. Returns false when
@@ -267,6 +292,28 @@ namespace bgfxHDR
     // (r4_rendertarget_phase_combine.cpp:794-799). Invalid when the HDR target is
     // not up, in which case the wallmark pass draws nothing.
     bgfx_frame_buffer_handle_t GetWallmarkFrameBuffer();
+    // Distortion mask target: the full-res 8-bit target the distort pass clears
+    // to the neutral 127,127,0,127 every frame
+    // (r4_rendertarget_phase_combine.cpp:419-423) and the particle_distort
+    // quads write with RGB only (set_ColorWriteEnable(),
+    // r4_rendertarget_phase_combine.cpp:432). Invalid when the HDR target is
+    // not up, in which case the distort pass draws nothing and the combine
+    // reads the neutral fallback from GetDistortTexture().
+    bgfx_frame_buffer_handle_t GetDistortFrameBuffer();
+    // The distortion mask for the combine: the distort target when the pass ran
+    // this frame, a 1x1 neutral 127,127,0,127 texture otherwise - the bgfx twin
+    // of reading rt_Generic_1 after a frame with no distort geometry, where the
+    // clear value is all the combine ever sees. With the neutral bound the
+    // combine math (offset 0, distort.z 0) is a no-op by construction.
+    bgfx_texture_handle_t GetDistortTexture();
+    // Binds the distort view to the distort target with the neutral clear.
+    // Returns false (drawing nothing) when the target is unavailable; the
+    // particle distort queue then drops its quads for this frame instead of
+    // bleeding them into the next one. The quads themselves are submitted by
+    // bgfxParticles::RenderDistortPass, which runs right after this call, so
+    // the view here only binds and clears - 1:1 with the u_setrt + Clear block
+    // at r4_rendertarget_phase_combine.cpp:420-433.
+    bool DistortPass();
     // Forward phase target: the combine LDR output plus the scene depth and
     // nothing else, i.e. the bgfx twin of
     //   u_setrt(rt_Generic_0, 0, 0, HW.pBaseZB)
