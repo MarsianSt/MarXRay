@@ -2690,6 +2690,8 @@ namespace bgfxHDR
     // Rain drops helpers live next to GetSunshaftsOutput below; the destroyer
     // runs from DestroyHDRTarget above.
     void DestroyRainDrops();
+    // Post-process (phase_pp) helpers live next to GetPostCombineSource below.
+    void DestroyPp();
 
     bool CreateHDRTarget(uint16_t _width, uint16_t _height)
     {
@@ -2923,6 +2925,7 @@ namespace bgfxHDR
         DestroySunshaftsJitter();
         DestroySunshaftsPrograms();
         DestroyRainDrops();
+        DestroyPp();
         DestroyShadow();
         DestroySsao();
     }
@@ -4009,6 +4012,392 @@ namespace bgfxHDR
         return GetSunshaftsOutput();
     }
 
+    // Post-process parameters (CRenderTarget::param_*, r4_rendertarget.cpp:311-329
+    // defaults, r4_rendertarget.h:352-369). Written by the IRender_Target
+    // set_* hooks (r4_rendertarget.h:482-498) the engine drives for hit blur,
+    // sleepiness and friends; the bgfx interface forwards them here.
+    // Texture handles live here too so SetPpCmTextures (called any time) sees them.
+    bgfx_texture_handle_t s_ppNoiseTex = BGFX_INVALID_HANDLE;
+    unsigned int s_ppNoiseW = 0;
+    unsigned int s_ppNoiseH = 0;
+    bgfx_texture_handle_t s_ppCmTex0 = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_ppCmTex1 = BGFX_INVALID_HANDLE;
+    float s_ppBlur = 0.f;
+    float s_ppGray = 0.f;
+    float s_ppDualityH = 0.f;
+    float s_ppDualityV = 0.f;
+    float s_ppNoise = 0.f;
+    float s_ppNoiseScale = 1.f;
+    float s_ppNoiseFps = 25.f;
+    u32 s_ppColorBase = 0x007f7f7f; // color_rgba(127,127,127,0)
+    u32 s_ppColorGray = 0x00555555; // color_rgba(85,85,85,0)
+    Fvector s_ppColorAdd = { 0.0f, 0.0f, 0.0f };
+    float s_ppCmInfluence = 0.f;
+    float s_ppCmInterpolate = 0.f;
+    float s_ppNoiseTime = 1 / 100.0f;
+    u32 s_ppNoiseShiftW = 0;
+    u32 s_ppNoiseShiftH = 0;
+
+    void SetPpBlur(float f) { s_ppBlur = f; }
+    void SetPpGray(float f) { s_ppGray = f; }
+    void SetPpDualityH(float f) { s_ppDualityH = _abs(f); }
+    void SetPpDualityV(float f) { s_ppDualityV = _abs(f); }
+    void SetPpNoise(float f) { s_ppNoise = f; }
+    void SetPpNoiseScale(float f) { s_ppNoiseScale = f; }
+    void SetPpNoiseFps(float f) { s_ppNoiseFps = _abs(f) + EPS_S; }
+    void SetPpColorBase(u32 f) { s_ppColorBase = f; }
+    void SetPpColorGray(u32 f) { s_ppColorGray = f; }
+    void SetPpColorAdd(const Fvector& f) { s_ppColorAdd = f; }
+    void SetPpCmInfluence(float f) { s_ppCmInfluence = f; }
+    void SetPpCmInterpolate(float f) { s_ppCmInterpolate = f; }
+    void SetPpCmTextures(const shared_str& tex0, const shared_str& tex1)
+    {
+        // color_map_manager.SetTextures in the reference; the port loads both
+        // LUTs straight through the VFS texture cache (miss = invalid handle,
+        // the CM path then falls back to E[0] - see PpPass). shared_str::c_str
+        // is NULL for an empty string (xrstring.h:129) and the engine passes
+        // empties when no LUT is bound - strlen(NULL) AV'd the game here.
+        const char* n0 = tex0.c_str();
+        const char* n1 = tex1.c_str();
+        unsigned int w = 0, h = 0;
+        if (n0 && *n0 && bgfxLoadWorldTexture(n0, s_ppCmTex0, w, h))
+        {
+        }
+        else
+            s_ppCmTex0 = BGFX_INVALID_HANDLE;
+        if (n1 && *n1 && bgfxLoadWorldTexture(n1, s_ppCmTex1, w, h))
+        {
+        }
+        else
+            s_ppCmTex1 = BGFX_INVALID_HANDLE;
+    }
+
+    // LDR color target (AXR rt_Color, r4_rendertarget.cpp): the combine_2
+    // output the SMAA resolve feeds and phase_pp reads. Full-res RGBA8.
+    bgfx_frame_buffer_handle_t s_colorFb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_color = BGFX_INVALID_HANDLE;
+    uint16_t s_colorWidth = 0;
+    uint16_t s_colorHeight = 0;
+    bgfx_program_handle_t s_ppProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_ppCmProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ppBase0 = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ppBase1 = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ppNoiseU = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ppGrad0 = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ppGrad1 = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_brightness = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_colormap = BGFX_INVALID_HANDLE;
+    bgfx_vertex_layout_t s_ppLayout;
+    bool s_ppLayoutReady = false;
+
+    void DestroyPp()
+    {
+        if (bgfxIsValid(s_colorFb))
+            bgfx_destroy_frame_buffer(s_colorFb);
+        s_colorFb = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_color))
+            bgfx_destroy_texture(s_color);
+        s_color = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_ppProgram))
+            bgfx_destroy_program(s_ppProgram);
+        s_ppProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_ppCmProgram))
+            bgfx_destroy_program(s_ppCmProgram);
+        s_ppCmProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_ppBase0))
+            bgfx_destroy_uniform(s_ppBase0);
+        s_ppBase0 = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_ppBase1))
+            bgfx_destroy_uniform(s_ppBase1);
+        s_ppBase1 = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_ppNoiseU))
+            bgfx_destroy_uniform(s_ppNoiseU);
+        s_ppNoiseU = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_ppGrad0))
+            bgfx_destroy_uniform(s_ppGrad0);
+        s_ppGrad0 = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_ppGrad1))
+            bgfx_destroy_uniform(s_ppGrad1);
+        s_ppGrad1 = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_brightness))
+            bgfx_destroy_uniform(s_brightness);
+        s_brightness = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_colormap))
+            bgfx_destroy_uniform(s_colormap);
+        s_colormap = BGFX_INVALID_HANDLE;
+        s_colorWidth = 0;
+        s_colorHeight = 0;
+        s_ppLayoutReady = false;
+    }
+
+    bool EnsurePpTargets(uint16_t _width, uint16_t _height)
+    {
+        if (bgfxIsValid(s_colorFb) && s_colorWidth == _width && s_colorHeight == _height)
+            return true;
+        if (bgfxIsValid(s_colorFb))
+            bgfx_destroy_frame_buffer(s_colorFb);
+        s_colorFb = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_color))
+            bgfx_destroy_texture(s_color);
+        s_color = BGFX_INVALID_HANDLE;
+        if (_width == 0 || _height == 0)
+            return false;
+        const uint64_t flags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        s_color = bgfx_create_texture_2d(_width, _height, false, 1, BGFX_TEXTURE_FORMAT_RGBA8, flags, nullptr, 0);
+        if (!bgfxIsValid(s_color))
+        {
+            LogError("[BGFX] PP color target texture create failed (%ux%u)", _width, _height);
+            return false;
+        }
+        bgfx_texture_handle_t a[] = { s_color };
+        s_colorFb = bgfx_create_frame_buffer_from_handles(1, a, true);
+        if (!bgfxIsValid(s_colorFb))
+        {
+            LogError("[BGFX] PP color framebuffer create failed (%ux%u)", _width, _height);
+            bgfx_destroy_texture(s_color);
+            s_color = BGFX_INVALID_HANDLE;
+            return false;
+        }
+        s_colorWidth = _width;
+        s_colorHeight = _height;
+        return true;
+    }
+
+    bool EnsurePpPrograms()
+    {
+        if (!s_ppLayoutReady)
+        {
+            // TL_2c3uv (phase_PP.cpp:91-104): pos + 2 colors + 3 UVs.
+            bgfx_vertex_layout_begin(&s_ppLayout, bgfx_get_renderer_type());
+            bgfx_vertex_layout_add(&s_ppLayout, BGFX_ATTRIB_POSITION, 3, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+            bgfx_vertex_layout_add(&s_ppLayout, BGFX_ATTRIB_TEXCOORD0, 2, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+            bgfx_vertex_layout_add(&s_ppLayout, BGFX_ATTRIB_TEXCOORD1, 2, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+            bgfx_vertex_layout_add(&s_ppLayout, BGFX_ATTRIB_TEXCOORD2, 2, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+            bgfx_vertex_layout_add(&s_ppLayout, BGFX_ATTRIB_COLOR0, 4, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+            bgfx_vertex_layout_add(&s_ppLayout, BGFX_ATTRIB_COLOR1, 4, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+            bgfx_vertex_layout_end(&s_ppLayout);
+            s_ppLayoutReady = true;
+        }
+        if (bgfxIsValid(s_ppProgram) && bgfxIsValid(s_ppCmProgram) &&
+            bgfxIsValid(s_ppBase0) && bgfxIsValid(s_ppBase1) && bgfxIsValid(s_ppNoiseU) &&
+            bgfxIsValid(s_ppGrad0) && bgfxIsValid(s_ppGrad1) &&
+            bgfxIsValid(s_brightness) && bgfxIsValid(s_colormap))
+            return true;
+        std::vector<uint8_t> vsBlob;
+        std::vector<uint8_t> psBlob;
+        std::vector<uint8_t> cmBlob;
+        if (!bgfxShaderCompileFile("pp_vs.sc", 'v', vsBlob) || vsBlob.empty() ||
+            !bgfxShaderCompileFile("pp_ps.sc", 'f', psBlob) || psBlob.empty() ||
+            !bgfxShaderCompileFile("pp_cm_ps.sc", 'f', cmBlob) || cmBlob.empty())
+        {
+            LogError("[BGFX] PP program build failed");
+            return false;
+        }
+        bgfx_shader_handle_t vsh = bgfx_create_shader(bgfx_copy(vsBlob.data(), (uint32_t)vsBlob.size()));
+        bgfx_shader_handle_t fsh = bgfx_create_shader(bgfx_copy(psBlob.data(), (uint32_t)psBlob.size()));
+        bgfx_shader_handle_t cmsh = bgfx_create_shader(bgfx_copy(cmBlob.data(), (uint32_t)cmBlob.size()));
+        if (!bgfxIsValid(vsh) || !bgfxIsValid(fsh) || !bgfxIsValid(cmsh))
+        {
+            if (bgfxIsValid(vsh))
+                bgfx_destroy_shader(vsh);
+            if (bgfxIsValid(fsh))
+                bgfx_destroy_shader(fsh);
+            if (bgfxIsValid(cmsh))
+                bgfx_destroy_shader(cmsh);
+            LogError("[BGFX] PP shader create failed");
+            return false;
+        }
+        // The VS blob is shared: one VS handle per program (a shader handle
+        // cannot back two programs).
+        bgfx_shader_handle_t vsh2 = bgfx_create_shader(bgfx_copy(vsBlob.data(), (uint32_t)vsBlob.size()));
+        if (!bgfxIsValid(vsh2))
+        {
+            bgfx_destroy_shader(vsh);
+            bgfx_destroy_shader(fsh);
+            bgfx_destroy_shader(cmsh);
+            LogError("[BGFX] PP shader create failed");
+            return false;
+        }
+        s_ppProgram = bgfx_create_program(vsh, fsh, true);
+        s_ppCmProgram = bgfx_create_program(vsh2, cmsh, true);
+        if (!bgfxIsValid(s_ppProgram) || !bgfxIsValid(s_ppCmProgram))
+        {
+            if (bgfxIsValid(s_ppProgram))
+                bgfx_destroy_program(s_ppProgram);
+            else
+            {
+                bgfx_destroy_shader(vsh);
+                bgfx_destroy_shader(fsh);
+            }
+            if (bgfxIsValid(s_ppCmProgram))
+                bgfx_destroy_program(s_ppCmProgram);
+            else
+            {
+                bgfx_destroy_shader(vsh2);
+                bgfx_destroy_shader(cmsh);
+            }
+            s_ppProgram = BGFX_INVALID_HANDLE;
+            s_ppCmProgram = BGFX_INVALID_HANDLE;
+            LogError("[BGFX] PP program create failed");
+            return false;
+        }
+        s_ppBase0 = bgfx_create_uniform("s_base0", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ppBase1 = bgfx_create_uniform("s_base1", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ppNoiseU = bgfx_create_uniform("s_noise", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ppGrad0 = bgfx_create_uniform("s_grad0", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ppGrad1 = bgfx_create_uniform("s_grad1", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_brightness = bgfx_create_uniform("c_brightness", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_colormap = bgfx_create_uniform("c_colormap", BGFX_UNIFORM_TYPE_VEC4, 1);
+        if (!bgfxIsValid(s_ppBase0) || !bgfxIsValid(s_ppBase1) || !bgfxIsValid(s_ppNoiseU) ||
+            !bgfxIsValid(s_ppGrad0) || !bgfxIsValid(s_ppGrad1) ||
+            !bgfxIsValid(s_brightness) || !bgfxIsValid(s_colormap))
+        {
+            LogError("[BGFX] PP uniforms create failed");
+            DestroyPp();
+            return false;
+        }
+        // s_noise = fx\fx_noise2 (postprocess.s:16), wrap sampling: the noise
+        // TCs run past 1 (u_calc_tc_noise), so clamp would streak the edges.
+        if (!bgfxIsValid(s_ppNoiseTex))
+        {
+            unsigned int w = 0, h = 0;
+            bgfx_texture_handle_t noise = BGFX_INVALID_HANDLE;
+            if (bgfxLoadWorldTexture("fx\\fx_noise2", noise, w, h) && bgfxIsValid(noise))
+            {
+                s_ppNoiseTex = noise;
+                s_ppNoiseW = w;
+                s_ppNoiseH = h;
+            }
+            else
+                LogError("[BGFX] PP noise texture 'fx\\fx_noise2' load failed");
+        }
+        LogInfo("[BGFX] PP programs created: %u/%u", s_ppProgram.idx, s_ppCmProgram.idx);
+        return true;
+    }
+
+    // CRenderTarget::phase_pp (r4_rendertarget_phase_PP.cpp:106-160): the LDR
+    // rt_Color (s_color here) to the backbuffer, always - PP_Complex is TRUE by
+    // the HOLGER-HACK (phase_combine.cpp:552), so there is no u_need_PP gate.
+    // The MSAA element branch (:114-123) is skipped: noMSAA only.
+    bool PpPass(uint16_t _width, uint16_t _height)
+    {
+        if (!IsReady() || _width == 0 || _height == 0)
+            return false;
+        if (!EnsurePpTargets(_width, _height) || !EnsurePpPrograms())
+            return false;
+        if (!bgfxIsValid(s_color) || !bgfxIsValid(s_ppNoiseTex))
+            return false;
+
+        // Element 0 for normal post-process, element 4 for color map (phase_PP.cpp:110-112).
+        const bool bCMap = (s_ppCmInfluence > 0.001f) && // u_need_CM (:86-89)
+            bgfxIsValid(s_ppCmTex0) && bgfxIsValid(s_ppCmTex1);
+
+        const float tw = float(_width);
+        const float th = float(_height);
+        if (th != float(Device.dwHeight))
+            s_ppBlur = 1.f; // u_calc_tc_duality_ss (:41)
+
+        // u_calc_tc_duality_ss (:36-54).
+        Fvector2 shift, p0, p1;
+        shift.set(.5f / tw, .5f / th);
+        shift.mul(s_ppBlur);
+        p0.set(.5f / tw, .5f / th).add(shift);
+        p1.set((tw + .5f) / tw, (th + .5f) / th).add(shift);
+        const float shift_u = s_ppDualityH * .5f;
+        const float shift_v = s_ppDualityV * .5f;
+        Fvector2 r0, r1, l0, l1;
+        r0.set(p0.x, p0.y); r1.set(p1.x - shift_u, p1.y - shift_v);
+        l0.set(p0.x + shift_u, p0.y + shift_v); l1.set(p1.x, p1.y);
+
+        // u_calc_tc_noise (:4-34).
+        const u32 ntw = iCeil(float(s_ppNoiseW) * s_ppNoiseScale + EPS_S);
+        const u32 nth = iCeil(float(s_ppNoiseH) * s_ppNoiseScale + EPS_S);
+        s_ppNoiseTime -= Device.fTimeDelta;
+        if (s_ppNoiseTime < 0)
+        {
+            s_ppNoiseShiftW = ::Random.randI(ntw ? ntw : 1);
+            s_ppNoiseShiftH = ::Random.randI(nth ? nth : 1);
+            const float fps_time = 1 / s_ppNoiseFps;
+            while (s_ppNoiseTime < 0)
+                s_ppNoiseTime += fps_time;
+        }
+        const float start_u = (float(s_ppNoiseShiftW) + .5f) / float(ntw ? ntw : 1);
+        const float start_v = (float(s_ppNoiseShiftH) + .5f) / float(nth ? nth : 1);
+        const u32 cnt_w = _width / (ntw ? ntw : 1);
+        const u32 cnt_h = _height / (nth ? nth : 1);
+        const float end_u = start_u + float(cnt_w) + 1;
+        const float end_v = start_v + float(cnt_h) + 1;
+        Fvector2 n0, n1;
+        n0.set(start_u, start_v);
+        n1.set(end_u, end_v);
+
+        // TL_2c3uv (:125-128): gblend/nblend from gray/noise, colors packed
+        // 0..1 (D3DCOLOR vertex colors arrive normalized in the shader).
+        const int gblend = clampr(iFloor((1 - s_ppGray) * 255.f), 0, 255);
+        const int nblend = clampr(iFloor((1 - s_ppNoise) * 255.f), 0, 255);
+        const u32 p_color = (s_ppColorBase & 0x00ffffff) | (u32(nblend) << 24);
+        const u32 p_gray = (s_ppColorGray & 0x00ffffff) | (u32(gblend) << 24);
+        const float c0[4] = {
+            float((p_color >> 16) & 0xff) / 255.f, float((p_color >> 8) & 0xff) / 255.f,
+            float(p_color & 0xff) / 255.f, float((p_color >> 24) & 0xff) / 255.f };
+        const float c1[4] = {
+            float((p_gray >> 16) & 0xff) / 255.f, float((p_gray >> 8) & 0xff) / 255.f,
+            float(p_gray & 0xff) / 255.f, float((p_gray >> 24) & 0xff) / 255.f };
+
+        // The fullscreen triangle covers quad [0,1]^2 with vertices at q =
+        // (0,0), (2,0), (0,2); each TC channel is affine, so the R4 corner
+        // values (pv[1]=(r0), pv[3]=(r1.x,r0.y), pv[0]=(r0.x,r1.y)) extrapolate
+        // to v1 = 2B-A, v2 = 2C-A and interpolate exactly inside the quad.
+        struct PpVertex { float x, y, z, r0x, r0y, l0x, l0y, n0x, n0y, c0r, c0g, c0b, c0a, c1r, c1g, c1b, c1a; };
+        const float R[3][2] = { { r0.x, r0.y }, { 2 * r1.x - r0.x, r0.y }, { r0.x, 2 * r1.y - r0.y } };
+        const float L[3][2] = { { l0.x, l0.y }, { 2 * l1.x - l0.x, l0.y }, { l0.x, 2 * l1.y - l0.y } };
+        const float N[3][2] = { { n0.x, n0.y }, { 2 * n1.x - n0.x, n0.y }, { n0.x, 2 * n1.y - n0.y } };
+        const float P[3][3] = { { -1.0f, -1.0f, 0.0f }, { 3.0f, -1.0f, 0.0f }, { -1.0f, 3.0f, 0.0f } };
+        PpVertex verts[3];
+        for (int i = 0; i < 3; i++)
+        {
+            verts[i].x = P[i][0]; verts[i].y = P[i][1]; verts[i].z = P[i][2];
+            verts[i].r0x = R[i][0]; verts[i].r0y = R[i][1];
+            verts[i].l0x = L[i][0]; verts[i].l0y = L[i][1];
+            verts[i].n0x = N[i][0]; verts[i].n0y = N[i][1];
+            verts[i].c0r = c0[0]; verts[i].c0g = c0[1]; verts[i].c0b = c0[2]; verts[i].c0a = c0[3];
+            verts[i].c1r = c1[0]; verts[i].c1g = c1[1]; verts[i].c1b = c1[2]; verts[i].c1a = c1[3];
+        }
+
+        bgfx_set_view_frame_buffer(kPpView, BGFX_INVALID_HANDLE);
+        bgfx_set_view_rect(kPpView, 0, 0, _width, _height);
+        bgfx_set_view_clear(kPpView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kPpView, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_touch(kPpView);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_ppLayout);
+        if (!tvb.data)
+            return false;
+        std::memcpy(tvb.data, verts, sizeof(verts));
+
+        // c_brightness = param_color_add (:129/:156), c_colormap =
+        // (influence, interpolate) (:157). Base textures bind rtlinear
+        // (postprocess.s:20), noise linear (:21), grads rtlinear (:38-39).
+        const float bright[4] = { s_ppColorAdd.x, s_ppColorAdd.y, s_ppColorAdd.z, 0.0f };
+        const float cmap[4] = { s_ppCmInfluence, s_ppCmInterpolate, 0.0f, 0.0f };
+        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+        bgfx_set_texture(0, s_ppBase0, s_color, 0);
+        bgfx_set_texture(1, s_ppBase1, s_color, 0);
+        bgfx_set_texture(2, s_ppNoiseU, s_ppNoiseTex, 0);
+        if (bCMap)
+        {
+            bgfx_set_texture(3, s_ppGrad0, s_ppCmTex0, 0);
+            bgfx_set_texture(4, s_ppGrad1, s_ppCmTex1, 0);
+        }
+        bgfx_set_uniform(s_brightness, bright, 1);
+        if (bCMap)
+            bgfx_set_uniform(s_colormap, cmap, 1);
+        bgfx_submit(kPpView, bCMap ? s_ppCmProgram : s_ppProgram, 0, BGFX_DISCARD_ALL);
+        return true;
+    }
+
     bool CombinePass(uint16_t _width, uint16_t _height)
     {
         if (!IsReady() || !EnsureCombineProgram() || _width == 0 || _height == 0)
@@ -4032,8 +4421,14 @@ namespace bgfxHDR
         // resolve pass presents to the backbuffer; otherwise combine presents
         // directly (SMAAPass then draws nothing), so the frame stays intact.
         // (No ternary: bgfx frame-buffer handles are structs, not scalars.)
+        // LDR rt_Color (phase_combine.cpp:562): with phase_pp present the
+        // combine output is an intermediate even without SMAA - PpPass presents
+        // to the backbuffer. Falls back to the backbuffer when s_color is down
+        // so the frame stays intact (PpPass then draws nothing).
         if (IsSmaaReady(_width, _height))
             bgfx_set_view_frame_buffer(kCombineView, s_smaaInputFb);
+        else if (EnsurePpTargets(_width, _height))
+            bgfx_set_view_frame_buffer(kCombineView, s_colorFb);
         else
             bgfx_set_view_frame_buffer(kCombineView, BGFX_INVALID_HANDLE);
         bgfx_set_view_rect(kCombineView, 0, 0, _width, _height);
@@ -4349,9 +4744,14 @@ namespace bgfxHDR
         bgfx_set_texture(2, s_smaaSearch, s_smaaSearchTex, pointFlags);
         bgfx_submit(kSmaaBlendView, s_smaaBlendProgram, 0, BGFX_DISCARD_ALL);
         // Pass 2 (:60-76): neighbourhood blend of the combine image, linear.
-        // Writes into the backbuffer; UI draws on top of it as before. Same
-        // post-combine source as the edge pass above.
-        SetupSmaaView(kSmaaResolveView, BGFX_INVALID_HANDLE, _width, _height, false);
+        // Into s_color (rt_Color): PpPass presents to the backbuffer from
+        // there. Falls back to the backbuffer when s_color is down (PpPass
+        // then draws nothing and the frame stays intact as before).
+        // Same post-combine source as the edge pass above.
+        if (EnsurePpTargets(_width, _height))
+            SetupSmaaView(kSmaaResolveView, s_colorFb, _width, _height, false);
+        else
+            SetupSmaaView(kSmaaResolveView, BGFX_INVALID_HANDLE, _width, _height, false);
         if (!SetupSmaaDraw(_width, _height))
             return false;
         bgfx_set_texture(0, s_smaaImage, GetPostCombineSource(), 0);

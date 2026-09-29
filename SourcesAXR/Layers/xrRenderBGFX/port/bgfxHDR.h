@@ -370,4 +370,33 @@ namespace bgfxHDR
     // Rain-drops view: after the sunshafts slot, before the SMAA edge view -
     // the drops refract the finished combine LDR ahead of SMAA (see above).
     const bgfx_view_id_t kRainDropsView = 29;
+    // LDR post-process (AXR CRenderTarget::phase_pp,
+    // r4_rendertarget_phase_PP.cpp:106-160, driven by postprocess.s): s_color
+    // (rt_Color) to the backbuffer - gamma/brightness/contrast, noise and the
+    // E[4] color-map path. Runs always: PP_Complex is TRUE by the HOLGER-HACK
+    // (phase_combine.cpp:552). Returns false (drawing nothing) when the target
+    // or program is unavailable; the frame then stays at the SMAA resolve
+    // output in s_color instead of the backbuffer, i.e. present breaks - so
+    // the resolve and the no-SMAA combine both fall back to the backbuffer
+    // when s_color is down (see below).
+    bool PpPass(uint16_t _width, uint16_t _height);
+    // IRender_Target set_* hooks (r4_rendertarget.h:482-498): the engine drives
+    // hit blur, sleepiness and color-map LUTs through these; phase_pp reads
+    // them back in PpPass.
+    void SetPpBlur(float f);
+    void SetPpGray(float f);
+    void SetPpDualityH(float f);
+    void SetPpDualityV(float f);
+    void SetPpNoise(float f);
+    void SetPpNoiseScale(float f);
+    void SetPpNoiseFps(float f);
+    void SetPpColorBase(u32 f);
+    void SetPpColorGray(u32 f);
+    void SetPpColorAdd(const Fvector& f);
+    void SetPpCmInfluence(float f);
+    void SetPpCmInterpolate(float f);
+    void SetPpCmTextures(const shared_str& tex0, const shared_str& tex1);
+    // Post-process view: the last post-chain slot before the G-buffer
+    // inspector - the backbuffer present lands here now, not in SMAA resolve.
+    const bgfx_view_id_t kPpView = 30;
 }
