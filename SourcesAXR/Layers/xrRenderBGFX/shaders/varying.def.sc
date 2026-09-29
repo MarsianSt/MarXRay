@@ -41,3 +41,6 @@ float v_hemi       : TEXCOORD4 = 0.0;
 // screen-space fog the world and post passes use instead. TEXCOORD7 is the next
 // free semantic after v_viewNormal's TEXCOORD6.
 float v_fog        : TEXCOORD7 = 0.0;
+// Post-process TC (r4_rendertarget_phase_PP.cpp:91-104 TL_2c3uv): the third UV
+// (noise) of the pp quad. Only pp_vs/pp_ps declare it.
+vec2 v_texcoord2 : TEXCOORD8 = vec2(0.0, 0.0);
