@@ -282,9 +282,11 @@ void main()
     // game_unpacked/shaders/r3/vignette.ps:5-6, fused: PhaseVignette darkens
     // rt_Generic_0 (= this low) in its own pass ahead of combine_2
     // (RenderTargetPhaseVignette.cpp), so the factor lands here, before the
-    // bloom add. Off by default (xrRender_console.cpp:363-367).
+    // bloom add. Off by default (xrRender_console.cpp:363-367). Spelled as
+    // length() because the fog block below declares a `distance` local that
+    // shadows the distance() intrinsic.
     if (u_ppFlags.x > 0.5)
-        low *= 1.4 - 1.4 * saturate(distance(tc, vec2(0.5, 0.5)));
+        low *= 1.4 - 1.4 * saturate(length(tc - vec2(0.5, 0.5)));
 
     // game_unpacked/shaders/r3/film_grain.ps:9-22, fused on the low ahead of
     // the bloom add (phase_film_grain runs on rt_Generic_0 ahead of combine_2).
