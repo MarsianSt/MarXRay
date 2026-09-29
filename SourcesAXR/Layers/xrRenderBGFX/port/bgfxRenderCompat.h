@@ -13,7 +13,24 @@
 
 #include "../../../xrEngine/vis_common.h"
 #include "../../../xrCore/intrusive_ptr.h"
-#include "Shader.h"
+#include "Shader.h"	// ref_shader, IBlender (forward)
+#include "../../../xrEngine/Render.h"	// IRender_Light, ViewPort, ref_light
+#include "../../../xrcdb/xrXRC.h"		// xrXRC (CRender::Sectors_xrc)
+// Real R4 light database (CLight_DB Lights by value, r4.h:179). This block is
+// self-sufficient and ORDER IS LOAD-BEARING: engine headers first (Device,
+// g_pGamePersistent, g_pGameLevel for light.h inline code), then the forward
+// declaration that breaks the light.h<->Light_Package.h include cycle (one
+// file on case-insensitive filesystems; see port/stdafx.h). Needed here and
+// not only in port/stdafx.h because this header is reached through the root
+// stdafx chain before port/stdafx.h gets past its own line 33. Guards make
+// repeats from other TUs free.
+#include "../../../xrEngine/device.h"
+#include "../../../xrEngine/IGame_Persistent.h"
+#include "../../../xrEngine/IGame_Level.h"
+class light_Package;
+#include "Light_Package.h"
+#include "light.h"
+#include "Light_DB.h"
 
 #include <vector>
 class IReader;
@@ -22,6 +39,15 @@ class IRenderVisual;
 class CModelPool;
 struct FSlideWindowItem;
 class CSkeletonWallmark;
+
+// Minimal render-target stand-in: only the blender slots light::set_texture
+// reads (port/light.cpp:84,99-100). The full CRenderTarget is not ported.
+struct CLightTarget
+{
+	IBlender*	b_accum_spot = nullptr;
+	IBlender*	b_accum_spot_msaa[8] = {};
+	IBlender*	b_accum_volumetric_msaa[8] = {};
+};
 
 class CRender
 {
@@ -44,6 +70,50 @@ public:
 	void				load_visuals	(IReader* fs);
 	void				load_buffers	(IReader* geomFile, bool fast);
 	void				load_swis		(IReader* geomFile);
+
+	// ---- light database (port/light.cpp, port/Light_DB.cpp, AXR R4 1:1) ----
+	// Every member below exists because port/light.cpp, Light_DB.cpp,
+	// light_smapvis.cpp or light_GI.cpp reads it; nothing else was added.
+	CLight_DB			Lights;				// r4.h:179, level_Load wiring (r4_loader.cpp:325-330)
+	xr_vector<light*>	Lights_LastFrame;	// light.cpp:55-60 (~light sweeps it)
+	struct COptions								// r4.h:91-102, only fields actually read:
+	{											//   noshadows (Light_DB.cpp:224),
+		u32 noshadows			: 1;			//   dx10_msaa/opt/samples (light.cpp:90-95,329-334)
+		u32 dx10_msaa			: 1;
+		u32 dx10_msaa_opt		: 1;
+		u32 dx10_msaa_samples	: 4;
+	}					o;
+	CLightTarget*		Target = nullptr;	// light.cpp:84,99-100 (b_accum_spot* blenders)
+	xrXRC				Sectors_xrc;		// light_GI.cpp:19 (GI ray queries)
+	ViewPort			currentViewPort = MAIN_VIEWPORT;	// Light_DB.cpp:221,223
+	u8					getVP() { return currentViewPort == MAIN_VIEWPORT ? 0 : 1; } // Light_DB.cpp:226,307
+	u32					marker = 0;			// smapvis.cpp:66,111-113
+	struct _stats							// r4.h:144-150, smapvis.cpp:46,110
+	{
+		u32		l_total = 0,	l_visible = 0;
+		u32		l_shadowed = 0,	l_unshadowed = 0;
+		s32		s_used = 0,		s_merged = 0,	s_finalclip = 0;
+		u32		o_queries = 0,	o_culled = 0;
+		u32		ic_total = 0,	ic_culled = 0;
+	}					stats;
+	u32					counter_S = 0, counter_D = 0;	// smapvis.cpp:23,46-49
+	R_feedback*			val_feedback = nullptr;			// smapvis.cpp:36,49,119
+	u32					val_feedback_breakp = 0;
+	void				set_Feedback(R_feedback* V, u32 id) { val_feedback_breakp = id; val_feedback = V; }
+	void				get_Counters(u32& s, u32& d) { s = counter_S; d = counter_D; }
+	void				clear_Counters() { counter_S = counter_D = 0; }
+	// occq: bgfx has no HW occlusion queries; no-op keeps smapvis state
+	// machine compiling (smapvis.cpp:65,70,84) and treats casters as visible.
+	u32					occq_begin(u32& ID) { (void)ID; return 0; }	// r4.h:253
+	void				occq_end(u32& ID) { (void)ID; }				// r4.h:254
+	u64					occq_get(u32& ID) { (void)ID; return 1; }	// r4.h:255
+	void				occq_free(u32 ID) { (void)ID; }				// r4.h:256, light.cpp:63
+	void				r_dsgraph_insert_static(dxRender_Visual* p) { (void)p; }	// smapvis.cpp:67
+	void				r_dsgraph_render_graph(u32 prio, bool clr = true) { (void)prio; (void)clr; } // smapvis.cpp:68
+	void				LoadLights(IReader* fs);		// r4_loader.cpp:325-330
+	IRender_Light*		light_create() { return Lights.Create(); }	// r4.cpp:651
+	// ONLY extra member: q_box result (r4.h mirror, LightTrack.cpp:442, r2_R_calculate pattern)
+	xr_vector<ISpatial*> lstSpatial;
 
 	// ---- geometry retrieval (returns CPU-side, reference-counted buffers) ----
 	class ID3DVertexBuffer* getVB			(int ID, bool fast = false);
