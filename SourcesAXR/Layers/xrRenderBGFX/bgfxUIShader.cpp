@@ -181,6 +181,68 @@ bgfx_texture_handle_t LoadDDSTexture(IReader* file, unsigned int& outW, unsigned
                 }
                 break;
             }
+            else if (!isDxt && isRgb && hdr.ddspf.rgbBitCount == 16
+                && hdr.ddspf.rMask == 0xf800 && hdr.ddspf.gMask == 0x07e0
+                && hdr.ddspf.bMask == 0x001f)
+            {
+                // 16-bit R5G6B5 (e.g. fx_noise2, the phase_pp noise): expand
+                // to BGRA8 with the full file mip chain.
+                fmt = BGFX_TEXTURE_FORMAT_BGRA8;
+                u32 fullLevels = 1;
+                for (u32 t = w > h ? w : h; t > 1; t >>= 1)
+                    fullLevels++;
+                u32 fileLevels = 1;
+                if ((hdr.flags & DDSD_MIPMAPCOUNT) && hdr.mipMapCount > 1)
+                    fileLevels = hdr.mipMapCount;
+                if (fileLevels > fullLevels)
+                    fileLevels = fullLevels;
+                u32 srcBytes = 0, dstBytes = 0;
+                {
+                    u32 lw = w, lh = h;
+                    for (u32 i = 0; i < fileLevels; i++)
+                    {
+                        srcBytes += lw * lh * 2;
+                        dstBytes += lw * lh * 4;
+                        lw = lw > 1 ? lw >> 1 : 1;
+                        lh = lh > 1 ? lh >> 1 : 1;
+                    }
+                }
+                if (4 + sizeof(DdsHeader) + srcBytes > size)
+                    break;
+                u8* rgba = (u8*)xr_malloc(dstBytes);
+                const u8* src = data + 4 + sizeof(DdsHeader);
+                u8* dst = rgba;
+                {
+                    u32 lw = w, lh = h;
+                    for (u32 i = 0; i < fileLevels; i++)
+                    {
+                        u32 n = lw * lh;
+                        for (u32 p = 0; p < n; p++)
+                        {
+                            u32 v = src[0] | (u32(src[1]) << 8);
+                            src += 2;
+                            u32 r5 = (v >> 11) & 0x1f, g6 = (v >> 5) & 0x3f, b5 = v & 0x1f;
+                            dst[0] = u8((b5 << 3) | (b5 >> 2));
+                            dst[1] = u8((g6 << 2) | (g6 >> 4));
+                            dst[2] = u8((r5 << 3) | (r5 >> 2));
+                            dst[3] = 255;
+                            dst += 4;
+                        }
+                        lw = lw > 1 ? lw >> 1 : 1;
+                        lh = lh > 1 ? lh >> 1 : 1;
+                    }
+                }
+                const bgfx_memory_t* mem16 = bgfx_copy(rgba, dstBytes);
+                tex = bgfx_create_texture_2d((u16)w, (u16)h, fileLevels > 1, 1, fmt, flags, mem16, 0);
+                xr_free(rgba);
+
+                if (bgfxIsValid(tex))
+                {
+                    outW = w;
+                    outH = h;
+                }
+                break;
+            }
             else if (!isDxt && !isRgb && (hdr.ddspf.flags & DDPF_LUMINANCE) && hdr.ddspf.rgbBitCount == 8)
             {
                 // 8-bit luminance (SMAA SearchTex): expand RGB=lum, A=255.
