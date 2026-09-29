@@ -33,9 +33,20 @@ bgfx_program_handle_t s_prog = BGFX_INVALID_HANDLE;
 // drawn into the forward view on the combine result.
 bgfx_program_handle_t s_progFwd    = BGFX_INVALID_HANDLE;
 bgfx_program_handle_t s_progFwdAdd = BGFX_INVALID_HANDLE;
+// The distort program, particle_fwd_vs.sc (the reference "particle" VS,
+// particles_xadd.s:20 / particles_xdistort.s:2) + particle_distort_ps.sc
+// (r3/particle_distort.ps). Single SV_Target into the 8-bit mask
+// (r3/particle_distort.ps:20, r4_rendertarget_phase_combine.cpp:422).
+bgfx_program_handle_t s_progDistort = BGFX_INVALID_HANDLE;
 
 bgfx_uniform_handle_t s_base = BGFX_INVALID_HANDLE;
 bgfx_uniform_handle_t s_params = BGFX_INVALID_HANDLE;
+// The distort sampler (particle_distort_ps.sc samples s_distort, not s_base:
+// s_distort is t_second/t_base per material, particles_xadd.s:31 /
+// particles_xdistort.s:13). Own static in this translation unit - bgfx
+// resolves samplers by uniform name per program, so the combine's s_distort
+// (bgfxHDR.cpp) and this one never collide: each program binds its own.
+bgfx_uniform_handle_t s_distortSampler = BGFX_INVALID_HANDLE;
 // calc_fogging's fog_plane, the per-vertex forward fog. Bound by the frame's
 // writer below, not by the HDR module: cl_fog_plane
 // (Blender_Recorder_StandartBinding.cpp:138-162) is a plain function of
@@ -68,6 +79,23 @@ bgfx_frame_buffer_handle_t s_forwardFb = BGFX_INVALID_HANDLE;
 // called) must not carry its quads into the next one, so the queue drops them
 // itself when the frame turns over.
 u32 s_forwardFrame = 0xFFFFFFFFu;
+
+// The distort queue: one entry per effect with a distort material, drained
+// back-to-front by RenderDistortPass into the mask target - the port's twin of
+// mapDistort (r__dsgraph_structure.h:49) filled at r__dsgraph_build.cpp:71-72 /
+// :303-304 and drawn at r__dsgraph_render.cpp:696-703
+// (traverse_right_left, i.e. back-to-front). Same frame-turnover rule as the
+// forward queue.
+struct DistortEffect
+{
+    std::vector<Vertex>   quads;
+    bgfx_texture_handle_t tex = BGFX_INVALID_HANDLE;
+    Fmatrix               proj;
+};
+
+std::vector<DistortEffect> s_distort;
+bgfx_frame_buffer_handle_t s_distortFb = BGFX_INVALID_HANDLE;
+u32 s_distortFrame = 0xFFFFFFFFu;
 
 void PackColor(u32 C, u32& out)
 {
@@ -159,6 +187,9 @@ bgfx_program_handle_t BuildProgram(const char* vsName, const char* psName)
 
 // s_base, u_particleParams and u_fogPlane are shared by the deferred and the
 // forward programs, so they are created once, by whichever route runs first.
+// s_distort is separate: only particle_distort_ps.sc samples it (slot 0),
+// and bgfx matches samplers by uniform name, so sharing s_base would leave it
+// unbound.
 bool EnsureUniforms()
 {
     if (bgfxIsValid(s_base))
@@ -167,6 +198,14 @@ bool EnsureUniforms()
     s_params   = bgfx_create_uniform("u_particleParams", BGFX_UNIFORM_TYPE_VEC4, 1);
     s_fogPlane = bgfx_create_uniform("u_fogPlane", BGFX_UNIFORM_TYPE_VEC4, 1);
     return true;
+}
+
+bool EnsureDistortUniforms()
+{
+    if (bgfxIsValid(s_distortSampler))
+        return true;
+    s_distortSampler = bgfx_create_uniform("s_distort", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+    return bgfxIsValid(s_distortSampler);
 }
 
 bool EnsureForwardPrograms();
@@ -219,6 +258,23 @@ bool EnsureForwardPrograms()
     return bgfxIsValid(s_progFwd) && bgfxIsValid(s_progFwdAdd);
 }
 
+// The distort program. Built with the same pair timing as the forward one:
+// the reference compiles the l_special element while the shaders load
+// (CBlender_Compile::Compile reached from CRender::load_shaders), so the
+// program exists before any effect asks for it.
+bool EnsureDistortProgram()
+{
+    if (bgfxIsValid(s_progDistort))
+        return true;
+    EnsureLayout();
+    EnsureUniforms();
+    EnsureDistortUniforms();
+    s_progDistort = BuildProgram("particle_distort_vs.sc", "particle_distort_ps.sc");
+    if (bgfxIsValid(s_progDistort))
+        LogInfo("[BGFX] Particle distort program created: %u", s_progDistort.idx);
+    return bgfxIsValid(s_progDistort);
+}
+
 void SetupView(const Fmatrix* projOverride)
 {
     const Fmatrix& proj = projOverride ? *projOverride : Device.mProject;
@@ -267,12 +323,17 @@ void BindFogPlane()
 
 // Uploads the quads in transient chunks. setupView binds the view first, which
 // the deferred route needs (it owns kView) and the forward route does not (the
-// whole queue shares one view setup done once by RenderForwardPass).
+// whole queue shares one view setup done once by RenderForwardPass). sampler
+// is the program's own texture uniform: s_base for the deferred/forward pair,
+// s_distort for the distort program (bgfx matches samplers by uniform name,
+// and particle_distort_ps.sc samples s_distort, not s_base).
 bool EmitQuads(bgfx_program_handle_t prog, bgfx_view_id_t view,
     bgfx_texture_handle_t tex, const Vertex* quads, u32 quadCount,
-    u64 state, bool setupView, const Fmatrix* projOverride)
+    u64 state, bool setupView, const Fmatrix* projOverride,
+    bgfx_uniform_handle_t sampler)
 {
-    if (!bgfxIsValid(prog) || !bgfxIsValid(tex) || !quads || !quadCount)
+    if (!bgfxIsValid(prog) || !bgfxIsValid(tex) || !quads || !quadCount ||
+        !bgfxIsValid(sampler))
         return false;
 
     if (setupView)
@@ -313,7 +374,7 @@ bool EmitQuads(bgfx_program_handle_t prog, bgfx_view_id_t view,
         bgfx_set_state(state, 0);
         bgfx_set_transient_vertex_buffer(0, &tvb, 0, nV);
         bgfx_set_transient_index_buffer(&tib, 0, nI);
-        bgfx_set_texture(0, s_base, tex, 0);
+        bgfx_set_texture(0, sampler, tex, 0);
         bgfx_submit(view, prog, 0, BGFX_DISCARD_ALL);
 
         done += batch;
@@ -333,9 +394,11 @@ void OnDeviceDestroy()
     if (bgfxIsValid(s_prog)) { bgfx_destroy_program(s_prog); s_prog = BGFX_INVALID_HANDLE; }
     if (bgfxIsValid(s_progFwd)) { bgfx_destroy_program(s_progFwd); s_progFwd = BGFX_INVALID_HANDLE; }
     if (bgfxIsValid(s_progFwdAdd)) { bgfx_destroy_program(s_progFwdAdd); s_progFwdAdd = BGFX_INVALID_HANDLE; }
+    if (bgfxIsValid(s_progDistort)) { bgfx_destroy_program(s_progDistort); s_progDistort = BGFX_INVALID_HANDLE; }
     if (bgfxIsValid(s_base)) { bgfx_destroy_uniform(s_base); s_base = BGFX_INVALID_HANDLE; }
     if (bgfxIsValid(s_params)) { bgfx_destroy_uniform(s_params); s_params = BGFX_INVALID_HANDLE; }
     if (bgfxIsValid(s_fogPlane)) { bgfx_destroy_uniform(s_fogPlane); s_fogPlane = BGFX_INVALID_HANDLE; }
+    if (bgfxIsValid(s_distortSampler)) { bgfx_destroy_uniform(s_distortSampler); s_distortSampler = BGFX_INVALID_HANDLE; }
     s_forward.clear();
     s_forwardFb = BGFX_INVALID_HANDLE;
     for (auto& e : s_texCache)
@@ -472,7 +535,7 @@ bool Submit(bgfx_texture_handle_t tex, const Vertex* quads, u32 quadCount,
     float prm[4] = { (float)alphaRef, alphaTest ? 1.f : 0.f, 0.f, 0.f };
     bgfx_set_uniform(s_params, prm, 1);
     return EmitQuads(s_prog, kView, tex, quads, quadCount,
-        BlendState(blendMode, writeZ), true, projOverride);
+        BlendState(blendMode, writeZ), true, projOverride, s_base);
 }
 
 ForwardPixel ForwardPixelForShader(LPCSTR shaderName)
@@ -508,6 +571,45 @@ ForwardPixel ForwardPixelForShader(LPCSTR shaderName)
     if (s == "particles_add" || s == "particles_xadd")
         return FWD_PIXEL_ADD;
     return FWD_PIXEL_BLEND;
+}
+
+bool IsDistortShader(LPCSTR shaderName)
+{
+    // The E[4].bDistort equivalent for the particle path: only the materials
+    // whose .s binds particle_distort in l_special - particles\xadd
+    // (particles_xadd.s:20) and particles\xdistort (particles_xdistort.s:1).
+    // Same undecoration rule as ForwardPixelForShader above.
+    if (!shaderName || !shaderName[0])
+        return false;
+    std::string s(shaderName);
+    for (char& c : s)
+    {
+        c = (char)std::tolower((unsigned char)c);
+        if (c == '\\')
+            c = '_';
+    }
+    return s == "particles_xadd" || s == "particles_xdistort";
+}
+
+// The t_second texture of a particle material: the second element of the
+// comma-separated CPEDef::m_TextureName
+// (CResourceManager::_lua_Create -> C.L_textures[1],
+// ResourceManager_Scripting.cpp:248, sampled as s_distort by the xadd
+// l_special, particles_xadd.s:31). particles\xdistort effects name a single
+// texture (particles.xr: "particles\xdistort.pfx\pfx_distortion"), so there is
+// no second element there - s_distort is t_base for them
+// (particles_xdistort.s:13).
+bool SecondListElement(LPCSTR list, std::string& out)
+{
+    out.clear();
+    if (!list)
+        return false;
+    const char* comma = strchr(list, ',');
+    if (!comma)
+        return false;
+    std::string raw(comma + 1);
+    NormalizeTextureName(raw.c_str(), out);
+    return !out.empty();
 }
 
 void SetForwardFrameBuffer(bgfx_frame_buffer_handle_t fb)
@@ -546,9 +648,93 @@ void RenderForwardPass()
         const u64 state = BlendState(fx.blendMode, false);
         const bgfx_program_handle_t prog = (fx.pixel == FWD_PIXEL_ADD) ? s_progFwdAdd : s_progFwd;
         EmitQuads(prog, bgfxHDR::kForwardView, fx.tex, fx.quads.data(),
-            (u32)fx.quads.size() / 4u, state, false, &fx.proj);
+            (u32)fx.quads.size() / 4u, state, false, &fx.proj, s_base);
     }
     s_forward.clear();
+}
+
+void SetDistortFrameBuffer(bgfx_frame_buffer_handle_t fb)
+{
+    s_distortFb = fb;
+}
+
+void RenderDistortPass()
+{
+    // Diagnostics: the two branches below were indistinguishable from the frame,
+    // and "the mask is empty" and "the mask was written but the combine reads it
+    // wrong" look identical on screen. One line per branch per session, plus a
+    // running total, so a single frame tells us which side failed.
+    static int s_diagDropped = 0;
+    static int s_diagDrawn = 0;
+    static int s_diagDropLogged = 0;
+    if (s_distort.empty() || !bgfxIsValid(s_distortFb) || !EnsureDistortProgram())
+    {
+        if (!s_distort.empty() && s_diagDropLogged < 8)
+        {
+            ++s_diagDropLogged;
+            LogInfo("[BGFX][diag] distort pass DROPPED %u queued: fb=%s program=%s",
+                (u32)s_distort.size(),
+                bgfxIsValid(s_distortFb) ? "valid" : "INVALID",
+                bgfxIsValid(s_progDistort) ? "valid" : "INVALID");
+        }
+        ++s_diagDropped;
+        s_distort.clear();
+        return;
+    }
+    s_diagDrawn += (int)s_distort.size();
+    if (s_distort.size() && s_diagDrawn <= 32)
+    {
+        const DistortEffect& f = s_distort.front();
+        LogInfo("[BGFX][diag] distort mask: effects=%u drawn_total=%d tex=%s quads=%u",
+            (u32)s_distort.size(), s_diagDrawn,
+            bgfxIsValid(f.tex) ? "valid" : "INVALID",
+            (u32)(f.quads.size() / 4u));
+    }
+
+    // r_dsgraph_render_distort (r__dsgraph_render.cpp:696-703) draws the mask
+    // the combine reads: the view is bound + cleared by bgfxHDR::DistortPass
+    // (u_setrt + Clear, r4_rendertarget_phase_combine.cpp:420-433), so this
+    // only submits the quads. CULL_CCW (:430) is the reference; the port's
+    // billboards are single-sided triangle lists with no cull state anywhere
+    // on the particle path, so no cull is set here either - a CCW cull would
+    // need the winding proven 1:1 first, and that proof does not exist.
+    // The neutral clear belongs to the pass, not here.
+    //
+    // r4_rendertarget_phase_combine.cpp:419-423 clears rt_Generic_1 to
+    // 127,127,0,127 before filling the mask, and bgfxHDR::DistortPass does
+    // exactly that (port/bgfxHDR.cpp:2929, BGFX_CLEAR_COLOR 0x7F7F007F) right
+    // before this function is called (bgfxRenderInterface.h:332-334). Re-stating
+    // the clear as BGFX_CLEAR_NONE here undid it: the mask target then kept the
+    // previous frame's contents, so the offset the combine samples started from
+    // whatever was left over instead of the 0.498 neutral base, never reached the
+    // reference's +/-0.5 range, and the lens read as a flat colour wash over a
+    // region of the frame instead of a per-pixel refraction.
+    //
+    // bgfx's clear is a per-view property applied when the view renders, not when
+    // it is submitted, so leaving it alone here is what keeps the reference clear.
+    bgfx_set_view_frame_buffer(bgfxHDR::kDistortView, s_distortFb);
+    bgfx_set_view_rect(bgfxHDR::kDistortView, 0, 0, (u16)Device.dwWidth, (u16)Device.dwHeight);
+    bgfx_set_view_mode(bgfxHDR::kDistortView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_set_view_transform(bgfxHDR::kDistortView, Device.mView.m, Device.mProject.m);
+    bgfx_touch(bgfxHDR::kDistortView);
+
+    // The distort materials are `: zb (true,false)`
+    // (particles_xadd.s:23, particles_xdistort.s:5) - depth test on, depth
+    // write off - and `: blend (true,blend.srcalpha,blend.invsrcalpha)`
+    // (particles_xadd.s:22, particles_xdistort.s:4). The RGB-only write is the
+    // reference set_ColorWriteEnable() with no arguments
+    // (r4_rendertarget_phase_combine.cpp:432): mask channels only, no alpha.
+    // Drawn back-to-front, mirroring mapDistort.traverse_right_left
+    // (r__dsgraph_render.cpp:701).
+    const u64 state = BGFX_STATE_WRITE_RGB | BGFX_STATE_DEPTH_TEST_LEQUAL |
+        BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA, BGFX_STATE_BLEND_INV_SRC_ALPHA);
+    for (size_t i = s_distort.size(); i-- > 0;)
+    {
+        const DistortEffect& fx = s_distort[i];
+        EmitQuads(s_progDistort, bgfxHDR::kDistortView, fx.tex, fx.quads.data(),
+            (u32)fx.quads.size() / 4u, state, false, &fx.proj, s_distortSampler);
+    }
+    s_distort.clear();
 }
 
 bool SubmitPAPI(PAPI::Particle* particles, u32 count, PS::CPEDef* def,
@@ -716,6 +902,74 @@ bool SubmitPAPI(PAPI::Particle* particles, u32 count, PS::CPEDef* def,
         fx.pixel      = pixel;
         fx.proj       = projOverride ? *projOverride : Device.mProject;
         return true;
+    }
+
+    // The distort route: the reference draws the l_special element (E[4] with
+    // bDistort) into the mask IN ADDITION to the normal element's own pass
+    // (r__dsgraph_build.cpp:71-78 - mapDistort insert, then the normal select
+    // at :81). So particles\xadd draws forward (its normal = particle_add,
+    // handled above) AND here (its l_special = particle_distort), while
+    // particles\xdistort has no normal element at all (particles_xdistort.s
+    // defines only l_special, so rimp_select returns nothing, :83-84) and
+    // draws ONLY here - which is why it must not reach the forward queue.
+    // SET (oBlend==0, BLEND_SET) never reaches here either: a SET distort
+    // material has no forward pixel stage, but its mask quad is still queued -
+    // same as the reference, where mapDistort does not consult the blend mode.
+    const bool distort = IsDistortShader(shaderName);
+    bool distortQueued = false;
+    if (distort)
+    {
+        // s_distort is t_second for xadd (particles_xadd.s:31) and t_base for
+        // xdistort (particles_xdistort.s:13). GetTexture already resolved the
+        // first list element into tex; the second is parsed here.
+        bgfx_texture_handle_t distortTex = BGFX_INVALID_HANDLE;
+        std::string second;
+        if (SecondListElement(def->m_TextureName.c_str(), second))
+            distortTex = GetTexture(second.c_str());
+        else
+            distortTex = tex;
+        // Queuing is decided by the material alone, exactly as in the reference:
+        // r__dsgraph_build.cpp:71 files the visual into mapDistort on the shader's
+        // bDistort flag and knows nothing about render targets, and whether the
+        // pass can actually run is settled much later, in
+        // r4_rendertarget_phase_combine.cpp:414-416, which is where the port's
+        // RenderDistortPass re-checks the frame buffer (bgfxParticleRender.cpp:663)
+        // and drops the batch if the target is unavailable.
+        //
+        // Testing s_distortFb here instead inverted the two phases: the scene walk
+        // that calls SubmitPAPI runs before the frame's passes bind
+        // SetDistortFrameBuffer (bgfxRenderInterface.h:333), so on the first frame
+        // the handle was still invalid and the effect was never queued at all -
+        // and it was queued or not by last frame's target state rather than by the
+        // material. EnsureDistortProgram() is deliberately NOT called here for the
+        // same reason: the reference compiles the mask program when the pass runs,
+        // not when the graph is built.
+        if (bgfxIsValid(distortTex))
+        {
+            if (s_distortFrame != Device.dwFrame)
+            {
+                s_distort.clear();
+                s_distortFrame = Device.dwFrame;
+            }
+            DistortEffect& dx = s_distort.emplace_back();
+            dx.quads = quads;
+            dx.tex   = distortTex;
+            dx.proj  = projOverride ? *projOverride : Device.mProject;
+            distortQueued = true;
+        }
+        // xdistort draws ONLY the mask: without a normal element there is no
+        // forward colour to draw, so a missed distort quad means nothing is
+        // drawn at all - exactly the reference, where an empty mapDistort
+        // leaves bDistort FALSE (phase_combine.cpp:414-415).
+        std::string uname(shaderName ? shaderName : "");
+        for (char& c : uname)
+        {
+            c = (char)std::tolower((unsigned char)c);
+            if (c == '\\')
+                c = '_';
+        }
+        if (uname == "particles_xdistort")
+            return distortQueued;
     }
 
     const bool isSet = (blendMode == BLEND_SET);

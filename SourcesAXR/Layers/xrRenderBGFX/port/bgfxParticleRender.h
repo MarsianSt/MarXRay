@@ -64,6 +64,32 @@ enum ForwardPixel
 
 ForwardPixel ForwardPixelForShader(LPCSTR shaderName);
 
+// The distort-material test: the reference marks distort geometry by the
+// l_special element's bDistort flag (r__dsgraph_build.cpp:71/:303,
+// sh_d = E[4]), and exactly two shipped particle materials carry one -
+// particles\xadd (l_special -> particle_distort, particles_xadd.s:20-25) and
+// particles\xdistort (particles_xdistort.s:1-7). The port has no compiled
+// elements, so the material name is the flag: this is the E[4].bDistort
+// equivalent for the particle path. Model distort materials (models_xdistort*)
+// never reach this function - no level in the shipped zdb names one, so there
+// is no world-geometry distort source to route.
+bool IsDistortShader(LPCSTR shaderName);
+
+// Binds the target the distort pass draws into: the 8-bit distortion mask
+// (AXR rt_Generic_1, r4_rendertarget.cpp:490) with the scene depth attached
+// (HW.pBaseZB, r4_rendertarget_phase_combine.cpp:422), cleared to the neutral
+// 127,127,0,127 by bgfxHDR::DistortPass. Until the HDR module hands one over,
+// the distort queue drops its quads per frame, i.e. the frame is exactly what
+// it was before this path existed.
+void SetDistortFrameBuffer(bgfx_frame_buffer_handle_t fb);
+
+// Draws the queued distort effects back-to-front into the distort target and
+// empties the queue. Call it right after bgfxHDR::DistortPass binds and clears
+// the target, i.e. before the combine reads the mask
+// (r4_rendertarget_phase_combine.cpp:434 -> :557-657, collapsed into one pass
+// here because this port has no combine_2).
+void RenderDistortPass();
+
 // Binds the target the forward pass draws into: the combine result (AXR
 // render_forward's rt_Generic_0, r4_rendertarget_phase_combine.cpp:378) with
 // the scene depth attached (HW.pBaseZB in the same u_setrt), so the quads are
