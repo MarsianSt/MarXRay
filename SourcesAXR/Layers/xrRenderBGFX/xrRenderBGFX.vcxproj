@@ -147,6 +147,7 @@
     <ClInclude Include="port\bgfxGpuCompat.h" />
     <ClInclude Include="port\bgfxModelBridge.h" />
     <ClInclude Include="port\bgfxBlenderParticle.h" />
+    <ClInclude Include="port\bgfxCROS.h" />
     <ClInclude Include="port\bgfxParticleRender.h" />
     <ClInclude Include="port\bgfxRenderCompat.h" />
     <ClInclude Include="port\bgfxResourceManager.h" />
@@ -241,6 +242,9 @@
     <ClCompile Include="port/bgfxBackend.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="port/bgfxCROS.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="port/bgfxRenderCompat.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -326,6 +330,18 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="port/SkeletonX.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="port/light.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="port/Light_DB.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="port/light_smapvis.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="port/light_GI.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
 
