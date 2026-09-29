@@ -74,7 +74,12 @@ bgfxCROS::bgfxCROS()
 	dwFrameSmooth = u32(-1);
 	result_count = 0;
 	result_iterator = 0;
-	hemi_value = 0.5f;
+	result_sun = 0; // LightTrack.cpp:31
+	hemi_value = 0.5f; // LightTrack.cpp:32
+	hemi_smooth = 0.5f; // LightTrack.cpp:33
+	sun_value = 0.2f; // LightTrack.cpp:34
+	sun_smooth = 0.2f; // LightTrack.cpp:35
+	approximate.set(0, 0, 0); // LightTrack.cpp:23
 	for (size_t i = 0; i < BGFX_CROS_NUM_FACES; ++i)
 		hemi_cube[i] = hemi_cube_smooth[i] = 0;
 	last_position.set(0.0f, 0.0f, 0.0f);
@@ -265,21 +270,46 @@ void bgfxCROS::update(const Fvector& position, CObject* object)
 	for (size_t i = 0; i < BGFX_CROS_NUM_FACES; ++i)
 		hemi_cube[i] = 0;
   bool bFirstTime = (0 == result_count);
+  calc_sun_value(position, object);
   calc_sky_hemi_value(position);
   // The reference's call order is load-bearing (LightTrack.cpp:203): sun,
   // sky, then the lamps, all into the same cube, with the first-time snapshot
   // taken after them.
   prepare_lights(position, object, vis_radius);
-  accum_lamp_hemi(position);
+  Fvector lacc = { 0, 0, 0 };
+  accum_lamp_hemi(position, lacc);
+
+  // Process ambient lighting and approximate average lighting
+  // (LightTrack.cpp:215-227, :274-286). MODE is the reference default
+  // TRACE_ALL (LightTrack.cpp:49), so all three TRACE_ branches below are
+  // taken unconditionally - the same substitution calc_sun_value documents.
+  // CEnvDescriptorMixer derives from CEnvDescriptor (Environment.h:258).
+  CEnvDescriptor& desc = *g_pGamePersistent->Environment().CurrentEnv;
+  Fvector accum = { desc.ambient.x, desc.ambient.y, desc.ambient.z };
+  Fvector hemi = { desc.hemi_color.x, desc.hemi_color.y, desc.hemi_color.z };
+  Fvector sun_ = { desc.sun_color.x, desc.sun_color.y, desc.sun_color.z };
+  hemi.mul(hemi_smooth);
+  accum.add(hemi);
+  sun_.mul(sun_smooth);
+  accum.add(sun_);
+  accum.add(lacc);
+
+  //clamp(hemi_value, 0.0f, 1.0f); //Possibly can change hemi value
   if (bFirstTime)
-		CopyMemory(hemi_cube_smooth, hemi_cube, BGFX_CROS_NUM_FACES * sizeof(float));
+  {
+	hemi_smooth = hemi_value; // LightTrack.cpp:281
+	CopyMemory(hemi_cube_smooth, hemi_cube, BGFX_CROS_NUM_FACES * sizeof(float));
+  }
   update_smooth(position, object);
+  approximate = accum; // LightTrack.cpp:286
 }
 
-// LightTrack.cpp:225-268: the lamp term of the cube.
-void bgfxCROS::accum_lamp_hemi(const Fvector& position)
+// LightTrack.cpp:225-268: the lamp term of the cube. lacc is the reference's
+// loop-local accumulator (LightTrack.cpp:226, :251-253, :274) handed out so
+// update() can fold it into approximate exactly once, as the reference does.
+void bgfxCROS::accum_lamp_hemi(const Fvector& position, Fvector& lacc)
 {
-	Fvector lacc = { 0, 0, 0 };
+	lacc.set(0, 0, 0);
 	float hemi_cube_light[BGFX_CROS_NUM_FACES] = { 0, 0, 0, 0, 0, 0 }; // LightTrack.cpp:228
 	for (size_t lit = 0; lit < lights.size(); lit++)
 	{
@@ -354,11 +384,31 @@ void bgfxCROS::update_smooth(const Fvector& position, CObject* object)
 		return;
 	dwFrameSmooth = Device.dwFrame;
   smart_update(position, object);
-	float l_f = Device.fTimeDelta * kLtSmooth;
-	clamp(l_f, 0.f, 1.f);
-	float l_i = 1.f - l_f;
-	for (size_t i = 0; i < BGFX_CROS_NUM_FACES; ++i)
-		hemi_cube_smooth[i] = hemi_cube[i] * l_f + hemi_cube_smooth[i] * l_i;
+  // hemi & sun: update and smooth (LightTrack.cpp:344-368, R4 arm).
+  // ps_r2_lt_smooth is kLtSmooth above (not linked, reference default).
+  float l_f = Device.fTimeDelta * kLtSmooth;
+  clamp(l_f, 0.f, 1.f);
+  float l_i = 1.f - l_f;
+  hemi_smooth = hemi_value * l_f + hemi_smooth * l_i; // LightTrack.cpp:362
+  sun_smooth = sun_value * l_f + sun_smooth * l_i; // LightTrack.cpp:363
+  for (size_t i = 0; i < BGFX_CROS_NUM_FACES; ++i)
+	hemi_cube_smooth[i] = hemi_cube[i] * l_f + hemi_cube_smooth[i] * l_i;
+}
+
+// Calculates sun part of ambient occlusion (LightTrack.cpp:370-385, R4 arm).
+// MODE is the reference default TRACE_ALL, so the TRACE_SUN branch is taken
+// unconditionally; RImplementation.Lights is the ported CLight_DB
+// (bgfxRenderCompat.h:77) whose sun_adapted the reference reads at :376.
+void bgfxCROS::calc_sun_value(const Fvector& position, CObject* object)
+{
+	light* sun = (light*)RImplementation.Lights.sun_adapted._get();
+	if (--result_sun < 0)
+	{
+		result_sun += ::Random.randI(26 / 4, 26 / 2);
+		Fvector direction;
+		direction.set(sun->direction).invert().normalize();
+		sun_value = !(g_pGameLevel->ObjectSpace.RayTest(position, direction, 500.f, collide::rqtBoth, &cache_sun, object)) ? 1.f : 0.f;
+	}
 }
 
 void bgfxCROS::update_object(const Fmatrix& xform, const vis_data& vis, CObject* object)
