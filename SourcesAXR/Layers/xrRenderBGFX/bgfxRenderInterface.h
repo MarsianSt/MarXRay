@@ -301,6 +301,28 @@ public:
         if (s_calls < 3)
             LogInfo("[BGFX] IRender_interface::Render() pass");
         ++s_calls;
+        // The menu PP path, 1:1 with r4_R_render.cpp:275-281. There the
+        // reference leaves the whole 3D chain when the menu asks for it:
+        //   bool _menu_pp = g_pGamePersistent->OnRenderPPUI_query();
+        //   if (currentViewPort == MAIN_VIEWPORT && _menu_pp) { render_menu(); return; }
+        // OnRenderPPUI_query() is CMainMenu::OnRenderPPUI_query()
+        // (MainMenu.cpp:407-410: the main menu is active and b_shniaganeed_pp is
+        // on). render_menu() itself (r4_R_render.cpp:215-259) draws the menu UI
+        // into rt_Generic_0 and blits it with the s_menu quad; the dialogs then
+        // go on top from CMainMenu::OnRender_PP (MainMenu.cpp:456-460).
+        // The bgfx layer has no such LDR round trip: the menu UI is submitted to
+        // the backbuffer view (kUiView) by CMainMenu::OnRender / OnRender_PP
+        // right after this call - the very two hooks render_menu's callers drive
+        // - so the menu frame is the same picture the reference ends up with,
+        // without the rt_Generic_0 copy. The backbuffer clear is not lost: it
+        // rides kSceneView, which is cleared in Begin() every frame either way.
+        if (currentViewPort == MAIN_VIEWPORT && g_pGamePersistent &&
+            g_pGamePersistent->OnRenderPPUI_query())
+        {
+            if (s_calls < 4)
+                LogInfo("[BGFX] menu PP path, 3D chain skipped (AXR r4_R_render.cpp:277)");
+            return;
+        }
         // R2 combine: sky/clouds are the background, submitted before the world.
         bgfxRenderEnvironmentSky();
         bgfxRenderSceneObjects();
