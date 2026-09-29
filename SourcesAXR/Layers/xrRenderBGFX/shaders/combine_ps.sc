@@ -12,6 +12,15 @@ SAMPLER2D(s_position, 2);
 // (archive_sourse/Layers/xrRenderPC_R4/blender_bloom_build.cpp:22-35 element 2,
 // r4_rendertarget_phase_bloom.cpp:317-322). Bound from bgfxHDR::GetBloomTexture.
 SAMPLER2D(s_bloom, 3);
+// r2_RT_generic1, the distortion mask (D3DFMT_A8R8G8B8, r4_rendertarget.cpp:490)
+// cleared to the neutral 127,127,0,127
+// (r4_rendertarget_phase_combine.cpp:419-423) and written by
+// r_dsgraph_render_distort (r__dsgraph_render.cpp:696-703). Bound from
+// bgfxHDR::GetDistortTexture - the distort target when the pass ran, the 1x1
+// neutral otherwise. It is the mask target and NOT the high channel:
+// blender_combine.cpp:125 binds s_distort to r2_RT_generic1 while s_image (the
+// high channel) is a different slot.
+SAMPLER2D(s_distort, 4);
 uniform vec4 u_exposure;
 
 // Anomaly r3 fog globals, fed from CEnvironment::CurrentEnv by bgfxHDR::SetFogUniforms.
@@ -137,14 +146,51 @@ vec3 tonemap(vec3 rgb, float scale)
 void main()
 {
     vec2 tc = v_texcoord0;
-    vec3 c = texture2D(s_hdr, tc).rgb;
+
+    // game_unpacked/shaders/r3/combine_2_naa.ps:72-87 (USE_DISTORT), ported 1:1.
+    // The mask is the distort target (rt_Generic_1), not the high channel.
+    // offset = (distort.xy - 127/255) * def_distort, def_distort = 0.05
+    // (common_defines.h:10); center falls back to tc when the offset sample is
+    // in front of this pixel (depth_x + EPSDEPTH < depth, EPSDEPTH = 0.001,
+    // combine_2_naa.ps:31 - NOT the DOF constant of dof.h:36, which is a
+    // different epsilon for a different test).
+    //
+    // The compared quantity is the view-space Z of the position G-buffer, i.e. the
+    // exact pair the reference compares (depth_x = gbdx.P.z against
+    // depth = gbd.P.z, combine_2_naa.ps:71/:83-84) over s_position = r2_RT_P
+    // (blender_combine.cpp:63/:121) - NOT length(P). length() also grows with a
+    // purely lateral displacement, so it reverted offsets the reference keeps, and
+    // it also reads 0 for a cleared pixel and a small number for a sky pixel,
+    // which is what suppressed the offset over sky and across every silhouette.
+    //
+    // gbuffer_load_data substitutes SKY_DEPTH = 10000 (common_defines.h:20) for a
+    // pixel that has no g-buffer geometry, so the same substitution is applied
+    // before the comparison: real geometry is written with a negative view-space Z
+    // (world_solid_ps.sc:43 and every other position writer), while the cleared
+    // attachment holds 0 and the sky pixel stage writes a non-negative radiance
+    // (skybox_2t_ps.sc:21). That is what keeps a surface pixel whose offset lands
+    // on the sky from being reverted, and what reverts a sky pixel whose offset
+    // lands on geometry - both 1:1 with combine_2_naa.ps:84.
+    const float SKY_DEPTH = 10000.0;
+    vec4 distort = texture2D(s_distort, tc);
+    vec2 offset = (distort.xy - (127.0 / 255.0)) * 0.05;
+    vec2 center = tc + offset;
+    vec3 Pc = texture2D(s_position, center).xyz;
+    vec3 Ptc = texture2D(s_position, tc).xyz;
+    float depth_x = (Pc.z >= 0.0) ? SKY_DEPTH : Pc.z;
+    float depth = (Ptc.z >= 0.0) ? SKY_DEPTH : Ptc.z;
+    if ((depth_x + 0.001) < depth)
+        center = tc;
+    vec3 c = texture2D(s_hdr, center).rgb;
 
     // Anomaly reads P.xyz from the G-buffer position target (combine_1.ps:194); the bgfx
     // port writes the same view-space position into attachment 1 of the scene FB, so no
     // depth reconstruction is needed and the depth attachment is only there for the
     // depth test. Sky and clouds never write it, so P stays 0 there and both fog terms
-    // evaluate to 0, which is why the sky stays clear of fog.
-    vec3 P = texture2D(s_position, tc).xyz;
+    // evaluate to 0, which is why the sky stays clear of fog. Ptc (the un-offset
+    // sample read for the distort depth discard above) is that same value, so the
+    // fog branch spends it instead of sampling the target twice.
+    vec3 P = Ptc;
 
     // game_unpacked/shaders/r3/combine_1.ps:196-202, the active branch (LOWLAND_FOG_TYPE != 1).
     float distance = length(P);
@@ -164,6 +210,17 @@ void main()
     // game_unpacked/shaders/r3/combine_1.ps:213 tonemap(o.low, o.high, color, tm_scale).
     vec3 low = tonemap(c, u_exposure.x * scale);
 
-    // game_unpacked/shaders/r3/combine_2_aa.ps:123 - combine_bloom(final, s_bloom.Sample(...)).
-    gl_FragColor = combine_bloom(low, texture2D(s_bloom, tc));
+    // game_unpacked/shaders/r3/combine_2_aa.ps:123 - combine_bloom(final, s_bloom.Sample(...)),
+    // sampled at the offset center, 1:1 with combine_2_naa.ps:89-95 (s_image and
+    // s_bloom are both read at center there).
+    vec4 bloomTex = texture2D(s_bloom, center);
+    gl_FragColor = combine_bloom(low, bloomTex);
+
+    // game_unpacked/shaders/r3/combine_2_naa.ps:162-165, ported 1:1:
+    //   blurred = bloom * def_hdr; img = lerp(img, blurred, distort.z)
+    // def_hdr = 9 (common_defines.h:11) - the split-HDR range the bright pass
+    // encodes with /9, so the LDR bloom is scaled back up before the lerp,
+    // exactly as the reference does. With the neutral mask distort.z is 0 and
+    // this line is a no-op by construction.
+    gl_FragColor.rgb = lerp(gl_FragColor.rgb, bloomTex.rgb * 9.0, distort.z);
 }
