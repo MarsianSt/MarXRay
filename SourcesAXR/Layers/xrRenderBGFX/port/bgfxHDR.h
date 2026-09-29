@@ -206,15 +206,23 @@ namespace bgfxHDR
     // so the pass is always on, 1:1 with the default - there is no console
     // flag for it in this port.
     const bgfx_view_id_t kDistortView = 25;
+    // Screen-space sunshafts (AXR CRenderTarget::phase_sunshafts,
+    // r4_rendertarget_phase_ss_sunshafts.cpp, driven by blender_ss_sunshafts.cpp,
+    // called from r4_rendertarget_phase_combine.cpp:450-451 after the distort
+    // fill and PP-UI (:411-437) and before FXAA/SMAA (:454-473), under
+    //   if (!_menu_pp) { if (ps_r_sun_shafts > 0 && !cubemap &&
+    //       (mode == SCREEN_SPACE || mode == COMBINE_SUNSHAFTS)) phase_sunshafts(); }
+    // The reference slot is after the forward pass and before the SMAA edge
+    // pass, which is where order[] puts it - the third deliberate exception to
+    // the ascending-id order (after the shadow and sky ones above).
+    const bgfx_view_id_t kSunshaftsView = 27;
     // Reserved view ids for passes the port has not built yet (volumetric
-    // combine at r4_rendertarget_phase_combine.cpp:390-393, sunshafts at
-    // :448-452, DOF/phase_pp). They are NOT in order[] - the table holds
-    // exactly ids 0..count-1 - they only pin the numbers 26..28 so the next
-    // stream does not collide with kDistortView. Whoever builds one of these
-    // passes defines its k...View here and inserts it into order[] at its
-    // reference slot.
+    // combine at r4_rendertarget_phase_combine.cpp:390-393, DOF/phase_pp).
+    // kReservedVolumetricView IS in order[] next to kSunshaftsView because the
+    // order table has to hold every id in [0, count) exactly once; it draws
+    // nothing yet. Whoever builds one of the remaining passes defines its
+    // k...View here and inserts it into order[] at its reference slot.
     const bgfx_view_id_t kReservedVolumetricView = 26;
-    const bgfx_view_id_t kReservedSunshaftsView = 27;
     const bgfx_view_id_t kReservedDofView = 28;
 
     // Binds the shadow-map view, its sun transform and its clear, then lets the
@@ -323,4 +331,19 @@ namespace bgfxHDR
     // (r4_rendertarget_phase_combine.cpp:794-799). Invalid when the HDR target or
     // the combine output is down, in which case the forward pass draws nothing.
     bgfx_frame_buffer_handle_t GetForwardFrameBuffer();
+    // Screen-space sunshafts: mask generation out of the position G-buffer, three
+    // blur ping-pong passes and the final combine over the combine/forward LDR
+    // image, 1:1 with CRenderTarget::phase_sunshafts
+    // (r4_rendertarget_phase_ss_sunshafts.cpp:3-160). Runs only under the
+    // reference gate (phase_combine.cpp:448-451): no menu PP, ps_r_sun_shafts > 0,
+    // no cubemap screenshot, sunshafts mode screen-space or combine. Returns
+    // false (drawing nothing) when gated off or when a target or program is
+    // unavailable; the SMAA edge pass then reads the plain combine output, so
+    // the frame stays intact exactly as it was before this pass existed.
+    bool SunshaftsPass();
+    // The sunshafts output for the SMAA edge pass: the final-combine target when
+    // SunshaftsPass ran this frame, the plain combine output otherwise - the bgfx
+    // twin of reading rt_Generic_0 after phase_sunshafts copied rt_Generic into
+    // it (:159).
+    bgfx_texture_handle_t GetSunshaftsOutput();
 }
