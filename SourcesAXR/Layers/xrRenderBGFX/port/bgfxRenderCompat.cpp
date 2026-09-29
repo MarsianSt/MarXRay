@@ -57,6 +57,15 @@ float		ps_r2_ss_sunshafts_radius = 1.f;
 // Motion-blur scale (xrRender_console.cpp:293, default .1f). Feeds the combine
 // m_blur uniform (r4_rendertarget_phase_combine.cpp:112-113).
 float		ps_r2_mblur = .1f;
+// Rain drops on the HUD glass (xrRender_console.cpp:357-358) + the post-screen
+// switchboard (xrRender_console.cpp:363-367, R2FLAG_RAIN_DROPS on by default).
+float		ps_r2_rain_drops_intensity = 0.00025f;
+float		ps_r2_rain_drops_speed = 1.25f;
+Flags32		ps_r2_postscreen_flags = { R_FLAG_HUD_MASK
+	| R_FLAG_HUD_DYN_EFFECTS
+	| R2FLAG_RAIN_DROPS
+	| R_FLAG_CHROMATIC_ABERRATION
+};
 Flags32		ps_r2_ls_flags = { R2FLAG_SUN									// xrRender_console.cpp:247-265
 	| R2FLAG_EXP_DONT_TEST_UNSHADOWED
 	| R2FLAG_USE_NVSTENCIL | R2FLAG_EXP_SPLIT_SCENE
