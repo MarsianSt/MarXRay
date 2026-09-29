@@ -1,0 +1,308 @@
+#include "StdAfx.h"
+#include "../../../xrEngine/_d3d_extensions.h"
+#include "../../../xrEngine/xrLevel.h"
+#include "../../../xrEngine/igame_persistent.h"
+#include "../../../xrEngine/environment.h"
+#include "../../../xrEngine/x_ray.h"
+#include "light_db.h"
+
+#define LT_DIRECT 0
+#define LT_POINT 1
+#define LT_SECONDARY 2
+
+struct R_Light
+{
+	std::uint16_t type;  // Type of light source
+	std::uint16_t level; // GI level
+	Fvector diffuse;     // Diffuse color of light
+	Fvector position;    // Position in world space
+	Fvector direction;   // Direction in world space
+	float range;         // Cutoff range
+	float range2;        // ^2
+	float falloff;       // precalc to make light aqal to zero at light range
+	float attenuation0;  // Constant attenuation
+	float attenuation1;  // Linear attenuation
+	float attenuation2;  // Quadratic attenuation
+	float energy;        // For radiosity ONLY
+
+	Fvector tri[3];
+
+	R_Light()
+	{
+		tri[0].set(0, 0, 0);
+		tri[1].set(0, 0, EPS_S);
+		tri[2].set(EPS_S, 0, 0);
+	}
+};
+
+
+CLight_DB::CLight_DB()
+{
+	sun_original = nullptr;
+	sun_adapted = nullptr;
+}
+
+CLight_DB::~CLight_DB()
+{
+}
+
+void CLight_DB::Load			(IReader *fs) 
+{
+	IReader* F	= 0;
+
+	// Lights itself
+	sun_original		= nullptr;
+	sun_adapted			= nullptr;
+	{
+		F				= fs->open_chunk		(fsL_LIGHT_DYNAMIC);
+
+		u32 size		= F->length();
+		u32 element		= sizeof(Flight)+4;
+		u32 count		= size/element;
+		VERIFY			(count*element == size);
+		v_static.reserve(count);
+		for (u32 i=0; i<count; i++) 
+		{
+			Flight		Ldata;
+			light*		L				= Create	();
+			L->flags.bStatic			= true;
+			L->set_type					(IRender_Light::POINT);
+
+#if RENDER==R_R1
+			L->set_shadow				(false);
+#else
+			L->set_shadow				(true);
+#endif
+			u32 controller				= 0;
+			F->r						(&controller,4);
+			F->r						(&Ldata,sizeof(Flight));
+			if (Ldata.type==D3DLIGHT_DIRECTIONAL)	{
+				Fvector tmp_R;		tmp_R.set(1,0,0);
+
+				// directional (base)
+				sun_original		= L;
+				L->set_type			(IRender_Light::DIRECT);
+				L->set_shadow		(true);
+				L->set_rotation		(Ldata.direction,tmp_R);
+				
+				// copy to env-sun
+				sun_adapted			=	L		= Create();
+				L->flags.bStatic	=	true;
+				L->set_type			(IRender_Light::DIRECT);
+				L->set_shadow		(true);
+				L->set_rotation		(Ldata.direction,tmp_R);
+			}
+			else
+			{
+				Fvector tmp_D,tmp_R;
+				tmp_D.set			(0,0,-1);	// forward
+				tmp_R.set			(1,0,0);	// right
+
+				// point
+				v_static.push_back	(L);
+				L->set_position		(Ldata.position		);
+				L->set_rotation		(tmp_D, tmp_R		);
+				L->set_range		(Ldata.range		);
+				L->set_color		(Ldata.diffuse		);
+				L->set_active		(true				);
+//				R_ASSERT			(L->spatial.sector	);
+			}
+		}
+
+		F->close			();
+	}
+	R_ASSERT2(sun_original && sun_adapted,"Where is sun?");
+
+	// fake spot
+	/*
+	if (0)
+	{
+		Fvector	P;			P.set(-5.58f,	-0.00f + 2, -3.63f);
+		Fvector	D;			D.set(0,-1,0);
+		light*	fake		= Create();
+		fake->set_type		(IRender_Light::SPOT);
+		fake->set_color		(1,1,1);
+		fake->set_cone		(deg2rad(60.f));
+		fake->set_direction	(D);
+		fake->set_position	(P);
+		fake->set_range		(3.f);
+		fake->set_active	(true);
+	}
+	*/
+}
+
+#if RENDER != R_R1
+void	CLight_DB::LoadHemi	()
+{
+	string_path fn_game;
+	if ( FS.exist( fn_game, "$level$", "build.lights" ) )
+	{
+		IReader *F	= FS.r_open( fn_game );
+
+		{
+			IReader* chunk = F->open_chunk(1);//Hemispheric light chunk
+			
+			if (chunk)
+			{
+				u32 size		= chunk->length();
+				u32 element		= sizeof(R_Light);
+				u32 count		= size/element;
+				VERIFY			(count*element == size);
+				v_hemi.reserve(count);
+				for (u32 i=0; i<count; i++) 
+				{
+					R_Light		Ldata;
+
+					chunk->r(&Ldata, sizeof(R_Light));
+
+					if (Ldata.type == D3DLIGHT_POINT)
+					//if (Ldata.type!=0)
+					{
+						light*		L				= Create	();
+						L->flags.bStatic			= true;
+						L->set_type					(IRender_Light::POINT);
+
+						Fvector tmp_D,tmp_R;
+						tmp_D.set			(0,0,-1);	// forward
+						tmp_R.set			(1,0,0);	// right
+
+						// point
+						v_hemi.push_back	(L);
+						L->set_position		(Ldata.position		);
+						L->set_rotation		(tmp_D, tmp_R		);
+						L->set_range		(Ldata.range		);
+						L->set_color		(Ldata.diffuse.x, Ldata.diffuse.y, Ldata.diffuse.z);
+						L->set_active		(true				);
+						L->set_attenuation_params(Ldata.attenuation0, Ldata.attenuation1, Ldata.attenuation2, Ldata.falloff);
+						L->spatial.type = STYPE_LIGHTSOURCEHEMI;
+						//				R_ASSERT			(L->spatial.sector	);
+					}
+				}
+
+				chunk->close			();
+			}
+		}
+
+		FS.r_close(F);
+	}
+}
+#endif
+
+void			CLight_DB::Unload	()
+{
+	v_static.clear			();
+	v_hemi.clear			();
+	sun_original.destroy	();
+	sun_adapted.destroy		();
+}
+
+light*			CLight_DB::Create	()
+{
+	light*	L			= xr_new<light>	();
+	L->flags.bStatic	= false;
+	L->flags.bActive	= false;
+	L->flags.bShadow	= true;
+	return				L;
+}
+
+#if RENDER==R_R1
+void			CLight_DB::add_light		(light* L)
+{
+	if (Device.dwFrame==L->frame_render)	return;
+	L->frame_render							=	Device.dwFrame;
+	if (L->flags.bStatic)					return;	// skip static lighting, 'cause they are in lmaps
+	if (ps_r1_flags.test(R1FLAG_DLIGHTS))	RImplementation.L_Dynamic->add	(L);
+}
+#endif
+
+#if (RENDER==R_R2) || (RENDER==R_R4)
+void			CLight_DB::add_light		(light* L)
+{
+	if (Device.dwFrame == L->frame_render && L->vp_render == RImplementation.currentViewPort)	return;
+	L->frame_render = Device.dwFrame;
+	L->vp_render = RImplementation.currentViewPort;
+	if (RImplementation.o.noshadows)		L->flags.bShadow = FALSE;
+	if (L->flags.bStatic && !ps_r2_ls_flags.test(R2FLAG_R1LIGHTS))	return;
+	L->export_to							(package[RImplementation.getVP()]);
+}
+#endif // (RENDER==R_R2) || (RENDER==R_R4)
+
+void			CLight_DB::Update			()
+{
+	// set sun params
+	if (sun_original && sun_adapted)
+	{
+		light*	_sun_original		= (light*) sun_original._get();
+		light*	_sun_adapted		= (light*) sun_adapted._get();
+		CEnvDescriptor&	E			= *g_pGamePersistent->Environment().CurrentEnv;
+		VERIFY						(_valid(E.sun_dir));
+#ifdef DEBUG
+		if(E.sun_dir.y>=0)
+		{
+//			LogInfo("%s", "sect_name", E.sect_name.c_str());
+			LogInfo("%s", "E.sun_dir", E.sun_dir);
+			LogInfo("%s", "E.wind_direction",E.wind_direction);
+			LogInfo("E.wind_velocity(%f,%f,%f)", VPUSH(E.wind_velocity));
+			LogInfo("E.sun_color(%f,%f,%f)", VPUSH(E.sun_color));
+			LogInfo("E.rain_color(%f,%f,%f)", VPUSH(E.rain_color));
+			LogInfo("E.rain_density(%f,%f,%f)", VPUSH(E.rain_density));
+			LogInfo("E.fog_distance(%f,%f,%f)", VPUSH(E.fog_distance));
+			LogInfo("E.fog_density(%f,%f,%f)", VPUSH(E.fog_density));
+			LogInfo("E.fog_color(%f,%f,%f)", VPUSH(E.fog_color));
+			LogInfo("E.far_plane(%f,%f,%f)", VPUSH(E.far_plane));
+			LogInfo("E.sky_rotation(%f,%f,%f)", VPUSH(E.sky_rotation));
+			LogInfo("E.sky_color(%f,%f,%f)", VPUSH(E.sky_color));
+		}
+#endif
+
+		VERIFY2						(E.sun_dir.y<0,"Invalid sun direction settings in evironment-config");
+		Fvector						OD,OP,AD,AP;
+		OD.set						(E.sun_dir).normalize			();
+		OP.mad						(Device.vCameraPosition,OD,-500.f);
+
+		if (!::Render->is_sun_static() && !ShadowOfChernobylMode)
+		{
+			// true sunlight direction
+			AD.set(E.sun_dir).normalize();
+		}
+		else
+		{
+			// for some reason E.sun_dir can point-up
+			AD.set(0.0f, -0.75f, 0.0f).add(E.sun_dir);
+			u32 counter = 0;
+			while (AD.magnitude() < 0.001f && counter < 10)
+			{
+				AD.add(E.sun_dir);
+				++counter;
+			}
+			AD.normalize();
+		}
+
+		float sun_lumscale = ps_r2_sun_lumscale;
+
+		if (bWeatherSunLumscale)
+		{
+			auto current_env = g_pGamePersistent->Environment().CurrentEnv;
+
+			sun_lumscale += current_env->sun_lumscale;
+		}
+
+		sun_original->set_rotation	(OD,_sun_original->right	);
+		sun_original->set_position	(OP);
+		sun_original->set_color		(E.sun_color.x,E.sun_color.y,E.sun_color.z);
+		sun_original->set_range		(600.f);
+		sun_adapted->set_rotation	(AD, _sun_adapted->right	);
+		sun_adapted->set_position	(AP		);
+		sun_adapted->set_color		(E.sun_color.x * sun_lumscale, E.sun_color.y * sun_lumscale, E.sun_color.z * sun_lumscale);
+		sun_adapted->set_range		(600.f	);
+		
+		if (!::Render->is_sun_static())
+		{
+			sun_adapted->set_rotation (OD,_sun_original->right	);
+			sun_adapted->set_position (OP);
+		}
+	}
+
+	// Clear selection
+	package[RImplementation.getVP()].clear();
+}
