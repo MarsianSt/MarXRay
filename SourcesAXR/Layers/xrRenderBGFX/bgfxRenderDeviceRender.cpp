@@ -503,6 +503,19 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kReservedVolumetricView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kReservedVolumetricView);
 
+    // DOF placeholder (AXR r4_rendertarget_phase_dof.cpp, bend GrassNegron -
+    // Holger DOF pass). The DOF block is still in the backlog, but its id 28
+    // sits between the sunshafts (27) and rain-drops (29) slots, and the order
+    // array below has to list every id in [0, count) exactly once
+    // (bgfx_p.h setViewOrder: entry k IS the internal slot of raw view id k).
+    // A missing id displaces the slots above it, so views submitted later -
+    // the PP present, the UI - land in the wrong buckets. Draws nothing.
+    bgfx_set_view_frame_buffer(bgfxHDR::kReservedDofView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kReservedDofView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kReservedDofView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kReservedDofView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kReservedDofView);
+
     // Screen-space rain drops on the HUD glass (AXR PhaseRainDrops). The view
     // always exists in the order so the pass order stays stable;
     // bgfxHDR::RainDropsPass rebinds it to the drops target and submits only
@@ -594,7 +607,7 @@ void bgfxRenderDeviceRender::Begin()
         bgfxHDR::kDistortView,
         bgfxHDR::kCombineView, bgfxHDR::kRainView, bgfxHDR::kForwardView,
         bgfxHDR::kSunshaftsView, bgfxHDR::kReservedVolumetricView,
-        bgfxHDR::kRainDropsView,
+        bgfxHDR::kReservedDofView, bgfxHDR::kRainDropsView,
         bgfxHDR::kSmaaEdgeView, bgfxHDR::kSmaaBlendView,
         bgfxHDR::kSmaaResolveView, bgfxHDR::kPpView, bgfxHDR::kGbufDebugView,
         bgfxHDR::kIntroView, bgfxHDR::kHudView, bgfxHDR::kUiView, bgfxHDR::kImguiView };
