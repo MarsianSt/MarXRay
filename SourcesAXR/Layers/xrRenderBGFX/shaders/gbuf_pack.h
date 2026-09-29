@@ -199,9 +199,9 @@ vec4 gbuf_pack_gbuffer(vec3 norm, float viewZ, float hemi)
 //                     -> per vertex, baked into the level mesh
 //   models            deffer_model_flat.vs:17-25 the hemi-cube block, LIVE in
 //                     the reference (sat(dot(hc_mixed, abs(Nw)))), fed from
-//                     CROS_impl::get_hemi_cube() - no CROS on this side yet, so
-//                     the class uses gbuf_calc_hemi below; see the block at the
-//                     end of this file
+//                     CROS_impl::get_hemi_cube() - ported as port/bgfxCROS.h
+//                     (stage-1 sky cube), bound per object in bgfxSkinDrawMesh
+//                     and evaluated per vertex in skin{1..4}w_vs.sc
 //   grass             deffer_grass.vs:115        clamp(c0.w, 0.05f, 1.0f) - a
 //                                                per-blade constant, flagged
 //                                                there as "Some spots are
@@ -253,8 +253,8 @@ float gbuf_calc_hemi(vec3 viewNormal)
     return max(nw.y, 0.0);
 }
 
-// The reference's model-class hemi cube (deffer_model_flat.vs:17-25) is NOT
-// ported here, and the shape it needs is recorded rather than faked:
+// The reference's model-class hemi cube (deffer_model_flat.vs:17-25) is ported
+// for the skin path, and the shape it needs is reproduced rather than faked:
 //
 //   float3 Nw       = mul((float3x3)m_W, (float3)I.N);   // WORLD normal
 //   float3 hc_pos   = (float3)hemi_cube_pos_faces;
@@ -264,33 +264,22 @@ float gbuf_calc_hemi(vec3 viewNormal)
 //   hemi_val        = saturate(hemi_val);
 //   O.position      = float4(Pe, hemi_val);
 //
-// Two things have to exist before that block can be written, and neither does:
+// Where each piece lives now:
 //
-// 1. The two face vectors. hemi_cube_pos_faces / hemi_cube_neg_faces are the
-//    r_Constant bindings of Blender_Recorder_StandartBinding.cpp:938-939, filled
-//    per object by CROS_impl::get_hemi_cube() (LightTrack.cpp:162-178:accum_hemi,
-//    :181-287:update, :345-368:update_smooth) and pushed through
-//    R_hemi::set_pos_faces / set_neg_faces (R_Backend_hemi.cpp:18-25). CROS_impl
-//    lives in the xrRender layer (LightTrack.cpp, R_Backend_hemi.cpp), which
-//    xrRenderBGFX does not build, so there is no object-specific light track on
-//    this side at all. The port's stand-in is bgfxRenderInterface.h:150,
-//    m_hemi_cube = {1,1,1,1,1,1} - and read through the expression above that is
-//    saturate(|x|+|y|+|z|) = 1.0 for every normal, i.e. a constant, not a
-//    measurement. Binding that pair would be the fudge this port is not allowed
-//    to ship, so the block stays out until a CROS equivalent exists.
+// 1. The two face vectors. hemi_cube_pos_faces / hemi_cube_neg_faces keep the
+//    r_Constant names of Blender_Recorder_StandartBinding.cpp:938-939 and are
+//    filled per object from the ported track (port/bgfxCROS.h, stage-1 sky
+//    cube out of CROS_impl::get_hemi_cube()) through bgfxSkinDrawMesh
+//    (R_Backend_hemi.cpp:18-25 split into pos/neg halves, w = 0).
 //
-// 2. The vertex stage. The reference evaluates it PER VERTEX (it is the .vs, and
-//    the value rides in O.position.w like every other class's hemi), so a
-//    faithful port needs a per-vertex world normal through m_W - a varying the
-//    port has no writer for - and the cube select with it. Doing it per pixel
-//    off v_viewNormal would be a different function: the interpolated normal is
-//    not the vertex normal the reference dots, and abs() of an interpolated
-//    component can cross zero inside the triangle.
+// 2. The vertex stage. The reference evaluates it PER VERTEX and the value
+//    rides in O.position.w; skin{1..4}w_vs.sc do the same through v_hemi
+//    (Nw out of u_model, the port's m_W), and skin_ps.sc reads it back like
+//    deffer_base_flat.ps:41.
 //
-// The model class therefore keeps the normal-derived substitute gbuf_calc_hemi
-// above, which is the same thing calc_model_hemi_r1 (common_functions.h:99-101,
-// max(0, norm_w.y)) is: the ambient up factor the descriptor's hemi colour is
-// built from, i.e. the reference's own fallback shape, not a stand-in for the
-// cube. Porting the cube is a separate stage with its own C++ side.
+// The model class therefore no longer uses the normal-derived substitute
+// gbuf_calc_hemi below; the function stays as the documented up factor
+// (calc_model_hemi_r1, common_functions.h:99-101) for classes whose reference
+// source is still unported.
 
 #endif // GBUF_PACK_H_HEADER_GUARD
