@@ -35,3 +35,21 @@
 #include "..\..\Include\xrRender\ObjectSpaceRender.h"
 
 #include "../../Include/xrAPI/xrAPI.h"
+
+// Engine-wide declaration blocks (the reference gets these from the engine
+// PCH; renderer TUs that pull ported headers need them too — e.g. Render.h
+// -> Environment.h needs ref_sound). Same set as port/stdafx.h, paths
+// adjusted (this file lives one level higher).
+#include "../../xrEngine/EngineAPI.h"   // DLL_Pure
+#include "../../xrcdb/xrXRC.h"          // CDB::MODEL used by xrSound/sound.h
+#include "../../xrSound/sound.h"        // ref_sound / ref_sound_data_ptr
+#include "../../xrEngine/EventAPI.h"    // IEventReceiver
+#include "../../xrParticles/psystem.h"  // PAPI::Particle + particle callbacks
+#include "../../xrEngine/defines.h"      // ShadowOfChernobylMode, ClearSkyMode
+
+// D3D-compat layer for all TUs (the port has no d3d9.h/d3d11.h; the reference
+// gets these from the engine PCH). xrD3DDefs.h pulls bgfxVisualTypes.h itself
+// plus the texture-object aliases (ID3DTexture2D etc.) that ported shader
+// headers (Shader.h -> sh_texture.h/sh_rt.h, sh_atomic.h, tss_def.h) need.
+// Last so every TU sees them regardless of its own include order.
+#include "port/xrD3DDefs.h"
