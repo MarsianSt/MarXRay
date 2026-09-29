@@ -8,6 +8,7 @@
 #include "../../../xrEngine/device.h"
 #include "../../../xrEngine/x_ray.h"
 #include "../../../xrEngine/IGame_Persistent.h"
+#include "../../../xrEngine/IGame_Level.h"
 #include "../../../xrEngine/Environment.h"
 #include "../bgfxEnvironmentRender.h"
 #include "../../../xrEngine/DiscordRichPresense.h"
@@ -328,6 +329,19 @@ namespace
     bgfx_uniform_handle_t s_smaaMetrics = BGFX_INVALID_HANDLE;
     uint16_t s_smaaWidth = 0;
     uint16_t s_smaaHeight = 0;
+
+    // Rain drops on the HUD glass (AXR xrRender/rendertarget_raindrops.cpp):
+    // the s_smaaInput LDR refracted into a full-res RGBA8 sibling. Read by the
+    // SMAA edge pass (GetPostCombineSource) when RainDropsPass ran this frame.
+    bgfx_frame_buffer_handle_t s_rainDropsFb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_rainDrops = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_rainDropsProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_rainImage = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_rainParams = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_rainTime = BGFX_INVALID_HANDLE;
+    uint16_t s_rainDropsWidth = 0;
+    uint16_t s_rainDropsHeight = 0;
+    bool s_rainDropsRan = false;
 
     // Defaults mirror SourcesAXR/Layers/xrRender/xrRender_console.cpp:276-279; xrRender is not linked into BGFX.
     constexpr float kTonemapMiddleGray = 0.95f;
@@ -2673,6 +2687,9 @@ namespace bgfxHDR
     bool EnsureSmaaPrograms();
     bool EnsureSmaaTextures();
     bool IsSmaaReady(uint16_t _width, uint16_t _height);
+    // Rain drops helpers live next to GetSunshaftsOutput below; the destroyer
+    // runs from DestroyHDRTarget above.
+    void DestroyRainDrops();
 
     bool CreateHDRTarget(uint16_t _width, uint16_t _height)
     {
@@ -2905,6 +2922,7 @@ namespace bgfxHDR
         DestroySunshaftsTargets();
         DestroySunshaftsJitter();
         DestroySunshaftsPrograms();
+        DestroyRainDrops();
         DestroyShadow();
         DestroySsao();
     }
@@ -3765,6 +3783,232 @@ namespace bgfxHDR
         return s_smaaInput;
     }
 
+    void DestroyRainDrops()
+    {
+        if (bgfxIsValid(s_rainDropsFb))
+            bgfx_destroy_frame_buffer(s_rainDropsFb);
+        s_rainDropsFb = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_rainDrops))
+            bgfx_destroy_texture(s_rainDrops);
+        s_rainDrops = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_rainDropsProgram))
+            bgfx_destroy_program(s_rainDropsProgram);
+        s_rainDropsProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_rainImage))
+            bgfx_destroy_uniform(s_rainImage);
+        s_rainImage = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_rainParams))
+            bgfx_destroy_uniform(s_rainParams);
+        s_rainParams = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_rainTime))
+            bgfx_destroy_uniform(s_rainTime);
+        s_rainTime = BGFX_INVALID_HANDLE;
+        s_rainDropsWidth = 0;
+        s_rainDropsHeight = 0;
+        s_rainDropsRan = false;
+    }
+
+    bool EnsureRainDropsTargets(uint16_t _width, uint16_t _height)
+    {
+        if (bgfxIsValid(s_rainDropsFb) && s_rainDropsWidth == _width && s_rainDropsHeight == _height)
+            return true;
+        DestroyRainDrops();
+        if (_width == 0 || _height == 0)
+            return false;
+        const uint64_t flags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        s_rainDrops = bgfx_create_texture_2d(_width, _height, false, 1, BGFX_TEXTURE_FORMAT_RGBA8, flags, nullptr, 0);
+        if (!bgfxIsValid(s_rainDrops))
+        {
+            LogError("[BGFX] Rain drops target texture create failed (%ux%u)", _width, _height);
+            DestroyRainDrops();
+            return false;
+        }
+        bgfx_texture_handle_t a[] = { s_rainDrops };
+        s_rainDropsFb = bgfx_create_frame_buffer_from_handles(1, a, true);
+        if (!bgfxIsValid(s_rainDropsFb))
+        {
+            LogError("[BGFX] Rain drops framebuffer create failed (%ux%u)", _width, _height);
+            DestroyRainDrops();
+            return false;
+        }
+        s_rainDropsWidth = _width;
+        s_rainDropsHeight = _height;
+        return true;
+    }
+
+    bool EnsureRainDropsProgram()
+    {
+        if (bgfxIsValid(s_rainDropsProgram) && bgfxIsValid(s_rainImage) &&
+            bgfxIsValid(s_rainParams) && bgfxIsValid(s_rainTime))
+            return true;
+        std::vector<uint8_t> vsBlob;
+        std::vector<uint8_t> psBlob;
+        if (!bgfxShaderCompileFile("raindrops_vs.sc", 'v', vsBlob) ||
+            !bgfxShaderCompileFile("raindrops_ps.sc", 'f', psBlob) ||
+            vsBlob.empty() || psBlob.empty())
+        {
+            LogError("[BGFX] Rain drops program build failed");
+            return false;
+        }
+        bgfx_shader_handle_t vsh = bgfx_create_shader(bgfx_copy(vsBlob.data(), (uint32_t)vsBlob.size()));
+        bgfx_shader_handle_t fsh = bgfx_create_shader(bgfx_copy(psBlob.data(), (uint32_t)psBlob.size()));
+        if (!bgfxIsValid(vsh) || !bgfxIsValid(fsh))
+        {
+            if (bgfxIsValid(vsh))
+                bgfx_destroy_shader(vsh);
+            if (bgfxIsValid(fsh))
+                bgfx_destroy_shader(fsh);
+            LogError("[BGFX] Rain drops shader create failed");
+            return false;
+        }
+        s_rainDropsProgram = bgfx_create_program(vsh, fsh, true);
+        if (!bgfxIsValid(s_rainDropsProgram))
+        {
+            bgfx_destroy_shader(vsh);
+            bgfx_destroy_shader(fsh);
+            LogError("[BGFX] Rain drops program create failed");
+            return false;
+        }
+        s_rainImage = bgfx_create_uniform("s_image", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_rainParams = bgfx_create_uniform("u_rainParams", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_rainTime = bgfx_create_uniform("u_time", BGFX_UNIFORM_TYPE_VEC4, 1);
+        if (!bgfxIsValid(s_rainImage) || !bgfxIsValid(s_rainParams) || !bgfxIsValid(s_rainTime))
+        {
+            LogError("[BGFX] Rain drops uniforms create failed");
+            DestroyRainDrops();
+            return false;
+        }
+        LogInfo("[BGFX] Rain drops program created: %u", s_rainDropsProgram.idx);
+        return true;
+    }
+
+    // CRenderTarget::PhaseRainDrops (xrRender/rendertarget_raindrops.cpp:3-141),
+    // CPU half: the shelter raycast and the ~20 s eased rain_drops_factor.
+    // Device.m_SecondViewport.IsSVPActive() has no port counterpart - there is
+    // no second viewport - so the scope gate is skipped. The fullscreen v_aa
+    // quad (:94-130) is the shared combine-layout triangle; only uv0 (tc0)
+    // matters, the ogsr_rain_drops.ps main reads _in.tc0 alone (:172).
+    bool RainDropsPass(uint16_t _width, uint16_t _height)
+    {
+        s_rainDropsRan = false;
+        if (!IsReady() || _width == 0 || _height == 0)
+            return false;
+        if (!ps_r2_postscreen_flags.test(R2FLAG_RAIN_DROPS))
+            return false;
+
+        static float rain_drops_factor = 0.f;
+        static u32 steps_finished = 0;
+        static bool saved_rain_drops_control = false;
+        bool current_rain_drops_control =
+            g_pGamePersistent->GetHudGlassEnabled() && !g_pGamePersistent->GetClearMaskProcess();
+        if (saved_rain_drops_control != current_rain_drops_control)
+        {
+            saved_rain_drops_control = current_rain_drops_control;
+            rain_drops_factor = 0.f;
+            steps_finished = 0;
+        }
+        if (!current_rain_drops_control)
+            return false;
+
+        auto update_rain_drops_factor = [](bool act_on_rain)
+        {
+            float rain_factor = g_pGamePersistent->pEnvironment->CurrentEnv->rain_density;
+            if (!fis_zero(rain_factor))
+            {
+                constexpr u32 change_step = 200;
+                constexpr u32 steps_count = 100;
+                constexpr float step_rain_factor_change = 1.f / float(steps_count);
+                static bool saved_rain_flag = act_on_rain;
+                if (saved_rain_flag != act_on_rain)
+                {
+                    saved_rain_flag = act_on_rain;
+                    steps_finished = 0;
+                }
+                if (steps_finished < (steps_count + 1))
+                {
+                    static u32 last_update = Device.dwTimeGlobal;
+                    if (Device.dwTimeGlobal > (last_update + change_step))
+                    {
+                        last_update = Device.dwTimeGlobal;
+                        steps_finished++;
+                        if (act_on_rain)
+                            rain_drops_factor += step_rain_factor_change;
+                        else
+                            rain_drops_factor -= step_rain_factor_change;
+                    }
+                }
+                else if (act_on_rain)
+                {
+                    rain_drops_factor = std::max(rain_drops_factor, rain_factor);
+                }
+                rain_drops_factor = std::clamp(rain_drops_factor, 0.f, rain_factor);
+            }
+            else
+            {
+                steps_finished = 0;
+                rain_drops_factor = 0.f;
+            }
+        };
+
+        static bool actor_in_hideout = true;
+        static u32 last_ray_pick_time = Device.dwTimeGlobal;
+        if (Device.dwTimeGlobal > (last_ray_pick_time + 1000))
+        {
+            last_ray_pick_time = Device.dwTimeGlobal;
+            collide::rq_result RQ;
+            actor_in_hideout = !!g_pGameLevel->ObjectSpace.RayPick(
+                Device.vCameraPosition, Fvector().set(0, 1, 0), 50.f,
+                collide::rqtBoth, RQ, g_pGameLevel->CurrentViewEntity());
+        }
+        update_rain_drops_factor(!actor_in_hideout);
+        if (fis_zero(rain_drops_factor))
+            return false;
+
+        if (!EnsureRainDropsTargets(_width, _height) || !EnsureRainDropsProgram())
+            return false;
+        if (!bgfxIsValid(s_smaaInput))
+            return false;
+
+        bgfx_set_view_frame_buffer(kRainDropsView, s_rainDropsFb);
+        bgfx_set_view_rect(kRainDropsView, 0, 0, _width, _height);
+        bgfx_set_view_clear(kRainDropsView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kRainDropsView, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_touch(kRainDropsView);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_combineLayout);
+        if (!tvb.data)
+            return false;
+        static const float verts[3][5] =
+        {
+            { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
+            { 3.0f, -1.0f, 0.0f, 2.0f, 1.0f },
+            { -1.0f, 3.0f, 0.0f, 0.0f, -1.0f },
+        };
+        std::memcpy(tvb.data, verts, sizeof(verts));
+
+        // smp_nofilter in the reference (ogsr_rain_drops.ps:188): point sampling.
+        const uint64_t pointFlags =
+            BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT;
+        const float params[4] = { rain_drops_factor, ps_r2_rain_drops_intensity, ps_r2_rain_drops_speed, 0.0f };
+        const float time[4] = { Device.fTimeGlobal, 0.0f, 0.0f, 0.0f };
+        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+        bgfx_set_texture(0, s_rainImage, s_smaaInput, pointFlags);
+        bgfx_set_uniform(s_rainParams, params, 1);
+        bgfx_set_uniform(s_rainTime, time, 1);
+        bgfx_submit(kRainDropsView, s_rainDropsProgram, 0, BGFX_DISCARD_ALL);
+        s_rainDropsRan = true;
+        return true;
+    }
+
+    bgfx_texture_handle_t GetPostCombineSource()
+    {
+        if (s_rainDropsRan && bgfxIsValid(s_rainDrops))
+            return s_rainDrops;
+        return GetSunshaftsOutput();
+    }
+
     bool CombinePass(uint16_t _width, uint16_t _height)
     {
         if (!IsReady() || !EnsureCombineProgram() || _width == 0 || _height == 0)
@@ -4089,13 +4333,12 @@ namespace bgfxHDR
         // Pass 0 (rendertarget_phase_smaa.cpp:19-36): edge detect on the combine
         // LDR output, point sampling (SMAASamplePoint), cleared to 0 like the
         // reference ClearRenderTargetView. Stencil optimisation skipped (same output).
-        // The input is the sunshafts output when that pass ran - the bgfx twin of
-        // phase_sunshafts copying rt_Generic into rt_Generic_0, which the reference
-        // SMAA then reads.
+        // The input is the drops target when PhaseRainDrops ran - the rain drops
+        // refract the finished combine LDR ahead of SMAA (see RainDropsPass).
         SetupSmaaView(kSmaaEdgeView, s_smaaEdgesFb, _width, _height, true);
         if (!SetupSmaaDraw(_width, _height))
             return false;
-        bgfx_set_texture(0, s_smaaImage, GetSunshaftsOutput(), pointFlags);
+        bgfx_set_texture(0, s_smaaImage, GetPostCombineSource(), pointFlags);
         bgfx_submit(kSmaaEdgeView, s_smaaEdgeProgram, 0, BGFX_DISCARD_ALL);
         // Pass 1 (:38-57): blend weights from edges + area (linear) + search (point).
         SetupSmaaView(kSmaaBlendView, s_smaaBlendFb, _width, _height, true);
@@ -4107,11 +4350,11 @@ namespace bgfxHDR
         bgfx_submit(kSmaaBlendView, s_smaaBlendProgram, 0, BGFX_DISCARD_ALL);
         // Pass 2 (:60-76): neighbourhood blend of the combine image, linear.
         // Writes into the backbuffer; UI draws on top of it as before. Same
-        // sunshafts-output input as the edge pass above.
+        // post-combine source as the edge pass above.
         SetupSmaaView(kSmaaResolveView, BGFX_INVALID_HANDLE, _width, _height, false);
         if (!SetupSmaaDraw(_width, _height))
             return false;
-        bgfx_set_texture(0, s_smaaImage, GetSunshaftsOutput(), 0);
+        bgfx_set_texture(0, s_smaaImage, GetPostCombineSource(), 0);
         bgfx_set_texture(1, s_smaaBlendU, s_smaaBlend, 0);
         bgfx_submit(kSmaaResolveView, s_smaaResolveProgram, 0, BGFX_DISCARD_ALL);
         return true;

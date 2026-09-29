@@ -346,4 +346,28 @@ namespace bgfxHDR
     // twin of reading rt_Generic_0 after phase_sunshafts copied rt_Generic into
     // it (:159).
     bgfx_texture_handle_t GetSunshaftsOutput();
+    // Screen-space rain drops on the HUD glass (AXR CRenderTarget::PhaseRainDrops,
+    // xrRender/rendertarget_raindrops.cpp:3-141, driven by the raindrops blender
+    // and r3/ogsr_rain_drops.ps). Runs only when R2FLAG_RAIN_DROPS is set (on by
+    // default, xrRender_console.cpp:363-367), the HUD glass is up and the clear-
+    // mask process is off, and the eased rain_drops_factor is above zero (the
+    // ~20 s step ramp with the 1 Hz shelter raycast, :28-89). Returns false
+    // (drawing nothing) otherwise; the SMAA edge pass then reads the sunshafts
+    // output as before, so the frame stays intact. Reads the combine LDR and
+    // writes the refracted LDR into its own target - the bgfx twin of reading
+    // rt_Generic_0 and writing dest_rt (rt_Color noMSAA, :115/:134-136) before
+    // the CopyResource back into rt_Generic_0 (:139). The copy-back is skipped:
+    // the SMAA edge pass reads the drops target directly when the pass ran.
+    // ORDER NOTE (deliberate, documented deviation): the reference runs the
+    // drops ahead of combine_2 (phase_combine.cpp:548-549 vs :570-657), so they
+    // refract the pre-combine_2 low. This port fused combine_1+combine_2 into a
+    // single combine pass, so there is no pre-combine_2 LDR to refract - the
+    // drops refract the finished combine LDR instead, ahead of SMAA.
+    bool RainDropsPass(uint16_t _width, uint16_t _height);
+    // The combine-chain output for the SMAA edge pass: the drops target when
+    // RainDropsPass ran this frame, the sunshafts output otherwise.
+    bgfx_texture_handle_t GetPostCombineSource();
+    // Rain-drops view: after the sunshafts slot, before the SMAA edge view -
+    // the drops refract the finished combine LDR ahead of SMAA (see above).
+    const bgfx_view_id_t kRainDropsView = 29;
 }
