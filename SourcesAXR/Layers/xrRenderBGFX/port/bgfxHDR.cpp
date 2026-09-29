@@ -4345,13 +4345,15 @@ namespace bgfxHDR
             float(p_gray & 0xff) / 255.f, float((p_gray >> 24) & 0xff) / 255.f };
 
         // The fullscreen triangle covers quad [0,1]^2 with vertices at q =
-        // (0,0), (2,0), (0,2); each TC channel is affine, so the R4 corner
-        // values (pv[1]=(r0), pv[3]=(r1.x,r0.y), pv[0]=(r0.x,r1.y)) extrapolate
-        // to v1 = 2B-A, v2 = 2C-A and interpolate exactly inside the quad.
+        // (0,1), (2,1), (0,-1) - q.y = 0 is the TOP (R4 TL verts: pv[1] =
+        // (du+0,dv+0) carries r0, pv[0] = (du+0,dv+h) carries (r0.x,r1.y)).
+        // v0 is the BOTTOM-left (pos y = -1), v2 the top-left (pos y = 3), so
+        // v0 = C, v2 = A, v1 = 2B+C-2A, and each TC channel is affine: exact
+        // inside the quad.
         struct PpVertex { float x, y, z, r0x, r0y, l0x, l0y, n0x, n0y, c0r, c0g, c0b, c0a, c1r, c1g, c1b, c1a; };
-        const float R[3][2] = { { r0.x, r0.y }, { 2 * r1.x - r0.x, r0.y }, { r0.x, 2 * r1.y - r0.y } };
-        const float L[3][2] = { { l0.x, l0.y }, { 2 * l1.x - l0.x, l0.y }, { l0.x, 2 * l1.y - l0.y } };
-        const float N[3][2] = { { n0.x, n0.y }, { 2 * n1.x - n0.x, n0.y }, { n0.x, 2 * n1.y - n0.y } };
+        const float R[3][2] = { { r0.x, r1.y }, { 2 * r1.x - r0.x, r1.y }, { r0.x, 2 * r0.y - r1.y } };
+        const float L[3][2] = { { l0.x, l1.y }, { 2 * l1.x - l0.x, l1.y }, { l0.x, 2 * l0.y - l1.y } };
+        const float N[3][2] = { { n0.x, n1.y }, { 2 * n1.x - n0.x, n1.y }, { n0.x, 2 * n0.y - n1.y } };
         const float P[3][3] = { { -1.0f, -1.0f, 0.0f }, { 3.0f, -1.0f, 0.0f }, { -1.0f, 3.0f, 0.0f } };
         PpVertex verts[3];
         for (int i = 0; i < 3; i++)
