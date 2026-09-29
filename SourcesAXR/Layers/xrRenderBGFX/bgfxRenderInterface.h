@@ -345,6 +345,12 @@ public:
         // ones still go through the deferred G-buffer (Blender_Particle.cpp:126).
         bgfxParticles::SetForwardFrameBuffer(bgfxHDR::GetForwardFrameBuffer());
         bgfxParticles::RenderForwardPass();
+        // Screen-space sunshafts (AXR CRenderTarget::phase_sunshafts,
+        // r4_rendertarget_phase_combine.cpp:448-452): mask + three blur passes +
+        // final combine over the combined image, under the reference gate. Draws
+        // nothing when gated off, and the SMAA edge pass then reads the plain
+        // combine output.
+        bgfxHDR::SunshaftsPass();
         // r2_RT_luminance_cur / _dest swap (r4_rendertarget_phase_combine.cpp:678): the
         // value the sky, the high pass and the combine just used stays current for the
         // whole frame, the result of this frame's chain becomes it for the next one.

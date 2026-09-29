@@ -482,12 +482,33 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kForwardView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kForwardView);
 
+    // Screen-space sunshafts (AXR CRenderTarget::phase_sunshafts). The view
+    // always exists in the order so the pass order stays stable;
+    // bgfxHDR::SunshaftsPass rebinds it to the ping-pong / output targets and
+    // submits only under the reference gate (no menu PP, ps_r_sun_shafts > 0,
+    // screen-space or combine mode), otherwise an empty view draws nothing. It
+    // sits after the forward view and before the SMAA edge view, matching
+    // r4_rendertarget_phase_combine.cpp:448-452.
+    bgfx_set_view_frame_buffer(bgfxHDR::kSunshaftsView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kSunshaftsView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kSunshaftsView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kSunshaftsView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kSunshaftsView);
+
+    // Volumetric combine placeholder (AXR r4_rendertarget_phase_combine.cpp:390-393).
+    // In the order only so every id in [0, count) appears exactly once; draws nothing.
+    bgfx_set_view_frame_buffer(bgfxHDR::kReservedVolumetricView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kReservedVolumetricView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kReservedVolumetricView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kReservedVolumetricView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kReservedVolumetricView);
+
     // Frame order, 1:1 with AXR R4:
     //
     //   casters -> scene (level / lods / Details) -> world dynamics ->
     //   wallmarks -> rain -> SSAO -> lighting resolve -> high -> sky + clouds ->
     //   bloom bright pass -> luminance -> gauss H/V -> combine_1 -> forward ->
-    //   SMAA -> G-buffer inspector -> UI.
+    //   sunshafts -> SMAA -> G-buffer inspector -> UI.
     //
     // References: r4_R_render.cpp:392-397 (level, lods, Details), :633
     // (render_main / r_dsgraph_render_graph(1)), :538/:546
@@ -510,8 +531,9 @@ void bgfxRenderDeviceRender::Begin()
     // gaussian passes overwrite rt_Bloom_1 (:237, :317); the combine is the
     // consumer of rt_Bloom_1 (combine_bloom); forward rendering follows
     // combine_1 (r4_rendertarget_phase_combine.cpp:374-388, render_forward :386);
-    // SMAA (:470-473) resolves into the backbuffer and the inspector runs last
-    // because it repaints the finished frame.
+    // sunshafts runs on the combined image after forward (:448-452) and feeds
+    // the SMAA input; SMAA (:470-473) resolves into the backbuffer and the
+    // inspector runs last because it repaints the finished frame.
     //
     // The array is not decoration: bgfx_set_viewOrder copies it verbatim into
     // m_viewRemap[0..count-1] (bgfx_p.h:7197 setViewOrder), i.e. entry k *is* the
@@ -547,6 +569,7 @@ void bgfxRenderDeviceRender::Begin()
         bgfxHDR::kBloomBlurHView, bgfxHDR::kBloomBlurVView,
         bgfxHDR::kDistortView,
         bgfxHDR::kCombineView, bgfxHDR::kRainView, bgfxHDR::kForwardView,
+        bgfxHDR::kSunshaftsView, bgfxHDR::kReservedVolumetricView,
         bgfxHDR::kSmaaEdgeView, bgfxHDR::kSmaaBlendView,
         bgfxHDR::kSmaaResolveView, bgfxHDR::kGbufDebugView,
         bgfxHDR::kIntroView, bgfxHDR::kHudView, bgfxHDR::kUiView, bgfxHDR::kImguiView };
