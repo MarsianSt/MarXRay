@@ -2,6 +2,7 @@
 #pragma hdrstop
 
 #include "bgfxHDR.h"
+#include "Light_Render_Direct.h"
 #include "../bgfxShaderCompiler.h"
 #include "../bgfxUIShader.h"
 #include "../bgfxRenderInterface.h"
@@ -2581,6 +2582,17 @@ namespace
             {
                 ++n_dist_skip;
                 continue;
+            }
+
+            // r2_R_lights.cpp:64-66, the shadowed branch computes the spot smap
+            // fit before anything else. The fit (X.S.view/project/combine/size)
+            // has no consumer yet - the caster walk and the sampler come next -
+            // but it has to ride the same walk, so it is computed here.
+            if (L->flags.bShadow &&
+                (L->flags.type == IRender_Light::SPOT || L->flags.type == IRender_Light::OMNIPART))
+            {
+                static CLight_Compute_XFORM_and_VIS s_spotXF;
+                s_spotXF.compute_xf_spot(L);
             }
 
             // L_R = range * 0.95, the range both accumulators attenuate over
