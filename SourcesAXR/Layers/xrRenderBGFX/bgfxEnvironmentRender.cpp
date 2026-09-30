@@ -88,11 +88,6 @@ namespace
         Fvector2 uv1;
     };
 
-    void PackColor(u32 C, u32& out)
-    {
-        out = (C & 0xFF00FF00u) | ((C >> 16) & 0x000000FFu) | ((C << 16) & 0x00FF0000u);
-    }
-
     static const float s_identityXform[16] =
     {
         1.0f, 0.0f, 0.0f, 0.0f,
@@ -481,8 +476,7 @@ void bgfxEnvironmentRender::RenderSky(CEnvironment &env)
         mR.identity();
         mR.rotateY(E->sky_rotation);
 
-        u32 C;
-        PackColor(color_rgba(iFloor(E->sky_color.x*255.f), iFloor(E->sky_color.y*255.f), iFloor(E->sky_color.z*255.f), iFloor(E->weight*255.f)), C);
+        u32 C = color_rgba(iFloor(E->sky_color.x*255.f), iFloor(E->sky_color.y*255.f), iFloor(E->sky_color.z*255.f), iFloor(E->weight*255.f));
 
         bgfx_transient_vertex_buffer_t tvb;
         bgfx_transient_index_buffer_t tib;
@@ -550,9 +544,8 @@ void bgfxEnvironmentRender::RenderClouds(CEnvironment &env)
     wd0.setHP(PI_DIV_4, 0);
     wd1.setHP(PI_DIV_4 + PI_DIV_8, 0);
     wind_dir.set(wd0.x, wd0.z, wd1.x, wd1.z).mul(0.5f).add(0.5f).mul(255.f);
-    u32 C0, C1rgb;
-    PackColor(color_rgba(iFloor(wind_dir.x), iFloor(wind_dir.y), iFloor(wind_dir.w), iFloor(wind_dir.z)), C0);
-    PackColor(color_rgba(iFloor(E->clouds_color.x*255.f), iFloor(E->clouds_color.y*255.f), iFloor(E->clouds_color.z*255.f), 0), C1rgb);
+    u32 C0 = color_rgba(iFloor(wind_dir.x), iFloor(wind_dir.y), iFloor(wind_dir.w), iFloor(wind_dir.z));
+    u32 C1rgb = color_rgba(iFloor(E->clouds_color.x*255.f), iFloor(E->clouds_color.y*255.f), iFloor(E->clouds_color.z*255.f), 0);
 
     bgfx_transient_vertex_buffer_t tvb;
     bgfx_transient_index_buffer_t tib;

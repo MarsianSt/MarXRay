@@ -330,16 +330,17 @@ public:
         {
             static float s_sshotT = 0.f;
             static u32 s_sshotN = 0;
-            static bool s_sshotDone = false;
+            static u32 s_sshotNext = 600;
             s_sshotT += Device.fTimeDelta;
             ++s_sshotN;
-            // Both gates matter: 3 s of game time can elapse inside the load
-            // screen (where dt keeps ticking but there is no 3D yet), and the
-            // frame count keeps the grab out of the pre-cache as well.
-            if (!s_sshotDone && s_sshotT >= 3.f && s_sshotN >= 600)
+            if (s_sshotT >= 3.f && s_sshotN >= s_sshotNext)
             {
-                s_sshotDone = true;
-                Screenshot(SM_NORMAL, "auto");
+                char name[32];
+                sprintf_s(name, "auto_%u", s_sshotNext);
+                s_sshotNext += 300;
+                if (s_sshotNext > 1500)
+                    s_sshotNext = 0xFFFFFFFFu;
+                Screenshot(SM_NORMAL, name);
             }
         }
         bgfxRenderEnvironmentSky();
