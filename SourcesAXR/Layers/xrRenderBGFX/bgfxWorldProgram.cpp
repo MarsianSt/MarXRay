@@ -6,8 +6,8 @@
 //
 // Shaders (.sc) are compiled at startup by the bgfx shaderc tool loaded as
 // shaderc.dll (see bgfxShaderCompiler.cpp) for the active backend. The source
-// files live in $game_shaders$ (world_solid.*, world_decal.vs,
-// world_terrain.*). Uniform entries (u_modelViewProj, u_alphaCtrl,
+// files live in $game_shaders$ (deffer_base_flat_vs.*, deffer_base_aref_flat.vs,
+// deffer_terrain_flat_d.vs, deffer_terrain_mid_flat.ps). Uniform entries (u_modelViewProj, u_alphaCtrl,
 // u_detailCtrl, samplers) are baked into the compiled blobs.
 
 #include "stdafx.h"
@@ -67,8 +67,8 @@ bgfx_program_handle_t bgfxWorldProgramGet()
     if (s_valid(s_worldProgram))
         return s_worldProgram;
 
-    ShaderBlob vs = CompileStage("world_solid_vs.sc", 'v');
-    ShaderBlob ps = CompileStage("world_solid_ps.sc", 'f');
+    ShaderBlob vs = CompileStage("deffer_base_flat_vs.sc", 'v');
+    ShaderBlob ps = CompileStage("deffer_base_flat_ps.sc", 'f');
     s_worldProgram = BuildProgram(vs, ps);
     if (s_valid(s_worldProgram))
         LogInfo("[BGFX] World program created: %u", s_worldProgram.idx);
@@ -81,7 +81,7 @@ bgfx_program_handle_t bgfxWorldDecalProgramGet()
         return s_worldDecalProgram;
 
     ShaderBlob vs = CompileStage("world_decal_vs.sc", 'v');
-    ShaderBlob ps = CompileStage("world_solid_ps.sc", 'f');
+    ShaderBlob ps = CompileStage("deffer_base_flat_ps.sc", 'f');
     s_worldDecalProgram = BuildProgram(vs, ps);
     if (s_valid(s_worldDecalProgram))
         LogInfo("[BGFX] World decal program created: %u", s_worldDecalProgram.idx);
@@ -93,8 +93,8 @@ bgfx_program_handle_t bgfxWorldTerrainProgramGet()
     if (s_valid(s_worldTerrainProgram))
         return s_worldTerrainProgram;
 
-    ShaderBlob vs = CompileStage("world_terrain_vs.sc", 'v');
-    ShaderBlob ps = CompileStage("world_terrain_ps.sc", 'f');
+    ShaderBlob vs = CompileStage("deffer_terrain_flat_d_vs.sc", 'v');
+    ShaderBlob ps = CompileStage("deffer_terrain_mid_flat_ps.sc", 'f');
     s_worldTerrainProgram = BuildProgram(vs, ps);
     if (s_valid(s_worldTerrainProgram))
         LogInfo("[BGFX] World terrain program created: %u", s_worldTerrainProgram.idx);
