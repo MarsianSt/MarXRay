@@ -33,11 +33,14 @@ namespace
         std::vector<uint8_t> bytes;
     };
 
-    // Compiles the given .sc source for the active backend.
-    ShaderBlob CompileStage(const char* _scFile, char _type)
+    // Compiles the given .sc source for the active backend. _defines/_numDefines
+    // are optional preprocessor macros, so one source can be compiled several
+    // times with a different set (the skin vertex stage uses SKIN_0..SKIN_3).
+    ShaderBlob CompileStage(const char* _scFile, char _type,
+                            const char* const* _defines = nullptr, std::uint32_t _numDefines = 0)
     {
         ShaderBlob blob;
-        bgfxShaderCompileFile(_scFile, _type, blob.bytes);
+        bgfxShaderCompileFile(_scFile, _type, blob.bytes, _defines, _numDefines);
         return blob;
     }
 
@@ -130,13 +133,14 @@ bgfx_program_handle_t bgfxWorldDistortProgramGet()
 
 // Skinned models (vertHW_1W..4W, SkeletonX._Load_hw) index their bones through
 // u_bones (3 rows per bone, see SkeletonX::_Render matrix packing).
-// The four files are the SKIN_1..SKIN_4 specializations of the single reference
+// The four modes are the SKIN_0..SKIN_3 specialisations of the single reference
 // game_unpacked/shaders/r3/deffer_model_flat.vs: its body is _main() plus five
 // #ifdef blocks (:43-61) picking skinning_1..skinning_4 (skin.h), one per bone
 // weight, all feeding the same eye-space position / normal / hemi cube. AXR
-// compiles that one source once per define; bgfxShaderCompileFile takes no
-// defines, so the port keeps one .sc per weight and names them after the
-// reference plus the define that selects them.
+// compiles that one source once per define and bgfxShaderCompileFile takes the
+// defines, so deffer_model_flat_vs.sc keeps the same shape: one shared _main()
+// and one #ifdef per weight count, with $input selected by the same define
+// because the four modes have different vertex layouts.
 bgfx_program_handle_t bgfxSkinProgramGet(uint32_t mode)
 {
     if (mode > 3)
@@ -144,15 +148,18 @@ bgfx_program_handle_t bgfxSkinProgramGet(uint32_t mode)
     if (s_valid(s_skinProgram[mode]))
         return s_skinProgram[mode];
 
-    // Mode 0 is vertHW_1W, i.e. the SKIN_0 specialisation of deffer_model_flat.vs,
-    // which is what deffer_model_flat_vs.sc holds. Modes 1..3 are SKIN_1..SKIN_3
-    // and still carry their own files: they have a different $input (a_texcoord2,
-    // plus a_tangent / a_bitangent on mode 2 and 3) and therefore a different
-    // vertex layout, so they cannot be served by this one until a compile can
-    // select the skinning with a define. See the note above.
-    static const char* vsNames[4] = { "deffer_model_flat_vs.sc", "deffer_model_flat_2w_vs.sc",
-                                      "deffer_model_flat_3w_vs.sc", "deffer_model_flat_4w_vs.sc" };
-    ShaderBlob vs = CompileStage(vsNames[mode], 'v');
+    // Mode N is vertHW_(N+1)W, i.e. the SKIN_N specialisation of the single
+    // reference deffer_model_flat.vs, so the define is named after the mode: 0 ->
+    // SKIN_0 (vertHW_1W), 1 -> SKIN_1 (vertHW_2W), 2 -> SKIN_2 (vertHW_3W),
+    // 3 -> SKIN_3 (vertHW_4W). The mode is also what picks the vertex layout
+    // (bgfxSkinLayoutGet, bgfxRenderCompat.cpp:2514-2532), so the define and the
+    // layout mode are two views of the same number and must stay in step: 1W has
+    // no a_texcoord2 at all, 2W/3W have it as float2, 4W as a packed D3DCOLOR,
+    // and only 3W/4W carry a_tangent / a_bitangent. The .sc selects $input from
+    // the same define, which is what lets one program per mode pair with the
+    // single mode-independent skin_ps.sc.
+    static const char* const defs[4][1] = { { "SKIN_0" }, { "SKIN_1" }, { "SKIN_2" }, { "SKIN_3" } };
+    ShaderBlob vs = CompileStage("deffer_model_flat_vs.sc", 'v', defs[mode], 1);
     ShaderBlob ps = CompileStage("skin_ps.sc", 'f');
     s_skinProgram[mode] = BuildProgram(vs, ps);
     if (s_valid(s_skinProgram[mode]))
