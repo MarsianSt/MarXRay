@@ -114,8 +114,8 @@ namespace
         }
 
         std::vector<u8> vsBlob, psBlob;
-        if (!bgfxShaderCompileFile("rain_vs.sc", 'v', vsBlob) ||
-            !bgfxShaderCompileFile("rain_ps.sc", 'f', psBlob))
+        if (!bgfxShaderCompileFile("stub_default_vs.sc", 'v', vsBlob) ||
+            !bgfxShaderCompileFile("stub_default_ps.sc", 'f', psBlob))
         {
             LogError("[BGFX] Rain program build failed");
             return false;

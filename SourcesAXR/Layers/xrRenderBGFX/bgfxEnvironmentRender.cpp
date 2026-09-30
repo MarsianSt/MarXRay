@@ -159,7 +159,7 @@ namespace
 
         if (!bgfxIsValid(s_skyProg))
         {
-            s_skyProg = BuildEnvProgram("skybox_2t_vs.sc", "skybox_2t_ps.sc");
+            s_skyProg = BuildEnvProgram("sky2_vs.sc", "sky2_ps.sc");
             if (bgfxIsValid(s_skyProg))
             {
                 s_sky0 = bgfx_create_uniform("s_sky0", BGFX_UNIFORM_TYPE_SAMPLER, 1);
