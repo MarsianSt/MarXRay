@@ -23,18 +23,19 @@ namespace
 
 const u32 kMaxQuadsPerSubmit = 1024;
 
-// The deferred particle program, particle_vs.sc / particle_ps.sc: the AXR
+// The deferred particle program, deffer_particle_vs.sc / deffer_particle_ps.sc:
+// the AXR
 // deffer_particle pair, i.e. CBlender_Particle's oBlend==0 (SET) branch
 // (Blender_Particle.cpp:126). One G-buffer writer, three MRTs, drawn into the
 // scene FX view with the scene frame buffer.
 bgfx_program_handle_t s_prog = BGFX_INVALID_HANDLE;
-// The two forward programs, particle_fwd_vs.sc shared by particle_fwd_ps.sc
-// (particle.ps) and particle_fwd_add_ps.sc (particle_add.ps). Single SV_Target,
+// The two forward programs, particle_vs.sc shared by particle_ps.sc
+// (particle.ps) and particle_add_ps.sc (particle_add.ps). Single SV_Target,
 // drawn into the forward view on the combine result.
 bgfx_program_handle_t s_progFwd    = BGFX_INVALID_HANDLE;
 bgfx_program_handle_t s_progFwdAdd = BGFX_INVALID_HANDLE;
-// The distort program, particle_fwd_vs.sc (the reference "particle" VS,
-// particles_xadd.s:20 / particles_xdistort.s:2) + particle_distort_ps.sc
+// The distort program, particle-clip_vs.sc (the reference "particle-clip" VS,
+// Blender_Particle.cpp:100-104/153-157) + particle_distort_ps.sc
 // (r3/particle_distort.ps). Single SV_Target into the 8-bit mask
 // (r3/particle_distort.ps:20, r4_rendertarget_phase_combine.cpp:422).
 bgfx_program_handle_t s_progDistort = BGFX_INVALID_HANDLE;
@@ -217,7 +218,7 @@ bool EnsureProgram()
 
     EnsureLayout();
     EnsureUniforms();
-    s_prog = BuildProgram("particle_vs.sc", "particle_ps.sc");
+    s_prog = BuildProgram("deffer_particle_vs.sc", "deffer_particle_ps.sc");
     if (!bgfxIsValid(s_prog))
         return false;
 
@@ -245,13 +246,13 @@ bool EnsureForwardPrograms()
     EnsureUniforms();
     if (!bgfxIsValid(s_progFwd))
     {
-        s_progFwd = BuildProgram("particle_fwd_vs.sc", "particle_fwd_ps.sc");
+        s_progFwd = BuildProgram("particle_vs.sc", "particle_ps.sc");
         if (bgfxIsValid(s_progFwd))
             LogInfo("[BGFX] Particle forward program created: %u", s_progFwd.idx);
     }
     if (!bgfxIsValid(s_progFwdAdd))
     {
-        s_progFwdAdd = BuildProgram("particle_fwd_vs.sc", "particle_fwd_add_ps.sc");
+        s_progFwdAdd = BuildProgram("particle_vs.sc", "particle_add_ps.sc");
         if (bgfxIsValid(s_progFwdAdd))
             LogInfo("[BGFX] Particle forward+ program created: %u", s_progFwdAdd.idx);
     }
@@ -269,7 +270,7 @@ bool EnsureDistortProgram()
     EnsureLayout();
     EnsureUniforms();
     EnsureDistortUniforms();
-    s_progDistort = BuildProgram("particle_distort_vs.sc", "particle_distort_ps.sc");
+    s_progDistort = BuildProgram("particle-clip_vs.sc", "particle_distort_ps.sc");
     if (bgfxIsValid(s_progDistort))
         LogInfo("[BGFX] Particle distort program created: %u", s_progDistort.idx);
     return bgfxIsValid(s_progDistort);
