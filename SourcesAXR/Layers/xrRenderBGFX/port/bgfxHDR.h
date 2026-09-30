@@ -101,12 +101,40 @@ namespace bgfxHDR
     // Reads the G-buffer the scene views write and is read by the resolve, which
     // applies the factor where the reference combine does (combine_1.ps:183).
     const bgfx_view_id_t kSsaoView = 5;
+    // The accum family, rt_Accumulator (AXR r2_RT_accum, r4_rendertarget.cpp:456).
+    // The reference writes it with BLEND ADD from the sun cascade
+    // (r4_rendertarget_accum_direct.cpp:685 u_setrt(rt_Accumulator)) and from every
+    // point / spot volume (r4_R_lights.cpp:191-271), and combine_1 reads it back as
+    // s_accumulator (blender_combine.cpp:34). It has to run after the sun shadow map
+    // (the accumulators sample it, and kShadowView / kSpotSmapView are the first two
+    // entries of order[]) and after the last G-buffer writer, and before the ambient
+    // and the sum that read it. bgfx binds the framebuffer per view, so the sun draw
+    // and the local-light draw share this one view and are submitted back to back -
+    // exactly the two draws the reference makes into the same target.
+    //
+    // The ids are 36 and 37 rather than the reference's slot because the accumulator
+    // phase has no id of its own in R4 (r4_rendertarget.h:399-480 lists the phases
+    // and phase_accumulator is not among them - it only clears and binds), the same
+    // reason SSAO has none. order[] in bgfxRenderDeviceRender::Begin places both
+    // between kSsaoView and kResolveView, which is the reference's position.
+    const bgfx_view_id_t kAccumView = 36;
+    // The ambient half, hdiffuse: what hmodel() produces (combine_1.ps:166) and what
+    // the SSAO factor scales (combine_1.ps:183). In the reference this is code inside
+    // combine_1, not a target; it is a target here so the ambient is a finished value
+    // before the sum, which is where the reference has it - both lines run ahead of
+    // the sum at :187 and of tonemap() at :213. It reads s_occ, so it has to sit
+    // after kSsaoView.
+    const bgfx_view_id_t kAmbientView = 37;
     // Lighting resolve. See the note at the top: it replaces the reference's
     // rt_Accumulator (r4_rendertarget_accum_direct.cpp:685) and produces the lit
     // image that sky2.ps, the bright pass and combine_1 all sample. It sits after
     // the last G-buffer writer and before the luminance chain, whose middle-grey
     // measurement has to see the lit image. Writes its own full-res RGBA16F
     // target: attachment 0 cannot be read and written in the same pass.
+    //
+    // The pass is combine_1.ps's pre-tonemap half (combine_1_nomsaa_ps.sc): the
+    // accumulator tap, the static sun and the sum, i.e. what the reference does
+    // between its G-buffer read (:83) and the fog (:192).
     const bgfx_view_id_t kResolveView = 6;
     // Split-HDR high channel (AXR r2_RT_generic1, D3DFMT_A8R8G8B8,
     // r4_rendertarget.cpp:490): the /9 encoding of the pre-tonemap image that

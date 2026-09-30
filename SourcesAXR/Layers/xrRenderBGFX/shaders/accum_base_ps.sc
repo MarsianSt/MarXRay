@@ -18,7 +18,10 @@ $input v_texcoord0
 // describe. Everything else - the attenuation, the cone solid, the light colour,
 // the range factor and the BRDF - is the reference's own expression.
 //
-// Split out of deferred_light_ps.sc (the local-light half of its main()).
+// One of the two rt_Accumulator writers: this is the local-light half, accum_base.ps
+// over the volumes accum_point / accum_spot draw (blender_light_point.cpp:28,
+// blender_light_spot.cpp:28). It and accum_sun_near_ps.sc share the target and the
+// additive state; combine_1_nomsaa_ps.sc then sums the target with hdiffuse.
 
 // MAX_DYN_LIGHTS / the three vec4 per light the accumulators bind, exactly the
 // two vectors of the reference cbuffer plus the cone axis:
@@ -43,12 +46,12 @@ uniform vec4 u_lightCount;
 // m_Shadow per dynamic light (r4_rendertarget_accum_spot.cpp:89-101):
 //   m_Shadow = m_TexelAdjust * L->X.S.project * L->X.S.view * inverse(Device.mView)
 uniform mat4 u_spotShadow[MAX_DYN_LIGHTS];
-// u_sunStatic picks the lobe id, exactly as deferred_light_ps.sc did for this
+// u_sunStatic picks the lobe id, exactly as accum_base.ps:33-36 does for this
 // term; see the note in the report on lobeMtl.
 uniform vec4 u_sunStatic;
 
 // Attachment 0: f_deffer::C, rgb = albedo (still gamma space) + a = gloss
-// (deffer_base_flat.ps:54). Sampler stage kept identical to deferred_light_ps.sc
+// (deffer_base_flat.ps:54). Sampler stage kept identical to the fused resolve
 // so the C++ binding carries over unchanged.
 SAMPLER2D(s_diffuse, 0);
 // Attachment 1: view-space position, what gbuffer_load_data() rebuilds gbd.P from.
@@ -58,7 +61,7 @@ SAMPLER2D(s_gbuf, 2);
 // The spot shadow-map atlas. The reference packs the spots into the shared
 // rt_smap_depth and reads them through s_smap (shadow.h:9); this port keeps the
 // spots in a separate atlas (kSpotSmapView in port/bgfxHDR.h), so it needs its
-// own sampler stage - stage 7, the one deferred_light_ps.sc used.
+// own sampler stage - stage 7, the one the fused resolve used.
 SAMPLER2D(s_spotSmap, 7);
 
 // game_unpacked/shaders/r3/srgb.h:7-53
@@ -133,6 +136,21 @@ void main()
     vec4 D = texture2D(s_diffuse, tc);
     vec3 P = texture2D(s_position, tc).xyz;
     vec4 G = texture2D(s_gbuf, tc);
+
+    // The reference draws one volume per light and lets the stencil the
+    // accumulator phase set (r4_rendertarget_phase_accumulator.cpp:53,
+    // D3DCMP_LESSEQUAL, 0x01 - only pixels a G-buffer writer covered) keep the
+    // accumulation off everything else. bgfx has neither stencil nor per-light
+    // geometry, so the position G-buffer carries the same test: sky and clouds
+    // never write attachment 1 (bgfxHDR::BindScene), which leaves P at 0. Zero is
+    // the identity of the BLEND ADD this pass accumulates with, and skipping the
+    // loop also keeps normalize(-pnt) inside plight_local out of a division by
+    // zero.
+    if (dot(P, P) < 1e-6)
+    {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
 
     vec3 N = gbuf_unpack_normal(G.xy);
     float mtl = gbuf_unpack_mtl(G.w);

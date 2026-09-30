@@ -79,7 +79,7 @@ namespace
     // writer is shadow_direct_base.ps:11 `return I.depth`. A real depth
     // attachment sits next to it so the "nearest caster wins" resolution the D32F
     // map gets from its own depth test happens here too; the resolve compares by
-    // hand (deferred_light_ps.sc, shadow_smap_test).
+    // hand (accum_sun_near_ps.sc, shadow_smap_test).
     bgfx_frame_buffer_handle_t s_shadowFb = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_shadowDepth = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_shadowMap = BGFX_INVALID_HANDLE;
@@ -132,7 +132,7 @@ namespace
     // jitter0, the SSAO dither texture. TEX_jitter = 64 (r2_types.h:118).
     bgfx_texture_handle_t s_ssaoJitter = BGFX_INVALID_HANDLE;
 
-    // Stage-2 lighting resolve (deferred_light_ps.sc). Reads the three G-buffer
+    // Stage-2 lighting resolve (combine_1_nomsaa_ps.sc). Reads the three G-buffer
     // attachments and writes the lit HDR image into its own full-res target, so
     // the pass never samples the texture it renders into. s_resolveOk is the
     // per-frame switch the post chain uses to decide between the two: the
@@ -142,6 +142,35 @@ namespace
     bgfx_frame_buffer_handle_t s_hdrLitFb = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_hdrLit = BGFX_INVALID_HANDLE;
     bgfx_program_handle_t s_resolveProgram = BGFX_INVALID_HANDLE;
+    // rt_Accumulator, the AXR r2_RT_accum (r4_rendertarget.cpp:456/466/471/477,
+    // created as D3DFMT_A16B16G16R16F, i.e. 16F per channel with 16F alpha). The
+    // reference's whole accum family adds into it with BLEND ADD and the combine
+    // reads it back as s_accumulator (blender_combine.cpp:34): the sun cascade
+    // (r4_rendertarget_accum_direct.cpp:685), the point / spot volumes
+    // (r4_R_lights.cpp:191-271) and the indirect term. bgfx binds the framebuffer
+    // per view, so the two draws that share this target share one view and are
+    // submitted back to back with the additive state.
+    bgfx_frame_buffer_handle_t s_hdrAccumFb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_hdrAccum = BGFX_INVALID_HANDLE;
+    // The ambient half, hdiffuse. A target of its own because the reference builds
+    // it inside the combine and scales it by the SSAO factor there
+    // (combine_1.ps:166 and :183) - it has to be finished before the sum at :187
+    // and well before tonemap() at :213. Same format policy as the accumulator.
+    bgfx_frame_buffer_handle_t s_hdrAmbientFb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_hdrAmbient = BGFX_INVALID_HANDLE;
+    // accum_sun_near_ps.sc (accum_sun_near.ps) and accum_base_ps.sc (accum_base.ps
+    // over the volumes accum_point / accum_spot draw) - the reference's two
+    // non-MSAA accumulator programs, blender_light_direct.cpp:24 and
+    // blender_light_point.cpp:28 / blender_light_spot.cpp:28.
+    bgfx_program_handle_t s_accumSunProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_accumBaseProgram = BGFX_INVALID_HANDLE;
+    // hmodel_ps.sc, the diffuse half of combine_1.ps:166.
+    bgfx_program_handle_t s_ambientProgram = BGFX_INVALID_HANDLE;
+    // The two inputs the final sum reads. They have no counterpart in the fused
+    // resolve - the one pass it replaced computed every term itself - so unlike
+    // every other sampler of the three programs these two uniforms are new.
+    bgfx_uniform_handle_t s_accumSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ambientSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_litSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_litPositionSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_litGbufSampler = BGFX_INVALID_HANDLE;
@@ -163,7 +192,7 @@ namespace
     // reference draws one volume per light and adds it into rt_Accumulator; bgfx has
     // neither stencil nor a per-light pass, so the resolve reads the light list as
     // three vec4 per light and evaluates the same volumes per pixel
-    // (deferred_light_ps.sc). Capacity is the only place this port is not 1:1: the
+    // (accum_base_ps.sc). Capacity is the only place this port is not 1:1: the
     // reference has no per-frame cap, so a level with more lights than this loses
     // the tail and says so in the log rather than silently.
     const u32 kMaxDynamicLights = 32;
@@ -386,6 +415,10 @@ namespace
             bgfx_destroy_texture(s_hdrDepth);
         if (bgfxIsValid(s_hdrLit))
             bgfx_destroy_texture(s_hdrLit);
+        if (bgfxIsValid(s_hdrAccum))
+            bgfx_destroy_texture(s_hdrAccum);
+        if (bgfxIsValid(s_hdrAmbient))
+            bgfx_destroy_texture(s_hdrAmbient);
         if (bgfxIsValid(s_hdrHigh))
             bgfx_destroy_texture(s_hdrHigh);
         if (bgfxIsValid(s_hdrDistort))
@@ -395,6 +428,8 @@ namespace
         s_hdrGbuf = BGFX_INVALID_HANDLE;
         s_hdrDepth = BGFX_INVALID_HANDLE;
         s_hdrLit = BGFX_INVALID_HANDLE;
+        s_hdrAccum = BGFX_INVALID_HANDLE;
+        s_hdrAmbient = BGFX_INVALID_HANDLE;
         s_hdrHigh = BGFX_INVALID_HANDLE;
         s_hdrDistort = BGFX_INVALID_HANDLE;
         s_highOk = false;
@@ -1153,6 +1188,16 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
     {
         if (bgfxIsValid(s_resolveProgram))
             bgfx_destroy_program(s_resolveProgram);
+        if (bgfxIsValid(s_accumSunProgram))
+            bgfx_destroy_program(s_accumSunProgram);
+        if (bgfxIsValid(s_accumBaseProgram))
+            bgfx_destroy_program(s_accumBaseProgram);
+        if (bgfxIsValid(s_ambientProgram))
+            bgfx_destroy_program(s_ambientProgram);
+        if (bgfxIsValid(s_accumSampler))
+            bgfx_destroy_uniform(s_accumSampler);
+        if (bgfxIsValid(s_ambientSampler))
+            bgfx_destroy_uniform(s_ambientSampler);
         if (bgfxIsValid(s_litSampler))
             bgfx_destroy_uniform(s_litSampler);
         if (bgfxIsValid(s_litPositionSampler))
@@ -1182,6 +1227,11 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         if (bgfxIsValid(s_spotSmapSampler))
             bgfx_destroy_uniform(s_spotSmapSampler);
         s_resolveProgram = BGFX_INVALID_HANDLE;
+        s_accumSunProgram = BGFX_INVALID_HANDLE;
+        s_accumBaseProgram = BGFX_INVALID_HANDLE;
+        s_ambientProgram = BGFX_INVALID_HANDLE;
+        s_accumSampler = BGFX_INVALID_HANDLE;
+        s_ambientSampler = BGFX_INVALID_HANDLE;
         s_litSampler = BGFX_INVALID_HANDLE;
         s_litPositionSampler = BGFX_INVALID_HANDLE;
         s_litGbufSampler = BGFX_INVALID_HANDLE;
@@ -1287,7 +1337,7 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
             return false;
         }
         // Point sampled: the PCSS kernel places its taps by hand
-        // (deferred_light_ps.sc, shadow_smap_pcss), and AXR's SampleCmpLevelZero
+        // (accum_sun_near_ps.sc, shadow_smap_pcss), and AXR's SampleCmpLevelZero
         // is a point compare as well (shadow.h:48).
         const uint64_t colorFlags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
         s_shadowMap = bgfx_create_texture_2d(size, size, false, 1, BGFX_TEXTURE_FORMAT_R32F, colorFlags, nullptr, 0);
@@ -1661,7 +1711,7 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
     // the TSM branch was taken. _lightDir is the sun's light-travel direction in
     // world space, i.e. CEnvDescriptor::sun_dir: the resolve's u_sunDir is
     // normalize(mView * sun_dir) and the shader turns it into the surface-to-light
-    // vector with -normalize (deferred_light_ps.sc:351), which is the same sign
+    // vector with -normalize (accum_sun_near_ps.sc:53-61), which is the same sign
     // convention r2_R_sun.cpp:436 assumes when it negates fuckingsun->direction.
     static bool BuildSunMatrix(SunMatrix& _out, const float* _lightDir, const Fmatrix& _view,
                                float _fovRad, float _aspect, float _far)
@@ -1911,7 +1961,7 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         // the shadow map keeps the whole visible frustum and its effective texel
         // density is below the reference's focused one. This is the only thing left
         // out of the matrix, and it is a fit, not a sampling rule: the sampling in
-        // deferred_light_ps.sc is the reference's PCSS unchanged.
+        // accum_sun_near_ps.sc is the reference's PCSS unchanged.
         _out = lightViewProj;
         return true;
     }
@@ -2153,7 +2203,10 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
             bgfxIsValid(s_litPositionSampler) && bgfxIsValid(s_litGbufSampler) &&
             bgfxIsValid(s_hemiColor) && bgfxIsValid(s_ambientColor) &&
             bgfxIsValid(s_envCube0) && bgfxIsValid(s_envCube1) && bgfxIsValid(s_cubeValid) &&
-            bgfxIsValid(s_lightCount) && bgfxIsValid(s_lights) && bgfxIsValid(s_lightParams))
+            bgfxIsValid(s_lightCount) && bgfxIsValid(s_lights) && bgfxIsValid(s_lightParams) &&
+            bgfxIsValid(s_accumSunProgram) && bgfxIsValid(s_accumBaseProgram) &&
+            bgfxIsValid(s_ambientProgram) && bgfxIsValid(s_accumSampler) &&
+            bgfxIsValid(s_ambientSampler))
             return true;
 
         if (!s_resolveLayoutReady)
@@ -2167,10 +2220,28 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
 
         // combine_vs.sc emits the same fullscreen triangle and v_texcoord0 the
         // other post passes consume.
-        s_resolveProgram = BuildProgram("combine_1_vs.sc", "deferred_light_ps.sc");
-        if (!bgfxIsValid(s_resolveProgram))
+        //
+        // The three accumulator programs, all on the same fullscreen VS. The
+        // reference's own pairs are ("accum_sun", "accum_sun_near_nomsaa")
+        // (blender_light_direct.cpp:24) and ("accum_volume",
+        // "accum_omni_unshadowed_nomsaa") / ("accum_volume",
+        // "accum_spot_unshadowed_nomsaa") (blender_light_point.cpp:28,
+        // blender_light_spot.cpp:28) - its accumulator VS is the light volume, and
+        // the per-pixel volume test of accum_base_ps.sc replaces both the geometry
+        // and the per-draw cbuffer rebind, as the file's own header records. The
+        // final sum is combine_1.ps's pre-tonemap half, so it takes the
+        // non-MSAA name R4 compiles for a build without MSAA_OPTIMIZATION
+        // (blender_combine.cpp:16).
+        s_accumSunProgram = BuildProgram("combine_1_vs.sc", "accum_sun_near_ps.sc");
+        s_accumBaseProgram = BuildProgram("combine_1_vs.sc", "accum_base_ps.sc");
+        s_ambientProgram = BuildProgram("combine_1_vs.sc", "hmodel_ps.sc");
+        s_resolveProgram = BuildProgram("combine_1_vs.sc", "combine_1_nomsaa_ps.sc");
+        if (!bgfxIsValid(s_resolveProgram) || !bgfxIsValid(s_accumSunProgram) ||
+            !bgfxIsValid(s_accumBaseProgram) || !bgfxIsValid(s_ambientProgram))
         {
-            LogError("[BGFX] Lighting resolve program build failed");
+            LogError("[BGFX] Lighting program build failed: resolve=%u sun=%u base=%u hmodel=%u",
+                s_resolveProgram.idx, s_accumSunProgram.idx, s_accumBaseProgram.idx,
+                s_ambientProgram.idx);
             return false;
         }
 
@@ -2180,15 +2251,23 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         // s_occ, the half-resolution occlusion buffer phase_ssao writes
         // (blender_combine.cpp:42 binds the same name in the combine pass).
         s_litOccSampler = bgfx_create_uniform("s_occ", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        // s_accumulator, the reference's own name for the rt_Accumulator tap
+        // (common_samplers.h:55-65, blender_combine.cpp:34), and s_ambient, the
+        // hdiffuse hmodel_ps.sc produced. These two are the only samplers of the
+        // four programs without a counterpart in the fused resolve they replace:
+        // the single pass it stood in for computed every term itself and sampled
+        // neither target, so there was nothing to carry over.
+        s_accumSampler = bgfx_create_uniform("s_accumulator", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ambientSampler = bgfx_create_uniform("s_ambient", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         s_hemiColor = bgfx_create_uniform("u_hemiColor", BGFX_UNIFORM_TYPE_VEC4, 1);
         s_ambientColor = bgfx_create_uniform("u_ambient", BGFX_UNIFORM_TYPE_VEC4, 1);
         // env_s0 / env_s1, hmodel.h:14-15, and the 0/1 switch that lets
-        // deferred_light_ps.sc fall back to the cube-less constant while the
+        // hmodel_ps.sc fall back to the cube-less constant while the
         // level has no env cube bound.
         s_envCube0 = bgfx_create_uniform("s_env0", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         s_envCube1 = bgfx_create_uniform("s_env1", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         s_cubeValid = bgfx_create_uniform("u_cubeValid", BGFX_UNIFORM_TYPE_VEC4, 1);
-        // The dynamic light list the accumulators read (deferred_light_ps.sc).
+        // The dynamic light list the accumulators read (accum_base_ps.sc).
         s_lightCount = bgfx_create_uniform("u_lightCount", BGFX_UNIFORM_TYPE_VEC4, 1);
         s_lights = bgfx_create_uniform("u_lights", BGFX_UNIFORM_TYPE_VEC4, 3 * kMaxDynamicLights);
         s_lightParams = bgfx_create_uniform("u_lightParams", BGFX_UNIFORM_TYPE_VEC4, kMaxDynamicLights);
@@ -2196,6 +2275,7 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         s_spotSmapSampler = bgfx_create_uniform("s_spotSmap", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         if (!bgfxIsValid(s_litSampler) || !bgfxIsValid(s_litPositionSampler) ||
             !bgfxIsValid(s_litGbufSampler) || !bgfxIsValid(s_litOccSampler) ||
+            !bgfxIsValid(s_accumSampler) || !bgfxIsValid(s_ambientSampler) ||
             !bgfxIsValid(s_hemiColor) ||
             !bgfxIsValid(s_ambientColor) || !bgfxIsValid(s_envCube0) ||
             !bgfxIsValid(s_envCube1) || !bgfxIsValid(s_cubeValid) ||
@@ -2207,7 +2287,9 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
             return false;
         }
 
-        LogInfo("[BGFX] Lighting resolve program created: %u", s_resolveProgram.idx);
+        LogInfo("[BGFX] Lighting programs created: resolve=%u sun=%u base=%u hmodel=%u",
+            s_resolveProgram.idx, s_accumSunProgram.idx, s_accumBaseProgram.idx,
+            s_ambientProgram.idx);
         return true;
     }
 
@@ -2311,7 +2393,7 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
     //   fog_color          cl_fog_color          :184-194  (rgb, density)
     //   lowland_fog_params cl_lowland_fog_params :198-208  (height, density, base height, 0)
     // u_sunDir / u_sunColor stay bound: combine_1.ps:204 only needs them through
-    // the SSFX branch we dropped, but the lighting resolve (deferred_light_ps.sc)
+    // the SSFX branch we dropped, but the lighting resolve (combine_1_nomsaa_ps.sc)
     // and the sky both read the descriptor sun through them.
     //   u_sunDir     = normalize(Device.mView * CEnvDescriptor::sun_dir), already
     //                  view space, which is the space accum_sun.ps works in
@@ -2488,7 +2570,7 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
     // after the three G-buffer attachments.
     // The 0/1 switch is what keeps a cube-less level on the previous constant:
     // a sampler with no texture behind it is not a defined value, so the shader
-    // must be told to ignore it (deferred_light_ps.sc, u_cubeValid).
+    // must be told to ignore it (hmodel_ps.sc, u_cubeValid).
     void BindAmbientCube()
     {
         if (!bgfxIsValid(s_envCube0) || !bgfxIsValid(s_envCube1) || !bgfxIsValid(s_cubeValid))
@@ -2560,7 +2642,7 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
     // The light data is ONE interleaved array, 3 vec4 per light in the order the reference's
     // own Ldynamic_* constants occupy:  [0] Ldynamic_pos (pos.xyz, att_factor),
     // [1] Ldynamic_color (L_clr.rgb, L_spec), [2] the view-space spot axis. That is the
-    // layout deferred_light_ps.sc:661-663 reads (u_lights[i*3+0..2]) and the layout the
+    // layout accum_base_ps.sc:148-153 reads (u_lights[i*3+0..2]) and the layout the
     // uniform is sized for (3 * kMaxDynamicLights vec4, line 1613). Writing the three
     // values into three separate 4*kMaxDynamicLights-apart blocks instead leaves every
     // colour at zero and every axis at zero, which is invisible: a POINT lamp then
@@ -2808,7 +2890,7 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         return count;
     }
 
-    // Feeds deferred_light_ps.sc with this frame's dynamic lights. Called from
+    // Feeds accum_base_ps.sc with this frame's dynamic lights. Called from
     // ResolvePass, i.e. once per frame, right before the submit that reads them.
     void SetDynamicLightUniforms()
     {
@@ -2945,6 +3027,14 @@ namespace bgfxHDR
         // but a separate texture: the resolve samples attachment 0 / 1 / 2 and
         // must not render into any of them.
         s_hdrLit = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
+        // rt_Accumulator (r2_RT_accum) and the ambient target. Both are targets of
+        // their own in the reference, which is why the accum family can add into the
+        // first and the combine can read it back (blender_combine.cpp:34) without
+        // the read and the write ever being the same surface. Same 16F-per-channel
+        // policy as the lit target, for the D3DFMT_A16B16G16R16F of
+        // r4_rendertarget.cpp:456.
+        s_hdrAccum = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
+        s_hdrAmbient = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
         // Split-HDR high channel, the AXR rt_Generic_1 (r4_rendertarget.cpp:490).
         // Same format policy as the other colour attachments: AXR stores it 8-bit
         // (D3DFMT_A8R8G8B8) because there the /9 is a way to squeeze a second
@@ -2968,7 +3058,7 @@ namespace bgfxHDR
         // EnsureSsaoTargets() below builds it once the size is known.
         if (!bgfxIsValid(s_hdrColor) || !bgfxIsValid(s_hdrPosition) || !bgfxIsValid(s_hdrGbuf) ||
             !bgfxIsValid(s_hdrDepth) || !bgfxIsValid(s_hdrLit) || !bgfxIsValid(s_hdrHigh) ||
-            !bgfxIsValid(s_hdrDistort))
+            !bgfxIsValid(s_hdrDistort) || !bgfxIsValid(s_hdrAccum) || !bgfxIsValid(s_hdrAmbient))
         {
             LogError("[BGFX] HDR target texture create failed (%ux%u)", _width, _height);
             DestroyTextures();
@@ -3013,6 +3103,32 @@ namespace bgfxHDR
         {
             LogError("[BGFX] Lighting resolve framebuffer create failed (%ux%u)", _width, _height);
             s_hdrLitFb = BGFX_INVALID_HANDLE;
+            DestroyTextures();
+            return false;
+        }
+        // rt_Accumulator target: one colour attachment, no depth. The reference
+        // binds the scene depth to it (phase_accumulator.cpp:10 u_setrt(rt_Accumulator,
+        // NULL,NULL,HW.pBaseZB)) so the cascade volumes are occluded by the scene, but
+        // the accumulators here are full-screen and already reject a pixel no
+        // G-buffer writer covered, so the depth attachment would be a second copy of
+        // the same test.
+        bgfx_texture_handle_t accumAttachment[1] = { s_hdrAccum };
+        s_hdrAccumFb = bgfx_create_frame_buffer_from_handles(1, accumAttachment, false);
+        if (!bgfxIsValid(s_hdrAccumFb))
+        {
+            LogError("[BGFX] Accumulator framebuffer create failed (%ux%u)", _width, _height);
+            s_hdrAccumFb = BGFX_INVALID_HANDLE;
+            DestroyTextures();
+            return false;
+        }
+        // Ambient target: same shape, written by hmodel_ps.sc and read back by the
+        // final sum.
+        bgfx_texture_handle_t ambientAttachment[1] = { s_hdrAmbient };
+        s_hdrAmbientFb = bgfx_create_frame_buffer_from_handles(1, ambientAttachment, false);
+        if (!bgfxIsValid(s_hdrAmbientFb))
+        {
+            LogError("[BGFX] Ambient framebuffer create failed (%ux%u)", _width, _height);
+            s_hdrAmbientFb = BGFX_INVALID_HANDLE;
             DestroyTextures();
             return false;
         }
@@ -3066,6 +3182,12 @@ namespace bgfxHDR
         if (bgfxIsValid(s_hdrLitFb))
             bgfx_destroy_frame_buffer(s_hdrLitFb);
         s_hdrLitFb = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_hdrAccumFb))
+            bgfx_destroy_frame_buffer(s_hdrAccumFb);
+        s_hdrAccumFb = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_hdrAmbientFb))
+            bgfx_destroy_frame_buffer(s_hdrAmbientFb);
+        s_hdrAmbientFb = BGFX_INVALID_HANDLE;
         if (bgfxIsValid(s_hdrHighFb))
             bgfx_destroy_frame_buffer(s_hdrHighFb);
         s_hdrHighFb = BGFX_INVALID_HANDLE;
@@ -3159,7 +3281,7 @@ namespace bgfxHDR
     // 2 and modulate the gamma-space albedo of attachment 0, exactly like the
     // reference does through gbuffer_load_data() (gbuffer_stage.h:115-143).
     // Pixels nothing drew (sky, clouds) keep their attachment-0 radiance: see
-    // the P == 0 branch in deferred_light_ps.sc.
+    // the P == 0 branch in accum_sun_near_ps.sc / accum_base_ps.sc / hmodel_ps.sc.
     //
     // Neither specular half needs anything bound that is not already here, and
     // that is the reason this pass grew them without a single new uniform or
@@ -3215,7 +3337,7 @@ namespace bgfxHDR
             return false;
 
         // The sun's light-travel direction in world space. CEnvDescriptor::sun_dir
-        // is what Ldynamic_dir is derived from (deferred_light_ps.sc:351 negates the
+        // is what Ldynamic_dir is derived from (accum_sun_near_ps.sc:53-61 negates the
         // view-space copy), so it is the same vector the reference's
         // fuckingsun->direction holds.
         Fvector sunDir = env->sun_dir;
@@ -3456,7 +3578,7 @@ namespace bgfxHDR
         return s_spotSmapActive;
     }
 
-    // Feeds deferred_light_ps.sc the m_shadow of r4_rendertarget_accum_direct.cpp:152-180:
+    // Feeds accum_sun_near_ps.sc the m_shadow of r4_rendertarget_accum_direct.cpp:152-180:
     //   m_TexelAdjust * fuckingsun->X.D.combine * inverse(Device.mView)
     // where m_TexelAdjust is
     //   { 0.5, 0, 0, 0 / 0, -0.5, 0, 0 / 0, 0, fRange, 0 / 0.5, 0.5, fBias, 1 }
@@ -3494,7 +3616,7 @@ namespace bgfxHDR
 
         // r4_rendertarget_accum_direct.cpp:174-179, the tsm bias along L_dir.
         // L_dir is the view-space light direction accum_sun_near.ps:23 reads, i.e. the
-        // same vector the resolve's u_sunDir carries (deferred_light_ps.sc:351 turns it
+        // same vector the resolve's u_sunDir carries (accum_sun_near_ps.sc:53-61 turns it
         // into the surface-to-light vector with -normalize), so the bias is taken from
         // the descriptor rather than from the fitted basis: the fit may rotate the
         // light space, the bias may not.
@@ -3649,27 +3771,14 @@ namespace bgfxHDR
         return s_ssaoFallback;
     }
 
-    bool ResolvePass()
+    // The fullscreen triangle all four lighting programs draw. The VS
+    // (combine_1_vs.sc) emits clip space directly and ignores the matrices; the
+    // camera transform only reaches the shaders through the predefined u_invView,
+    // which the ambient cube lookup needs (hmodel.h:48, nw = mul(m_inv_V, normal)).
+    bool AllocResolveTriangle(bgfx_transient_vertex_buffer_t& _tvb)
     {
-        s_resolveOk = false;
-        if (!IsReady() || !EnsureResolveProgram() || !bgfxIsValid(s_hdrLitFb))
-            return false;
-
-        bgfx_set_view_frame_buffer(kResolveView, s_hdrLitFb);
-        bgfx_set_view_rect(kResolveView, 0, 0, s_width, s_height);
-        bgfx_set_view_clear(kResolveView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
-        bgfx_set_view_mode(kResolveView, BGFX_VIEW_MODE_SEQUENTIAL);
-        // The VS emits clip space directly and the G-buffer is view space, so the
-        // camera matrices never reach the geometry here. They are still fed to
-        // the view because the ambient cube lookup needs the world-space normal
-        // (hmodel.h:48, nw = mul(m_inv_V, normal)) and the predefined u_invView is
-        // the bgfx mirror of m_inv_V, exactly as it is for the sky / cloud shaders.
-        bgfx_set_view_transform(kResolveView, Device.mView.m, Device.mProject.m);
-        bgfx_touch(kResolveView);
-
-        bgfx_transient_vertex_buffer_t tvb;
-        bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_resolveLayout);
-        if (!tvb.data)
+        bgfx_alloc_transient_vertex_buffer(&_tvb, 3, &s_resolveLayout);
+        if (!_tvb.data)
         {
             static bool s_resolveVbLogged = false;
             if (!s_resolveVbLogged)
@@ -3689,33 +3798,175 @@ namespace bgfxHDR
             {  3.0f, -1.0f, 0.0f, 2.0f, 1.0f },
             { -1.0f,  3.0f, 0.0f, 0.0f, -1.0f },
         };
-        std::memcpy(tvb.data, vertices, sizeof(vertices));
+        std::memcpy(_tvb.data, vertices, sizeof(vertices));
+        return true;
+    }
 
-        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
-        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
-        SetEnvironmentUniforms();
-        BindAmbientCube();
-        // The sun shadow term of accum_sun_near.ps:69-72, i.e. the last piece the
-        // reference multiplies into the sun lobe.
-        SetShadowUniforms();
-        // The dynamic point / spot accumulators, i.e. accum_omni_unshadowed.ps and
-        // accum_base.ps over the volumes accum_point / accum_spot would have drawn.
-        SetDynamicLightUniforms();
+    // Binds a full-screen lighting view: the target, the viewport, no clear of its
+    // own, sequential mode and the camera transform (for u_invView). The VS emits
+    // clip space directly and the G-buffer is view space, so the matrices never
+    // reach the geometry - they are fed to the view only because the ambient cube
+    // lookup needs the world-space normal and the predefined u_invView is the bgfx
+    // mirror of m_inv_V, exactly as it is for the sky / cloud shaders.
+    void BindLightingView(bgfx_view_id_t _view, bgfx_frame_buffer_handle_t _fb, uint16_t _clear)
+    {
+        bgfx_set_view_frame_buffer(_view, _fb);
+        bgfx_set_view_rect(_view, 0, 0, s_width, s_height);
+        bgfx_set_view_clear(_view, _clear, 0, 1.0f, 0);
+        bgfx_set_view_mode(_view, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(_view, Device.mView.m, Device.mProject.m);
+        bgfx_touch(_view);
+    }
+
+    // The three G-buffer taps every one of the four programs starts from, plus the
+    // sun shadow map the accumulators sample. The stage numbers are the ones the
+    // .sc files declare, and they are the ones the fused resolve used, so the
+    // bindings carry over unchanged.
+    void BindLightingTextures()
+    {
         bgfx_set_texture(0, s_litSampler, s_hdrColor, 0);
         bgfx_set_texture(1, s_litPositionSampler, s_hdrPosition, 0);
         bgfx_set_texture(2, s_litGbufSampler, s_hdrGbuf, 0);
+    }
+
+    // rt_Accumulator, the AXR r2_RT_accum. Two draws, one target, additive -
+    // exactly the pair of accumulations the reference makes into it:
+    //   accum_sun_near_ps.sc  the sun lobe, blender_light_direct.cpp:24
+    //   accum_base_ps.sc      the point / spot volumes, blender_light_point.cpp:28
+    //                          and blender_light_spot.cpp:28
+    // Both are submitted with BLEND ADD - src ONE / dst ONE, which is the
+    // D3DBLEND_ONE/D3DBLEND_ONE pair every one of those r_Pass calls declares with
+    // blend = o.fp16_blend and dest = D3DBLEND_ONE - and the target is cleared to
+    // {0,0,0,0} first, the r4_rendertarget_phase_accumulator.cpp:37-38 clear.
+    bool AccumPass()
+    {
+        if (!bgfxIsValid(s_hdrAccumFb) || !bgfxIsValid(s_accumSunProgram) ||
+            !bgfxIsValid(s_accumBaseProgram))
+            return false;
+
+        const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        BindLightingView(kAccumView, s_hdrAccumFb, BGFX_CLEAR_COLOR);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        if (!AllocResolveTriangle(tvb))
+            return false;
+
+        // src ONE / dst ONE, i.e. the D3DBLEND_ONE/D3DBLEND_ONE pair every one of
+        // those r_Pass calls declares with blend = o.fp16_blend and dest =
+        // D3DBLEND_ONE, on RGB and alpha alike (rt_Accumulator is
+        // D3DFMT_A16B16G16R16F, r4_rendertarget.cpp:456, so its alpha is a real
+        // channel and not a constant). The reference binds HW.pBaseZB to the
+        // accumulator as well (phase_accumulator.cpp:10); the per-pixel volume test
+        // the accumulators run replaces that depth test, because both reject exactly
+        // the pixels no G-buffer writer covered.
+        bgfx_set_state(BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_ONE, BGFX_STATE_BLEND_ONE) |
+            BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+
+        // The sun. SetEnvironmentUniforms feeds u_sunDir / u_sunColor / u_sunSpec
+        // (the three Ldynamic vectors r4_rendertarget_phase_combine.cpp:299-316
+        // hands the combine, and the accumulators read from the same cbuffer), and
+        // SetShadowUniforms the m_shadow and the map size accum_sun_near.ps:69-72
+        // applies to the whole lobe.
+        SetEnvironmentUniforms();
+        SetShadowUniforms();
+        BindLightingTextures();
         if (bgfxIsValid(s_smapSampler))
             bgfx_set_texture(5, s_smapSampler, s_shadowMap, 0);
-        // combine_1.ps:128-159 / :183, the SSAO factor. blender_combine.cpp:42
-        // binds the combine's s_occ to r2_RT_ssao_temp; the port's producer is
-        // SSAOPass() above, and the fallback is the neutral 1.0 texture.
+        // o.sunstatic (r4.cpp:279). With it set, r4_R_render.cpp:303 kills the
+        // dynamic sun and combine_1.ps:108-119 adds the static lobe instead - the
+        // two arms are the reference's #ifdef USE_R2_STATIC_SUN pair and exactly one
+        // of them runs, so this draw is skipped rather than zeroed.
+        if (!::r2_sun_static)
+            bgfx_submit(kAccumView, s_accumSunProgram, 0, BGFX_DISCARD_ALL);
+
+        // The local sources, i.e. accum_omni_unshadowed.ps / accum_spot_unshadowed.ps
+        // over the volumes accum_point / accum_spot would have drawn. Same target,
+        // same additive state: the second accumulation lands on top of the sun the
+        // way r4_R_lights.cpp:191-271 adds it after accum_direct_blend.
+        SetDynamicLightUniforms();
+        // The spot atlas (s_spotSmap, stage 7). Unbound until the first packed spot
+        // renders into it - the shader only reads it for u_lightParams.z.
+        if (bgfxIsValid(s_spotSmapSampler) && bgfxIsValid(s_spotSmap))
+            bgfx_set_texture(7, s_spotSmapSampler, s_spotSmap, 0);
+        bgfx_submit(kAccumView, s_accumBaseProgram, 0, BGFX_DISCARD_ALL);
+        return true;
+    }
+
+    // The ambient half: hdiffuse, i.e. what hmodel() produces (combine_1.ps:166) and
+    // what the SSAO factor scales (combine_1.ps:183). In the reference this is code
+    // inside combine_1 rather than a target, so this pass is the port's way of
+    // putting a boundary where the reference has a statement: it is a target of its
+    // own because the sum at :187 and tonemap() at :213 both come after it, and
+    // nothing writes it twice. No blend, the value is stored as computed.
+    bool AmbientPass()
+    {
+        if (!bgfxIsValid(s_hdrAmbientFb) || !bgfxIsValid(s_ambientProgram))
+            return false;
+
+        BindLightingView(kAmbientView, s_hdrAmbientFb, BGFX_CLEAR_COLOR);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        if (!AllocResolveTriangle(tvb))
+            return false;
+
+        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+        // u_hemiColor, u_ambient, u_cubeValid and the env_s0 / env_s1 pair come from
+        // the same two calls the fused resolve made: SetEnvironmentUniforms for the
+        // colours and BindAmbientCube for the two cubes plus the 0/1 switch that
+        // keeps the cube-less constant alive while the level has no env cube.
+        SetEnvironmentUniforms();
+        BindAmbientCube();
+        BindLightingTextures();
+        // combine_1.ps:128-159 / :183, the SSAO factor. blender_combine.cpp:42 binds
+        // the combine's s_occ to r2_RT_ssao_temp; the port's producer is SSAOPass(),
+        // and the fallback is the neutral 1.0 texture.
         const bgfx_texture_handle_t occ = GetSsaoTexture();
         if (bgfxIsValid(occ))
             bgfx_set_texture(6, s_litOccSampler, occ, 0);
-        // The spot atlas (s_spotSmap, stage 7). Unbound until the first packed
-        // spot renders into it - the shader only reads it for u_lightParams.z.
-        if (bgfxIsValid(s_spotSmapSampler) && bgfxIsValid(s_spotSmap))
-            bgfx_set_texture(7, s_spotSmapSampler, s_spotSmap, 0);
+        bgfx_submit(kAmbientView, s_ambientProgram, 0, BGFX_DISCARD_ALL);
+        return true;
+    }
+
+    // combine_1.ps's pre-tonemap half (combine_1_nomsaa_ps.sc): the accumulator tap
+    // at :91, the static sun at :108-119 and the sum plus the gamma at :187-188. The
+    // three inputs are the two targets the passes above wrote and attachment 0,
+    // which the sky early-out still needs.
+    //
+    // ResolvePass() drives all three lighting passes in one call, because the
+    // reference has no view ids to separate them on and bgfx sorts the views it is
+    // given: order[] in bgfxRenderDeviceRender::Begin runs kAccumView, then
+    // kAmbientView, then kResolveView, which is the reference's statement order.
+    bool ResolvePass()
+    {
+        s_resolveOk = false;
+        if (!IsReady() || !EnsureResolveProgram() || !bgfxIsValid(s_hdrLitFb))
+            return false;
+
+        // Any of the three failing leaves the frame exactly as it was before this
+        // split: the post chain falls back to the unlit attachment 0.
+        if (!AccumPass() || !AmbientPass())
+            return false;
+
+        BindLightingView(kResolveView, s_hdrLitFb, BGFX_CLEAR_NONE);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        if (!AllocResolveTriangle(tvb))
+            return false;
+
+        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+        // The sun colour, the direction and the static-sun switch, the same three
+        // the accumulators above read (r4_rendertarget_phase_combine.cpp:299-316 is
+        // where the reference builds them for the combine).
+        SetEnvironmentUniforms();
+        BindLightingTextures();
+        // The two targets the passes above produced. combine_1.ps:91 names the
+        // first s_accumulator (blender_combine.cpp:34 binds it to r2_RT_accum); the
+        // second is the hdiffuse combine_1.ps:166-183 leaves in its local.
+        bgfx_set_texture(3, s_accumSampler, s_hdrAccum, 0);
+        bgfx_set_texture(4, s_ambientSampler, s_hdrAmbient, 0);
         bgfx_submit(kResolveView, s_resolveProgram, 0, BGFX_DISCARD_ALL);
         s_resolveOk = true;
         return true;

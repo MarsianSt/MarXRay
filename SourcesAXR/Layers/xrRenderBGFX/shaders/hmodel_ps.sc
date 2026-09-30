@@ -20,13 +20,16 @@ $input v_texcoord0
 //   hmodel.h:143-147 hdiffuse, assembled in the reference's own order
 //   combine_1.ps:183 `hdiffuse *= occ`
 //
-// Split out of deferred_light_ps.sc (the hemi half of its main()).
+// The ambient half of the stage-2 lighting: hdiffuse, written into its own target and
+// summed with rt_Accumulator by combine_1_nomsaa_ps.sc. The reference builds it
+// inside the combine (combine_1.ps:166) and scales it by occ there (:183); the
+// target here is where that boundary falls, still ahead of the sum at :187.
 
 // u_invView is the bgfx predefined per-view uniform (bgfx_shader.sh:836), the
 // mirror of the AXR m_inv_V that hmodel.h:48 multiplies the normal with; the
 // resolve view is fed Device.mView (bgfxHDR.cpp, ResolvePass) for exactly that.
 
-// Sampler stages are identical to deferred_light_ps.sc, so the C++ binding
+// Sampler stages are identical to the fused resolve that preceded this, so the C++ binding
 // carries over unchanged.
 SAMPLER2D(s_diffuse, 0);
 // Attachment 1 (view-space position) is bound at stage 1 by the sun / local-light
@@ -320,6 +323,21 @@ void main()
     vec4 D = texture2D(s_diffuse, tc);
     vec3 P = texture2D(s_position, tc).xyz;
     vec4 G = texture2D(s_gbuf, tc);
+
+    // combine_1.ps:178 draws the pass with the accumulator phase's stencil
+    // (r4_rendertarget_phase_accumulator.cpp:53, D3DCMP_LESSEQUAL, 0x01 - "stencil
+    // should be >= 1"), so hmodel only ever runs on pixels a G-buffer writer
+    // covered. bgfx has no stencil, and the position G-buffer carries the same
+    // test: sky and clouds never write attachment 1 (bgfxHDR::BindScene), so P
+    // stays 0 there. The ambient target is cleared to zero and this pass does not
+    // blend, so writing nothing is the same value - and it keeps the unproject at
+    // hmodel.h:53 (v2Pnt = mul(m_inv_V, normalize(P))) away from a NaN that the
+    // ambient specular would otherwise hand to the sum.
+    if (dot(P, P) < 1e-6)
+    {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
 
     // gbuffer_stage.h:59-65, :83-86 and :88-93 - the reference unpack stage. The
     // material id is the `float mtl = P.w` of combine_1.ps:106 and is what hmodel's

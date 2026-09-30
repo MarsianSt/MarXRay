@@ -96,6 +96,21 @@ void main()
     vec3 P = texture2D(s_position, tc).xyz;
     vec4 G = texture2D(s_gbuf, tc);
 
+    // The reference draws this pass as the sun's cascade volume, and
+    // r4_rendertarget_phase_accumulator.cpp:53 sets the stencil to
+    // D3DCMP_LESSEQUAL, 0x01 ("stencil should be >= 1") so only pixels some
+    // G-buffer writer covered receive the accumulation. bgfx has no stencil and
+    // no volume here, so the same test is the position G-buffer: nothing wrote
+    // attachment 1 for sky or clouds (bgfxHDR::BindScene), which leaves P at the
+    // clear value 0. A zero contribution is the identity of the BLEND ADD the
+    // reference accumulates with, and it also keeps -normalize(P) at line 57 from
+    // turning into a NaN that the additive blend would spread over the frame.
+    if (dot(P, P) < 1e-6)
+    {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
     vec3 N = gbuf_unpack_normal(G.xy);
     float mtl = gbuf_unpack_mtl(G.w);
 

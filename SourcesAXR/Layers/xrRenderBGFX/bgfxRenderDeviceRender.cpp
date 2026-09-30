@@ -549,8 +549,8 @@ void bgfxRenderDeviceRender::Begin()
     // the reference writes the low channel into, and it carries the scene depth, so
     // the LEQUAL test in RenderSky keeps the sky behind the geometry. The high
     // channel needs no target here: HighPass derives it from the lit image, and the
-    // resolve passes the sky radiance through untouched (deferred_light_ps.sc's
-    // P == 0 branch).
+    // resolve passes the sky radiance through untouched (the P == 0 early-out of
+    // combine_1_nomsaa_ps.sc).
     //
     // This view has to be bound once per frame, like every other one in the order:
     // bgfx drops the submits of a view that was never given a framebuffer, which is
@@ -728,6 +728,14 @@ void bgfxRenderDeviceRender::Begin()
     //     and high targets it therefore has to stay a G-buffer writer, and its id
     //     8 slot becomes correct as soon as that move lands. TODO: move the submit
     //     to the low/high targets, then restore the ascending order.
+    //   * kAccumView and kAmbientView are the two new slots between SSAO and the
+    //     resolve. They are rt_Accumulator (r2_RT_accum, the BLEND ADD target of
+    //     the whole accum family) and the ambient hdiffuse, and they are here - not
+    //     at their numeric ids, which are 36 and 37 - because the reference phase
+    //     they belong to has no view id of its own (see port/bgfxHDR.h). This is the
+    //     reference's order: the accumulators read the G-buffer the scene views just
+    //     finished and the sun map the first entry produced, the ambient reads the
+    //     occlusion buffer SSAO just wrote, and the resolve reads both.
     //   * the four sunshafts views are one slot each even though the reference
     //     has a single pass: it rebinds the render target between the five draws
     //     (r4_rendertarget_phase_ss_sunshafts.cpp:37, :59, :84, :109, :136), and
@@ -735,7 +743,7 @@ void bgfxRenderDeviceRender::Begin()
     //     the reference draw order here.
     const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSpotSmapView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
         bgfxHDR::kWallmarkView, bgfxHDR::kSkyView,
-        bgfxHDR::kSsaoView, bgfxHDR::kResolveView,
+        bgfxHDR::kSsaoView, bgfxHDR::kAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
         bgfxHDR::kHighView, bgfxHDR::kBloomBuildView,
         bgfxHDR::kLuminance64View, bgfxHDR::kLuminance8View, bgfxHDR::kLuminance1View,
         bgfxHDR::kBloomBlurHView, bgfxHDR::kBloomBlurVView,
