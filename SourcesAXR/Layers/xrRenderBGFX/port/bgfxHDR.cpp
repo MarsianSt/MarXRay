@@ -4533,9 +4533,9 @@ namespace bgfxHDR
         std::vector<uint8_t> vsBlob;
         std::vector<uint8_t> psBlob;
         std::vector<uint8_t> cmBlob;
-        if (!bgfxShaderCompileFile("pp_vs.sc", 'v', vsBlob) || vsBlob.empty() ||
-            !bgfxShaderCompileFile("pp_ps.sc", 'f', psBlob) || psBlob.empty() ||
-            !bgfxShaderCompileFile("pp_cm_ps.sc", 'f', cmBlob) || cmBlob.empty())
+        if (!bgfxShaderCompileFile("postprocess_vs.sc", 'v', vsBlob) || vsBlob.empty() ||
+            !bgfxShaderCompileFile("postprocess_ps.sc", 'f', psBlob) || psBlob.empty() ||
+            !bgfxShaderCompileFile("postprocess_cm_ps.sc", 'f', cmBlob) || cmBlob.empty())
         {
             LogError("[BGFX] PP program build failed");
             return false;
