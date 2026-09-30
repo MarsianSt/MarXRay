@@ -43,13 +43,18 @@ void main()
         color = 2.0 * base.rgb * det;
     }
     // Forward fog removed: single fog layer in combine (Anomaly).
-    gl_FragData[0] = vec4(color, 1.0);
-    // Position G-buffer (Anomaly gbuf position): view-space position.
-    gl_FragData[1] = vec4(v_viewPos, 1.0);
+    // deffer_impl_flat.ps:210 float4(D.rgb, G): the albedo alpha is the gloss
+    // byte, G = 0.001 on every path without USE_4_BUMP (the 4-bump gloss comes
+    // out of the s_dn_* detail normals, which needs dn textures - PORT).
+    gl_FragData[0] = vec4(color, 0.001);
+    // Position G-buffer (Anomaly gbuf position): view-space position shifted by
+    // half the virtual height along the pixel normal, deffer_impl_flat.ps:210
+    // I.position.xyz + Ne.xyz*def_virtualh/2.h (common_defines.h:9, 0.05/2).
+    gl_FragData[1] = vec4(v_viewPos + normalize(v_viewNormal) * 0.025, 1.0);
     // Packed G-buffer, AXR f_deffer::position (gbuffer_stage.h:7). The reference
-    // reads the terrain hemi from D.w, i.e. the per-vertex I.Nh.w
-    // (deffer_terrain_flat_d.vs:19 / :26 -> deffer_terrain_mid_flat.ps:53
-    // float4 Ne = float4(normalize(N), D.w)), which the vertex stage hands over
-    // in v_hemi.
-    gl_FragData[2] = gbuf_pack_gbuffer(normalize(v_viewNormal), v_viewPos.z, v_hemi, GBUF_MTL);
+    // reads the terrain hemi from D.w, i.e. the diffuse alpha
+    // (deffer_impl_flat.ps:208 float4 Ne = float4(normalize(N), D.w),
+    // deffer_terrain_mid_flat.ps:53), not the vertex I.Nh.w.
+    // Bisect-verified: not the cause of the 25.5->16.3 inter-run delta.
+    gl_FragData[2] = gbuf_pack_gbuffer(normalize(v_viewNormal), v_viewPos.z, base.a, GBUF_MTL);
 }

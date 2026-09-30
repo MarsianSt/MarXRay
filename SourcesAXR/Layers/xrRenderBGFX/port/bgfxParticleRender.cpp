@@ -973,8 +973,12 @@ bool SubmitPAPI(PAPI::Particle* particles, u32 count, PS::CPEDef* def,
     }
 
     const bool isSet = (blendMode == BLEND_SET);
+    // deffer_particle.ps:63 clip(D.w - def_aref): the deferred cut is the live
+    // aref_params.x (ps_r2_aref_strength/500, default 0.6; local copy in
+    // bgfxRenderCompat.cpp), not the fixed forward-era 200.
+    const u8 arefByte = (u8)(ps_r2_aref_strength / 500.0f * 255.0f);
     return Submit(tex, quads.data(), count, blendMode,
-        isSet, isSet, 200, projOverride);
+        isSet, isSet, arefByte, projOverride);
 }
 
 }

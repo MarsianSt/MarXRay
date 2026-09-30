@@ -8,7 +8,7 @@ uniform vec4 u_texel;
 float luminance(vec2 _tc)
 {
     vec3 source = texture2D(s_image, _tc).rgb;
-    return dot(source, vec3(0.3, 0.38, 0.22)) * 9.0;
+    return dot(source, vec3(0.2125, 0.7154, 0.0721)) * 9.0;
 }
 
 void main()

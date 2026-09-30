@@ -12,11 +12,33 @@ $output v_texcoord0, v_viewPos, v_viewNormal, v_hemi
 // arrays are that size and why a submit holds at most that many blades.
 uniform vec4 c_exdata[61];
 uniform vec4 c_array[61*4];
+// deffer_grass.vs:10-12 - the per-frame wind stores,
+// DetailManager_VS.cpp:205-220 hw_Render (wave0 arm).
+uniform vec4 consts; // {1/quant,1/quant,diffusescale,ambient}
+uniform vec4 wave; // cx,cy,cz,tm
+uniform vec4 dir2D;
 uniform vec4 u_grassParams;
 uniform vec4 u_grassInt;
 uniform vec4 u_grassAlign;
 uniform vec4 benders_setup;
 uniform vec4 benders_pos[32];
+
+// shared/common.h:34-46, ported 1:1.
+float calc_cyclic(float x)
+{
+    float phase = 1.0 / (2.0 * 3.141592653589);
+    float sqrt2 = 1.4142136;
+    float sqrt2m2 = 2.8284271;
+    float f = sqrt2m2 * fract(x) - sqrt2; // [-sqrt2 .. +sqrt2]
+    return f * f - 1.0; // [-1 .. +1]
+}
+float2 calc_xz_wave(float2 dir2D_, float frac_)
+{
+    // Beizer
+    float2 ctrl_A = vec2(0.0, 0.0);
+    float2 ctrl_B = dir2D_;
+    return mix(ctrl_A, ctrl_B, frac_);
+}
 
 void main()
 {
@@ -41,15 +63,16 @@ void main()
     P.xz -= 0.5 * data.xz * H * u_grassAlign.x;
 
     // a_texcoord1.x is v_detail.misc.z, the fraction of the model bounding box
-    // height (DetailManager_VS.cpp:105). The reference spends it on the wave
-    // together with `consts` / `wave` / `dir2D` (deffer_grass.vs:48-58,
-    // hw_Render_dump's three per-frame stores, DetailManager.cpp:455-458); those
-    // stores and the still/wave0/wave1 split are not bound here, see bgfxDetails.cpp.
-    float2 wp = P.xz;
-    float t = u_grassParams.x;
-    float wave = sin(t * 1.7 + wp.x * 0.37 + wp.y * 0.29)
-               + 0.5 * sin(t * 3.1 + wp.x * 0.71 - wp.y * 0.63);
-    P.xz += vec2(u_grassParams.z, u_grassParams.w) * (wave * u_grassParams.y * H);
+    // height (DetailManager_VS.cpp:105). deffer_grass.vs:51-58 (non-SSFX_WIND):
+    // the cyclic wind out of the per-frame consts/wave/dir2D stores
+    // (DetailManager_VS.cpp:205-220); calc_cyclic/calc_xz_wave are
+    // shared/common.h:34-46, ported 1:1 (fract() is HLSL frac()).
+    float dp = calc_cyclic(dot(vec4(P, 1.0), wave));
+    float frac = a_texcoord1.x * consts.x;
+    float inten = H * dp;
+    float2 result = calc_xz_wave(dir2D.xz * inten, frac);
+    P.x = P.x + result.x;
+    P.z = P.z + result.y;
 
     int nb = int(u_grassInt.x);
     for (int b = 0; b < 4; ++b)

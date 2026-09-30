@@ -135,6 +135,10 @@ namespace
 	bgfx_uniform_handle_t		s_array		= BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t		s_exdata		= BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t		s_grassParams	= BGFX_INVALID_HANDLE;
+	// deffer_grass.vs:10-12 consts/wave/dir2D, DetailManager_VS.cpp:205-220.
+	bgfx_uniform_handle_t		s_consts	= BGFX_INVALID_HANDLE;
+	bgfx_uniform_handle_t		s_wave		= BGFX_INVALID_HANDLE;
+	bgfx_uniform_handle_t		s_wind		= BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t		s_grassInt	= BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t		s_grassAlign	= BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t		s_bendersPos	= BGFX_INVALID_HANDLE;
@@ -489,6 +493,9 @@ namespace
 		s_array        = bgfx_create_uniform("c_array", BGFX_UNIFORM_TYPE_VEC4, kMaxBatchInstances * 4);
 		s_exdata       = bgfx_create_uniform("c_exdata", BGFX_UNIFORM_TYPE_VEC4, kMaxBatchInstances);
 		s_grassParams  = bgfx_create_uniform("u_grassParams", BGFX_UNIFORM_TYPE_VEC4, 1);
+		s_consts       = bgfx_create_uniform("consts", BGFX_UNIFORM_TYPE_VEC4, 1);
+		s_wave         = bgfx_create_uniform("wave", BGFX_UNIFORM_TYPE_VEC4, 1);
+		s_wind         = bgfx_create_uniform("dir2D", BGFX_UNIFORM_TYPE_VEC4, 1);
 		s_grassInt     = bgfx_create_uniform("u_grassInt", BGFX_UNIFORM_TYPE_VEC4, 1);
 		s_grassAlign   = bgfx_create_uniform("u_grassAlign", BGFX_UNIFORM_TYPE_VEC4, 1);
 		s_bendersPos   = bgfx_create_uniform("benders_pos", BGFX_UNIFORM_TYPE_VEC4, kMaxBenders * 2);
@@ -660,8 +667,53 @@ namespace
 
 			const float gp[4] = { Device.fTimeGlobal, 0.12f, 0.6f, 0.4f };
 			const float ac[4] = { 0.5f, 1.f, 0.f, 0.f };
-			if (bgfxIsValid(s_grassParams))
-				bgfx_set_uniform(s_grassParams, gp, 1);
+		if (bgfxIsValid(s_grassParams))
+			bgfx_set_uniform(s_grassParams, gp, 1);
+		// DetailManager_VS.cpp:183-220 hw_Render (wave0 arm): the per-frame
+		// wind stores deffer_grass.vs:51-58 reads. consts = (1/quant x2,
+		// l_aniso, l_ambient), quant = 16384 (DetailManager_VS.cpp:18),
+		// l_aniso/l_ambient are xrRender_console.cpp defaults (module not
+		// linked); wave = (1/5,1/7,1/3,m_time_pos)/2π; dir2D = the rotating
+		// wind dir times amp1. swing_current lerps the two weather descs by
+		// wind_strength_factor (DetailManager.cpp:450-458). Advanced once per
+		// frame (dwFrame guard): the reference advances in hw_Render while
+		// this draw can submit several batches per frame.
+		static u32 s_windFrame = 0;
+		static float s_oldTime = 0.0f, s_timeRot1 = 0.0f, s_timeRot2 = 0.0f, s_timePos = 0.0f;
+		static float s_swAmp1 = 0.0f, s_swRot1 = 1.0f, s_swSpeed = 0.0f;
+		if (Device.dwFrame != s_windFrame)
+		{
+			s_windFrame = Device.dwFrame;
+			float fDelta = Device.fTimeGlobal - s_oldTime;
+			s_oldTime = Device.fTimeGlobal;
+			if ((fDelta < 0.0f) || (fDelta > 1.0f))
+				fDelta = 0.03f;
+			if (g_pGamePersistent)
+			{
+				CEnvDescriptorMixer* wenv = g_pGamePersistent->Environment().CurrentEnv;
+				if (wenv)
+				{
+					const float factor = g_pGamePersistent->Environment().wind_strength_factor;
+					const float fi = 1.0f - factor;
+					s_swAmp1 = fi * wenv->m_cSwingDesc[0].amp1 + factor * wenv->m_cSwingDesc[1].amp1;
+					s_swRot1 = fi * wenv->m_cSwingDesc[0].rot1 + factor * wenv->m_cSwingDesc[1].rot1;
+					s_swSpeed = fi * wenv->m_cSwingDesc[0].speed + factor * wenv->m_cSwingDesc[1].speed;
+				}
+			}
+			if (s_swRot1 != 0.0f)
+				s_timeRot1 += (PI_MUL_2 * fDelta / s_swRot1);
+			s_timePos += fDelta * s_swSpeed;
+		}
+		const float wconsts[4] = { 1.0f / 16384.0f, 1.0f / 16384.0f, 0.25f, 0.9f };
+		const float wwave[4] = { (1.0f / 5.0f) / PI_MUL_2, (1.0f / 7.0f) / PI_MUL_2,
+			(1.0f / 3.0f) / PI_MUL_2, s_timePos / PI_MUL_2 };
+		const float wwind[4] = { _sin(s_timeRot1) * s_swAmp1, 0.0f, _cos(s_timeRot1) * s_swAmp1, 0.0f };
+		if (bgfxIsValid(s_consts))
+			bgfx_set_uniform(s_consts, wconsts, 1);
+		if (bgfxIsValid(s_wave))
+			bgfx_set_uniform(s_wave, wwave, 1);
+		if (bgfxIsValid(s_wind))
+			bgfx_set_uniform(s_wind, wwind, 1);
 			if (bgfxIsValid(s_alphaCtrl))
 				bgfx_set_uniform(s_alphaCtrl, ac, 1);
 

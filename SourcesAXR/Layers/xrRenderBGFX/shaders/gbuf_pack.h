@@ -35,11 +35,10 @@ vec3 gbuf_unpack_normal(vec2 norm)
 
 // common_functions.h:115 unpack_bx2(), the decoder the reference applies to the
 // D3DCOLOR normal of the AXR v_static.Nh semantic (deffer_base_flat.vs:13-14
-// reads unpack_D3DCOLOR(I.Nh) then unpack_bx2(I.Nh)). unpack_D3DCOLOR() itself
-// is only a bgra swizzle (common_functions.h:114): the D3DCOLOR bytes are copied
-// into the vertex attribute unchanged by the CPU repack in
-// bgfxRenderCompat.cpp, so a_normal.xyz already sits in the reference's channel
-// order and the swizzle is a no-op here.
+// reads unpack_D3DCOLOR(I.Nh) then unpack_bx2(I.Nh)). unpack_D3DCOLOR() is a
+// bgra swizzle (common_functions.h:114-115): the D3DCOLOR memory bytes are
+// B, G, R, A, so every call site must swizzle .zyx first (as skin does) -
+// reading .xyz feeds (B,G,R) and turns an up normal into a horizontal one.
 vec3 unpack_bx2(vec3 v)
 {
     return 2.0 * v - 1.0;

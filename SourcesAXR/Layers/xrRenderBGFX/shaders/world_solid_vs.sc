@@ -26,9 +26,14 @@ void main()
     // a_normal carries the D3DCOLOR bytes verbatim from the source vertex
     // declaration (bgfxRenderCompat.cpp:1298-1301 copies D3DCOLOR and UBYTE4N
     // sources unchanged, packBx2Normal writes 255 into the alpha byte for the
-    // float and no-normal fallbacks, bgfxRenderCompat.cpp:1305/:1308), so only
+    // float and no-normal fallbacks, bgfxRenderCompat.cpp:1305/:1308), and the
+    // bytes are BGRA order, so the .zyx swizzle is the reference's
+    // unpack_D3DCOLOR() (common_functions.h:114-115, see gbuf_pack.h) and only
     // unpack_bx2() is left to do on the normal itself.
-    vec3 Nw = normalize(unpack_bx2(a_normal.xyz));
+    // a_normal.xyz is BGRA order (see gbuf_pack.h): the .zyx swizzle is the
+    // reference's unpack_D3DCOLOR (common_functions.h:114-115), without it an
+    // up normal decodes as horizontal.
+    vec3 Nw = normalize(unpack_bx2(a_normal.zyx));
     v_viewNormal = mul((mat3)u_modelView, Nw);
     // Hemi, the reference I.Nh.w the static class takes per vertex:
     //   deffer_base_flat.vs:12  I.Nh = unpack_D3DCOLOR(I.Nh);

@@ -17,7 +17,7 @@ void main()
     // packs I.N straight into the G-buffer, and the bumped variants
     // (deffer_impl_flat.ps) only rotate it by the TBN the port does not bind
     // yet, so the geometric normal is the same value.
-    vec3 Nw = normalize(unpack_bx2(a_normal.xyz));
+    vec3 Nw = normalize(unpack_bx2(a_normal.zyx)); // BGRA, see gbuf_pack.h
     v_viewNormal = mul((mat3)u_modelView, Nw);
     // Hemi, the reference I.Nh.w the terrain class takes per vertex:
     //   deffer_terrain_flat_d.vs:19  float hemi = I.Nh.w;

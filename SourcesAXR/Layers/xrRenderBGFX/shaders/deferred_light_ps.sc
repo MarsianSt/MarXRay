@@ -125,6 +125,11 @@ uniform mat4 u_shadowMat;
 //       resolve then keeps the reference's no-map behaviour, i.e. s = 1
 //       (accum_sun.ps:26-32 with an unbound s_smap).
 uniform vec4 u_shadowParams;
+// 1 while o.sunstatic is set (r4.cpp:279, r4_R_render.cpp:303 kills the dynamic
+// sun), 0 otherwise. Selects the combine_1.ps:105-117 static sun (premult +
+// occ + lobe on xmaterial) vs the live accum_sun_near sun. Fed from the local
+// r2_sun_static copy (default FALSE, like the engine's).
+uniform vec4 u_sunStatic;
 
 // ---------------------------------------------------------------- dynamic lights
 // The point / spot accumulators of the reference, 1:1:
@@ -216,9 +221,9 @@ vec3 compute_colored_ao(float ao, vec3 albedo)
 // reference either, and with 0.25 in the G-buffer they do not fire here.
 //
 // xmaterial itself, common.h:17-18: `float(1.0h/4.h)` under USE_R2_STATIC_SUN,
-// which r4.cpp:1150-1153 defines when o.sunstatic is set. The one term that still
-// wants the constant rather than the G-buffer value is combine_1.ps:111, the
-// sun lobe, which overwrites mtl with it; see the sun block in main().
+// which r4.cpp:1150-1153 defines when o.sunstatic is set. It is the lobe id of
+// the static sun (combine_1.ps:111) - lobeMtl in main() picks it when
+// u_sunStatic is set, the G-buffer value otherwise.
 const float XMATERIAL = 0.25;
 
 // hmodel.h:9 CUBE_MIPS - the mip the reference asks the sky cube for. The env
@@ -324,15 +329,11 @@ vec3 sampleSpecCube1(vec3 dir, float mip) { return textureCubeLod(s_env1, dir, m
 // today). It is the same quantity the accumulators pass as Ldynamic_color.w
 // per light, i.e. bgfxHDR's u_diffuse2s() of the light colour.
 
-// common_defines.h:6 - def_gloss, the gloss every G-buffer writer packs into
-// the diffuse alpha: deffer_base_flat.ps:51/:54 (static, terrain, decals),
-// deffer_grass.ps:88, deffer_particle.ps:69, lod.ps:105. A literal in all of
-// them - not r2_gloss_min, not a texture, no per-vertex data. gbuffer_load_data
-// reads it back as gbd.gloss (gbuffer_stage.h:140) and that is the alb_gloss.w
-// both halves below spend. The port's attachment 0 holds the sampled texel
-// verbatim (world_solid_ps.sc:25), i.e. stores no gloss channel at all, so
-// DEF_GLOSS is the reference value itself and not a stand-in for missing data.
-const float DEF_GLOSS = 2.0 / 255.0;
+// common_defines.h:6 - def_gloss, the gloss the G-buffer writers pack into the
+// diffuse alpha (deffer_base_flat.ps:54, deffer_grass.ps via S.gloss,
+// deffer_particle.ps:69). gbuffer_load_data reads it back as gbd.gloss
+// (gbuffer_stage.h:140) and that is the alb_gloss.w both halves below spend,
+// so the resolve reads D.a straight out of attachment 0.
 
 // anomaly_shaders.h:9
 const vec3 LUMINANCE = vec3(0.2125, 0.7154, 0.0721);
@@ -700,31 +701,29 @@ void main()
     // way for the ambient stored in the accumulator alpha.
     vec3 albedo = SRGBToLinearC(D.rgb);
 
-    // The G-buffer diffuse the reference hands to every half below as alb_gloss. Its
-    // alpha is the gloss channel, which the port does not store (see DEF_GLOSS), so
-    // it is filled with the reference's own literal. lmodel.h:116 then scales it by
-    // the light's own Ldynamic_color.w inside compute_lighting_lmodel; hmodel.h:143
-    // spends the same gloss without that factor, so the ambient keeps its own copy
-    // below (specAmbient) rather than sharing the one the light model makes.
-    vec4 alb_gloss = vec4(D.rgb, DEF_GLOSS);
+    // The G-buffer diffuse the reference hands to every half below as alb_gloss:
+    // combine_1.ps:88 D = float4(gbd.C, gbd.gloss), i.e. rgb + the gloss channel
+    // the writers pack (def_gloss for solid/particle/skin, G for terrain,
+    // S.gloss for grass). lmodel.h:116 then scales it by the light's own
+    // Ldynamic_color.w inside compute_lighting_lmodel; hmodel.h:143 spends the
+    // same gloss without that factor, so the ambient keeps its own copy below
+    // (specAmbient) rather than sharing the one the light model makes.
+    vec4 alb_gloss = D;
 
-    // ----- sun: accum_sun.ps:23-35
-    // plight_infinity (lmodel.h:180-183): L = -normalize(light_direction) with
+    // ----- sun. Non-static (the live R4 path: r2_R_sun.cpp -> phase_smap_direct
+    // -> accum_sun_near.ps): sun = Ldynamic_color * lobe(G-buffer mtl) * s, no
+    // outer linearize, no D-premult, no occ (r3/accum_sun_near.ps, ENCHANTED off).
+    // Static (combine_1.ps:105-117, o.sunstatic, r4_R_render.cpp:303 kills the
+    // dynamic sun): sun = Linear(D.rgb*Lsun*occ) * lobe(0.25) with occ = P.w*2
+    // (the packed mtl-or-sun channel), no shadow. lobeMtl picks the lobe id.
+    float lobeMtl = (u_sunStatic.x > 0.5) ? 0.25 : mtl;
+    // plight_infinity (lmodel.h:178-188): L = -normalize(light_direction) with
     // light_direction = Ldynamic_dir, which the port's u_sunDir already is in
     // view space; V = -normalize(pnt) with pnt the view-space position. The whole
     // lobe is lmodel.h:110-176 with Ldynamic_color.w = u_sunSpec.
     vec3 L = -normalize(u_sunDir.xyz);
     vec3 V = -normalize(P);
-    // combine_1.ps:111/:116 - `mtl = xmaterial` and the lobe runs on it. The
-    // reference overwrites the G-buffer's mtl with the xmaterial constant for
-    // this one call (that line is inside `#ifdef USE_R2_STATIC_SUN`), while
-    // hmodel at :166 keeps the G-buffer value - so the sun passes the class
-    // constant and the ambient passes the per-pixel id, exactly as here. Under
-    // USE_R2_STATIC_SUN xmaterial is float(1.0h/4.h) (common.h:17-18), which is
-    // what the static/decal writers pack, so for those classes the two are the
-    // same number; for terrain (0.95) and grass (0.15) the reference's split is
-    // what keeps the sun lobe and the ambient BRDF apart.
-    vec3 sun = compute_lighting_lmodel(N, V, L, alb_gloss, XMATERIAL, u_sunSpec.x);
+    vec3 sun = compute_lighting_lmodel(N, V, L, alb_gloss, lobeMtl, u_sunSpec.x);
 
     // accum_sun.ps:26-32 / accum_sun_near.ps:69-72 - the shadow term s, which
     // multiplies the whole sun lobe.
@@ -754,11 +753,16 @@ void main()
     // resolve used before the map existed).
     float sShadow = (u_shadowParams.y > 0.5) ? shadow_smap_pcss(shadowTc) : 1.0;
 
-    // accum_sun.ps:29-35 result *= light * SRGBToLinear(Ldynamic_color.rgb), i.e.
-    // the sun colour multiplies the specular lobe too, and the shadow factor
-    // scales the product exactly as accum_sun_near.ps:81 return float4(
-    // Ldynamic_color * light * s) does.
-    sun *= sShadow * SRGBToLinearC(u_sunColor.rgb);
+    // r3/accum_sun_near.ps (live path): return Ldynamic_color * light * s - the
+    // raw sun colour multiplies the lobe, no outer linearize. Static path
+    // (combine_1.ps:114-116): premultiplied Linear(D.rgb * Lsun * occ).
+    // The shadow factor scales the product in both (bSUN is FALSE in static
+    // mode, so no map is bound and the gate below yields 1 there anyway).
+    if (u_sunStatic.x > 0.5)
+        sun *= SRGBToLinearC(D.rgb * u_sunColor.rgb * (mtl * 2.0));
+    else
+        sun *= u_sunColor.rgb;
+    sun *= sShadow;
 
     // ----- dynamic point / spot accumulators
     // r4_R_lights.cpp:191-209 and :248-271 walk package.v_point / package.v_spot
@@ -819,7 +823,7 @@ void main()
         // is exactly the region where att is non-zero, so the geometry and the
         // attenuation describe the same solid and the shader is free of it.
 
-        dynamic += plight_local(P, N, alb_gloss, LdynPos, LdynColor, mtl) * spotS;
+        dynamic += plight_local(P, N, alb_gloss, LdynPos, LdynColor, lobeMtl) * spotS;
     }
 
     // ----- hemi ambient: hmodel.h, the diffuse half of combine_1.ps:166
@@ -840,7 +844,7 @@ void main()
     // 0.04; if (m_terrain) m = 0;` - the whole of hmodel's albedo / specular /
     // rough then runs at the terrain's 0 id, not 0.95. The test is only reachable
     // now that m is the per-pixel G-buffer value, so it is ported here.
-    float mAmbient = (abs(mtl - 0.95) <= 0.04) ? 0.0 : mtl;
+    float mAmbient = (abs(lobeMtl - 0.95) <= 0.04) ? 0.0 : lobeMtl;
     vec3 nw = mul(u_invView, vec4(N, 0.0)).xyz;
     vec3 cubeD = mix(sampleAmbientCube0(nw), sampleAmbientCube1(nw), u_ambient.w);
     // No cube on this level: fall back to the constant the port used before the
@@ -906,8 +910,9 @@ void main()
                                     m_flora ? vec3(0.0) : env_s, -v2Pnt, nw);
 
     // hmodel.h:143, :146 - the ambient's own copy of the gloss channel (no
-    // Ldynamic_color.w factor on this side) and the reference's spec*2 gain.
-    float specAmbient = SRGBToLinearF(DEF_GLOSS);
+    // Ldynamic_color.w factor on this side): spec = SRGBToLinear(alb_gloss.w),
+    // i.e. the packed D.a the writers store, plus the reference's spec*2 gain.
+    float specAmbient = SRGBToLinearF(D.a);
     // hmodel.h:145-147, assembled in the reference's own order:
     //     hdiffuse = float4(Amb_BRDF(roughCube, 0, specular, env_d, env_s*!m_flora,
     //                                 -v2Pnt, nw), 0);

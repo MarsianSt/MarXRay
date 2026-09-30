@@ -48,6 +48,10 @@ namespace
     bgfx_uniform_handle_t s_lowlandFogParams = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_sunDir = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_sunColor = BGFX_INVALID_HANDLE;
+    // o.sunstatic switch for the resolve (combine_1.ps:105-117 vs accum_sun_near).
+    // Fed from the local r2_sun_static copy (default FALSE); the definition
+    // lives in bgfxRenderCompat.cpp with the other unlinked console mirrors.
+    bgfx_uniform_handle_t s_sunStatic = BGFX_INVALID_HANDLE;
     // L_spec for the sun, i.e. Ldynamic_color.w in the accumulators
     // (accum_point.cpp:105 / accum_spot.cpp:151, r2_types.h:160-172, defaults
     // xrRender_console.cpp:373-374). combine_1.ps:106 hands the same Ldynamic
@@ -207,20 +211,6 @@ namespace
     bgfx_texture_format_t s_positionFormat = BGFX_TEXTURE_FORMAT_RGBA16F;
     bgfx_texture_format_t s_gbufFormat = BGFX_TEXTURE_FORMAT_RGBA16F;
     bgfx_texture_format_t s_depthFormat = BGFX_TEXTURE_FORMAT_D24;
-
-    // Stage-1 G-buffer inspector (gbuf_debug_ps.sc). XRGBUF_DEBUG selects the
-    // view: 1 normal, 2 depth, 3 hemi, 4 albedo, >= 5 cycles through all four
-    // with that many seconds per view. Unset or 0 leaves the frame untouched.
-    bgfx_program_handle_t s_gbufDebugProgram = BGFX_INVALID_HANDLE;
-    bgfx_uniform_handle_t s_gbufDebugGbufSampler = BGFX_INVALID_HANDLE;
-    bgfx_uniform_handle_t s_gbufDebugPosSampler = BGFX_INVALID_HANDLE;
-    bgfx_uniform_handle_t s_gbufDebugHdrSampler = BGFX_INVALID_HANDLE;
-    bgfx_uniform_handle_t s_gbufDebugParams = BGFX_INVALID_HANDLE;
-    bgfx_vertex_layout_t s_gbufDebugLayout = {};
-    bool s_gbufDebugLayoutReady = false;
-    int s_gbufDebugEnv = 0;
-    bool s_gbufDebugEnvRead = false;
-    float s_gbufDebugClock = 0.0f;
 
     bgfx_frame_buffer_handle_t s_lum64Fb = BGFX_INVALID_HANDLE;
     bgfx_frame_buffer_handle_t s_lum8Fb = BGFX_INVALID_HANDLE;
@@ -1013,7 +1003,15 @@ namespace
         bgfx_transient_vertex_buffer_t tvb;
         bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_sunshaftsLayout);
         if (!tvb.data)
+        {
+            static bool s_sunshaftsVbLogged = false;
+            if (!s_sunshaftsVbLogged)
+            {
+                s_sunshaftsVbLogged = true;
+                LogError("[BGFX] SubmitSunshafts: transient vertex buffer failed, skipped");
+            }
             return false;
+        }
         struct Vertex
         {
             float x, y, z, u, v;
@@ -1094,6 +1092,8 @@ namespace
             bgfx_destroy_uniform(s_sunDir);
         if (bgfxIsValid(s_sunColor))
             bgfx_destroy_uniform(s_sunColor);
+        if (bgfxIsValid(s_sunStatic))
+            bgfx_destroy_uniform(s_sunStatic);
         if (bgfxIsValid(s_sunSpec))
             bgfx_destroy_uniform(s_sunSpec);
         if (bgfxIsValid(s_mCurrent))
@@ -1188,26 +1188,6 @@ namespace
         s_spotShadowData.clear();
         s_resolveLayoutReady = false;
         s_resolveOk = false;
-    }
-
-    void DestroyGbufDebugProgram()
-    {
-        if (bgfxIsValid(s_gbufDebugProgram))
-            bgfx_destroy_program(s_gbufDebugProgram);
-        if (bgfxIsValid(s_gbufDebugGbufSampler))
-            bgfx_destroy_uniform(s_gbufDebugGbufSampler);
-        if (bgfxIsValid(s_gbufDebugPosSampler))
-            bgfx_destroy_uniform(s_gbufDebugPosSampler);
-        if (bgfxIsValid(s_gbufDebugHdrSampler))
-            bgfx_destroy_uniform(s_gbufDebugHdrSampler);
-        if (bgfxIsValid(s_gbufDebugParams))
-            bgfx_destroy_uniform(s_gbufDebugParams);
-        s_gbufDebugProgram = BGFX_INVALID_HANDLE;
-        s_gbufDebugGbufSampler = BGFX_INVALID_HANDLE;
-        s_gbufDebugPosSampler = BGFX_INVALID_HANDLE;
-        s_gbufDebugHdrSampler = BGFX_INVALID_HANDLE;
-        s_gbufDebugParams = BGFX_INVALID_HANDLE;
-        s_gbufDebugLayoutReady = false;
     }
 
     bool IsTextureSupported(bgfx_texture_format_t _format)
@@ -2119,6 +2099,7 @@ namespace
         s_lowlandFogParams = bgfx_create_uniform("u_lowlandFogParams", BGFX_UNIFORM_TYPE_VEC4, 1);
         s_sunDir = bgfx_create_uniform("u_sunDir", BGFX_UNIFORM_TYPE_VEC4, 1);
         s_sunColor = bgfx_create_uniform("u_sunColor", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_sunStatic = bgfx_create_uniform("u_sunStatic", BGFX_UNIFORM_TYPE_VEC4, 1);
     s_sunSpec = bgfx_create_uniform("u_sunSpec", BGFX_UNIFORM_TYPE_VEC4, 1);
         s_mCurrent = bgfx_create_uniform("u_mCurrent", BGFX_UNIFORM_TYPE_MAT4, 1);
         s_mPrevious = bgfx_create_uniform("u_mPrevious", BGFX_UNIFORM_TYPE_MAT4, 1);
@@ -2460,6 +2441,14 @@ namespace
             bgfx_set_uniform(s_sunDir, sunDir, 1);
         if (bgfxIsValid(s_sunColor))
     bgfx_set_uniform(s_sunColor, sunColor, 1);
+    // o.sunstatic (r4.cpp:279): static vs accumulator sun in the resolve.
+    // Reads the global mirror defined in bgfxRenderCompat.cpp (default FALSE,
+    // like the engine's); declared in bgfxRenderInterface.h.
+    if (bgfxIsValid(s_sunStatic))
+    {
+        const float sunStatic[4] = { ::r2_sun_static ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+        bgfx_set_uniform(s_sunStatic, sunStatic, 1);
+    }
     if (bgfxIsValid(s_sunSpec))
         bgfx_set_uniform(s_sunSpec, sunSpec, 1);
     if (bgfxIsValid(s_hemiColor))
@@ -2967,7 +2956,7 @@ namespace bgfxHDR
         // all three colour targets; the sky and the clouds only write target 0,
         // which leaves P and the packed G-buffer at the clear value 0, so the
         // fog branch below fades them out exactly like Anomaly does and the
-        // gbuf_debug_ps.sc inspector reports those pixels as empty.
+        // unwritten attachments stay at the clear value 0.
         bgfx_texture_handle_t attachments[4] = { s_hdrColor, s_hdrPosition, s_hdrGbuf, s_hdrDepth };
         s_hdrFb = bgfx_create_frame_buffer_from_handles(4, attachments, true);
         if (!bgfxIsValid(s_hdrFb))
@@ -3065,12 +3054,10 @@ namespace bgfxHDR
         DestroyTextures();
         s_width = 0;
         s_height = 0;
-        s_gbufDebugClock = 0.0f;
         DestroyCombineProgram();
         DestroyResolveProgram();
         DestroyHighProgram();
         DestroyDistort();
-        DestroyGbufDebugProgram();
         DestroyBloomPrograms();
         DestroyBloomTargets();
         DestroyLuminancePrograms();
@@ -3120,7 +3107,7 @@ namespace bgfxHDR
         // position G-buffer starts at (0,0,0,1) => P = 0 for the pixels no
         // geometry wrote (sky, clouds) and the AXR fog branch leaves them alone
         // (length(P) = 0 => fog = saturate(0 * w + fog_params.x) = 0). The same
-        // zero is what gbuf_debug_ps.sc uses to report an unwritten attachment.
+        // zero is what marks an unwritten attachment.
         bgfx_set_view_clear(kSceneView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x000000ff, 1.0f, 0);
         bgfx_set_view_mode(kSceneView, BGFX_VIEW_MODE_SEQUENTIAL);
         bgfx_touch(kSceneView);
@@ -3659,7 +3646,15 @@ namespace bgfxHDR
         bgfx_transient_vertex_buffer_t tvb;
         bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_resolveLayout);
         if (!tvb.data)
+        {
+            static bool s_resolveVbLogged = false;
+            if (!s_resolveVbLogged)
+            {
+                s_resolveVbLogged = true;
+                LogError("[BGFX] ResolvePass: transient vertex buffer failed, skipped");
+            }
             return false;
+        }
         struct Vertex
         {
             float x, y, z, u, v;
@@ -3879,7 +3874,15 @@ namespace bgfxHDR
             s_lum64, s_lum1[previous], 64.0f, 64.0f, middleGray) ||
             !SubmitLuminancePass(kLuminance1View, s_lum1Fb[current], 1, 1, 2.0f,
             s_lum8, s_lum1[previous], 8.0f, 8.0f, middleGray))
+        {
+            static bool s_luminanceLogged = false;
+            if (!s_luminanceLogged)
+            {
+                s_luminanceLogged = true;
+                LogError("[BGFX] LuminancePass: submit failed, skipped");
+            }
             return false;
+        }
 
         return true;
     }
@@ -3975,13 +3978,18 @@ namespace bgfxHDR
     bool SunshaftsPass()
     {
         s_sunshaftsRan = false;
-        // TEMP-BISECT: the framebuffer/view split below is correct, but the pass still
-        // blacks the world. intensity is exactly 0 in this weather, so the reference
-        // formula (ogse_sunshafts_final.ps:76) must return `img` untouched - the frame
-        // only goes black if one of the multiplied factors is non-finite, and
-        // 0 * Inf = NaN. The mask chain (sunshafts_mask_ps.sc -> sunshafts_blur_ps.sc)
-        // is the suspect, not this shader. Disabled until that is root-caused.
-        return false;
+        // TEMP-DIAG gate-hunt: log every gate conjunct once per session.
+        {
+            static bool s_gateLogged = false;
+            if (!s_gateLogged)
+            {
+                s_gateLogged = true;
+                const bool menuPP0 = g_pGamePersistent ? g_pGamePersistent->OnRenderPPUI_query() : false;
+                LogInfo("[BGFX] Sunshafts gate: ready=%d menuPP=%d shafts=%u mode=%u wh=%ux%u",
+                    IsReady() ? 1 : 0, menuPP0 ? 1 : 0, ps_r_sun_shafts, ps_sunshafts_mode,
+                    (uint16_t)Device.dwWidth, (uint16_t)Device.dwHeight);
+            }
+        }
         if (!IsReady())
             return false;
         // Gate 1:1 with r4_rendertarget_phase_combine.cpp:448-452:
@@ -4012,8 +4020,7 @@ namespace bgfxHDR
         if (!env)
             return false;
 
-        const float paramsX = env->m_fSunShaftsIntensity * 4.0f;
-        const float paramsY = ps_r2_ss_sunshafts_length;
+        const float paramsX = env->m_fSunShaftsIntensity * 4.0f;        const float paramsY = ps_r2_ss_sunshafts_length;
         const float paramsW = ps_r2_ss_sunshafts_radius;
         const float texel[4] =
         {
@@ -4070,6 +4077,14 @@ namespace bgfxHDR
         // SUN_SHAFTS_QUALITY, r4.cpp:1352-1359: the ps_r_sun_shafts value, defined
         // only under advancedpp - the same gate the pass itself runs under.
         const float quality[4] = { float(ps_r_sun_shafts), 0.0f, 0.0f, 0.0f };
+        // TEMP-DIAG NaN-hunt: log the final-formula scalars once per session.
+        static bool s_sunshaftsScalarsLogged = false;
+        if (!s_sunshaftsScalarsLogged)
+        {
+            s_sunshaftsScalarsLogged = true;
+            LogInfo("[BGFX] Sunshafts scalars: intensity=%f sunColor=(%f,%f,%f)",
+                paramsX, sunColor[0], sunColor[1], sunColor[2]);
+        }
 
         const uint64_t pointFlags =
             BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT;
@@ -4758,7 +4773,15 @@ namespace bgfxHDR
             return false;
         const bgfx_texture_handle_t tonemap = GetTonemapTexture();
         if (!bgfxIsValid(tonemap))
+        {
+            static bool s_combineTonemapLogged = false;
+            if (!s_combineTonemapLogged)
+            {
+                s_combineTonemapLogged = true;
+                LogError("[BGFX] CombinePass: tonemap invalid, skipped");
+            }
             return false;
+        }
 
         struct Vertex
         {
@@ -4790,10 +4813,9 @@ namespace bgfxHDR
         bgfx_set_view_mode(kCombineView, BGFX_VIEW_MODE_SEQUENTIAL);
         // combine_vs.sc emits clip space straight from a_position, so the camera
         // transform does not move the fullscreen triangle. It is still needed here:
-        // the fog block rebuilds the world-space position with the predefined bgfx
-        // per-view u_view (renderer.h:170 View), which is the mirror of the AXR
-        // m_v2w / m_inv_V that compute_height_fog and combine_1.ps:194 read, and it
-        // is driven by this call. Same pattern as the world pass in
+        // bgfx derives the predefined per-view u_invView from it, which is the
+        // mirror of the AXR m_v2w / m_inv_V that compute_height_fog and
+        // combine_1.ps:194 read. Same pattern as the world pass in
         // bgfxRenderDeviceRender::SetCacheXform and bgfxParticleRender.cpp:85.
         bgfx_set_view_transform(kCombineView, Device.mView.m, Device.mProject.m);
         bgfx_touch(kCombineView);
@@ -4801,7 +4823,15 @@ namespace bgfxHDR
         bgfx_transient_vertex_buffer_t tvb;
         bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_combineLayout);
         if (!tvb.data)
+        {
+            static bool s_combineVbLogged = false;
+            if (!s_combineVbLogged)
+            {
+                s_combineVbLogged = true;
+                LogError("[BGFX] CombinePass: transient vertex buffer failed, skipped");
+            }
             return false;
+        }
         std::memcpy(tvb.data, vertices, sizeof(vertices));
 
         const float exposure[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -5170,115 +5200,4 @@ namespace bgfxHDR
         return s_forwardFb;
     }
 
-    // Reads XRGBUF_DEBUG once per session. 1 normal, 2 depth, 3 hemi, 4 albedo;
-    // 5..99 cycle through all four with that many seconds per view; >= 100 is
-    // read as centiseconds per view. Anything else leaves the inspector off, so
-    // a normal run is bit-identical to the pre-stage-1 frame.
-    int GbufDebugEnvValue()
-    {
-        if (!s_gbufDebugEnvRead)
-        {
-            s_gbufDebugEnvRead = true;
-            const char* raw = getenv("XRGBUF_DEBUG");
-            if (raw && raw[0])
-            {
-                const int value = atoi(raw);
-                if (value > 0)
-                {
-                    s_gbufDebugEnv = (value >= 100) ? 100 + (value - 100) / 100 : value;
-                    LogInfo("[BGFX] G-buffer inspector: XRGBUF_DEBUG=%d", value);
-                }
-            }
-        }
-        return s_gbufDebugEnv;
-    }
-
-    bool EnsureGbufDebugProgram()
-    {
-        if (bgfxIsValid(s_gbufDebugProgram) && bgfxIsValid(s_gbufDebugGbufSampler) &&
-            bgfxIsValid(s_gbufDebugPosSampler) && bgfxIsValid(s_gbufDebugHdrSampler) &&
-            bgfxIsValid(s_gbufDebugParams))
-            return true;
-        if (!s_gbufDebugLayoutReady)
-        {
-            bgfx_vertex_layout_begin(&s_gbufDebugLayout, bgfx_get_renderer_type());
-            bgfx_vertex_layout_add(&s_gbufDebugLayout, BGFX_ATTRIB_POSITION, 3, BGFX_ATTRIB_TYPE_FLOAT, false, false);
-            bgfx_vertex_layout_add(&s_gbufDebugLayout, BGFX_ATTRIB_TEXCOORD0, 2, BGFX_ATTRIB_TYPE_FLOAT, false, false);
-            bgfx_vertex_layout_end(&s_gbufDebugLayout);
-            s_gbufDebugLayoutReady = true;
-        }
-        // combine_vs.sc already emits the fullscreen triangle and v_texcoord0
-        // that gbuf_debug_ps.sc consumes.
-        s_gbufDebugProgram = BuildProgram("combine_vs.sc", "gbuf_debug_ps.sc");
-        if (!bgfxIsValid(s_gbufDebugProgram))
-        {
-            LogError("[BGFX] G-buffer inspector program build failed");
-            DestroyGbufDebugProgram();
-            return false;
-        }
-        s_gbufDebugGbufSampler = bgfx_create_uniform("s_gbuf", BGFX_UNIFORM_TYPE_SAMPLER, 1);
-        s_gbufDebugPosSampler = bgfx_create_uniform("s_position", BGFX_UNIFORM_TYPE_SAMPLER, 1);
-        s_gbufDebugHdrSampler = bgfx_create_uniform("s_hdr", BGFX_UNIFORM_TYPE_SAMPLER, 1);
-        s_gbufDebugParams = bgfx_create_uniform("u_gbufDebug", BGFX_UNIFORM_TYPE_VEC4, 1);
-        if (!bgfxIsValid(s_gbufDebugGbufSampler) || !bgfxIsValid(s_gbufDebugPosSampler) ||
-            !bgfxIsValid(s_gbufDebugHdrSampler) || !bgfxIsValid(s_gbufDebugParams))
-        {
-            LogError("[BGFX] G-buffer inspector uniforms create failed");
-            DestroyGbufDebugProgram();
-            return false;
-        }
-        LogInfo("[BGFX] G-buffer inspector program created: %u", s_gbufDebugProgram.idx);
-        return true;
-    }
-
-    bool GbufDebugPass(uint16_t _width, uint16_t _height)
-    {
-        const int mode = GbufDebugEnvValue();
-        if (mode <= 0 || !IsReady() || _width == 0 || _height == 0)
-            return false;
-
-        const float dt = Device.fTimeDelta > 0.0f ? Device.fTimeDelta : 0.0f;
-        s_gbufDebugClock += dt;
-        // mode 1..4 pins a single view; mode >= 100 is centiseconds per view.
-        // Higher modes cycle forever, so any slot worth of consecutive frames
-        // covers all four views whatever the phase the frame counter started in.
-        const float slot = (mode >= 100) ? (mode - 100) * 0.01f : (float)mode;
-        const int view = (mode >= 100) ? (int(s_gbufDebugClock / slot) % 4) : (mode - 1);
-
-        if (!EnsureGbufDebugProgram())
-            return false;
-
-        struct Vertex
-        {
-            float x, y, z, u, v;
-        };
-        const Vertex vertices[3] =
-        {
-            { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
-            {  3.0f, -1.0f, 0.0f, 2.0f, 1.0f },
-            { -1.0f,  3.0f, 0.0f, 0.0f, -1.0f },
-        };
-
-        // Draws on top of the combine result, so it has to run after kCombineView
-        // and before the UI views (see the order array in
-        // bgfxRenderDeviceRender::Begin). The view itself is set up there.
-        bgfx_transient_vertex_buffer_t tvb;
-        bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_gbufDebugLayout);
-        if (!tvb.data)
-            return false;
-        std::memcpy(tvb.data, vertices, sizeof(vertices));
-
-        // u_gbufDebug.y is the far plane, so the depth view ramps black at the
-        // near plane to white at the far plane.
-        const float farPlane = Device.mProject._43 / Device.mProject._33;
-        const float params[4] = { float(view), farPlane > 1.0f ? farPlane : 1000.0f, 0.0f, 0.0f };
-        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
-        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
-        bgfx_set_texture(0, s_gbufDebugGbufSampler, s_hdrGbuf, 0);
-        bgfx_set_texture(1, s_gbufDebugPosSampler, s_hdrPosition, 0);
-        bgfx_set_texture(2, s_gbufDebugHdrSampler, s_hdrColor, 0);
-        bgfx_set_uniform(s_gbufDebugParams, params, 1);
-        bgfx_submit(kGbufDebugView, s_gbufDebugProgram, 0, BGFX_DISCARD_ALL);
-        return true;
-    }
 }

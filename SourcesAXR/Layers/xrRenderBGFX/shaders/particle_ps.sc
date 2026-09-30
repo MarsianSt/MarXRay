@@ -24,10 +24,16 @@ void main()
     vec4 c = texColor * v_color0;
     if (u_particleParams.y > 0.5 && c.a * 255.0 < u_particleParams.x)
         discard;
-    gl_FragData[0] = c;
-    // Position G-buffer (Anomaly gbuf position): view-space position. The rain
-    // pass (bgfxRainRender.cpp) shares this program, so streaks write it too.
-    gl_FragData[1] = vec4(v_viewPos, 1.0);
+    // deffer_particle.ps:69 float4(D.xyz, def_gloss) - the albedo alpha is the
+    // gloss byte (common_defines.h:6, 2/255), not the diffuse alpha
+    // (world_solid_ps.sc:43 keeps the same value for the static class).
+    gl_FragData[0] = vec4(c.rgb, 2.0 / 255.0);
+    // Position G-buffer (Anomaly gbuf position): view-space position shifted by
+    // half the virtual height along the pixel normal, deffer_particle.ps:68
+    // I.position.xyz + Ne.xyz*def_virtualh/2.h (common_defines.h:9, 0.05/2).
+    // The rain pass (bgfxRainRender.cpp) shares this program, so streaks write
+    // it too (world_solid_ps.sc:47 applies the same shift).
+    gl_FragData[1] = vec4(v_viewPos + normalize(v_viewNormal) * 0.025, 1.0);
     // Packed G-buffer, AXR f_deffer::position (gbuffer_stage.h:7).
     gl_FragData[2] = gbuf_pack_gbuffer(normalize(v_viewNormal), v_viewPos.z, GBUF_HEMI);
 }

@@ -494,15 +494,6 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kHighView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kHighView);
 
-    // Stage-1 G-buffer inspector. The view always exists in the order so the
-    // pass order stays stable; bgfxHDR::GbufDebugPass submits into it only when
-    // XRGBUF_DEBUG is set, and an empty view draws nothing.
-    bgfx_set_view_frame_buffer(bgfxHDR::kGbufDebugView, BGFX_INVALID_HANDLE);
-    bgfx_set_view_rect(bgfxHDR::kGbufDebugView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
-    bgfx_set_view_clear(bgfxHDR::kGbufDebugView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
-    bgfx_set_view_mode(bgfxHDR::kGbufDebugView, BGFX_VIEW_MODE_SEQUENTIAL);
-    bgfx_touch(bgfxHDR::kGbufDebugView);
-
     // Rain (AXR render_rain, r4_R_render.cpp:505). It draws rain and
     // thunderbolts, and the reference renders it forward with blending off
     // (dx10RainBlender.cpp:13) straight into rt_Generic_0
@@ -755,7 +746,7 @@ void bgfxRenderDeviceRender::Begin()
         bgfxHDR::kReservedVolumetricView,
         bgfxHDR::kReservedDofView, bgfxHDR::kRainDropsView,
         bgfxHDR::kSmaaEdgeView, bgfxHDR::kSmaaBlendView,
-        bgfxHDR::kSmaaResolveView, bgfxHDR::kPpView, bgfxHDR::kGbufDebugView,
+        bgfxHDR::kSmaaResolveView, bgfxHDR::kPpView,
         bgfxHDR::kIntroView, bgfxHDR::kHudView, bgfxHDR::kUiView, bgfxHDR::kImguiView };
     bgfx_set_view_order(bgfxHDR::kSceneView, sizeof(order) / sizeof(order[0]), order);
 }

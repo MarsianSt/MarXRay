@@ -21,7 +21,9 @@ void main()
 {
     vec4 c = texture2D(u_texture, v_texcoord0);
     // Forward fog removed: single fog layer in combine (Anomaly).
-    gl_FragData[0] = c;
+    // deffer_base_flat.ps:54 float4(D.rgb, def_gloss); common_defines.h:6
+    // def_gloss = float(2.f/255.f) - albedo alpha is gloss, not texture alpha.
+    gl_FragData[0] = vec4(c.rgb, 2.0 / 255.0);
     // Position G-buffer (Anomaly gbuf position): view-space position.
     gl_FragData[1] = vec4(v_viewPos, 1.0);
     // Packed G-buffer, AXR f_deffer::position (gbuffer_stage.h:7). The model

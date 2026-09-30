@@ -30,7 +30,7 @@ void main()
     gl_Position = mul(u_modelViewProj, vec4(a_position, 1.0));
     v_texcoord0 = a_texcoord0;
     vec3 dir_v = normalize(viewPos.xyz);
-    vec3 norm_v = normalize(mul((mat3)u_modelView, unpack_bx2(a_normal.xyz)));
+    vec3 norm_v = normalize(mul((mat3)u_modelView, unpack_bx2(a_normal.zyx))); // BGRA, see gbuf_pack.h
     float fade = 1.0 - abs(dot(dir_v, norm_v));
     // r3/model_distort.vs:22  o.c0 = fade;  - a scalar assigned to a float4,
     // so every component carries the fade. particle_distort.ps:24 then reads

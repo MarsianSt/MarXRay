@@ -60,9 +60,10 @@ uniform vec4 u_lowlandFogParams;
 uniform vec4 u_sunDir;
 uniform vec4 u_sunColor;
 
-// u_view is the bgfx predefined per-view uniform (declared by <bgfx_shader.sh>, fed by
-// bgfx_set_view_transform on kCombineView), i.e. the mirror of the AXR m_v2w / m_inv_V
-// that compute_height_fog and combine_1.ps:194 use. It is used here undeclared.
+// u_invView is the bgfx predefined per-view inverse-view uniform (declared by
+// <bgfx_shader.sh>, derived from the bgfx_set_view_transform on kCombineView),
+// i.e. the mirror of the AXR m_v2w / m_inv_V that compute_height_fog and
+// combine_1.ps:194 use. It is used here undeclared.
 
 // game_unpacked/shaders/r3/srgb.h:7-53, cheap gamma (pow 2.2 in, pow 1/2.2 out).
 float SRGBToLinearF(float x) { return pow(max(0.0, x), 2.2); }
@@ -71,7 +72,7 @@ float LinearTosRGBF(float x) { return pow(max(0.0, x), 0.45454545); }
 vec3 LinearTosRGB(vec3 x) { return vec3(LinearTosRGBF(x.r), LinearTosRGBF(x.g), LinearTosRGBF(x.b)); }
 
 // game_unpacked/shaders/r3/common_functions.h:387-407 compute_height_fog, ported 1:1
-// (HLSL float3 param -> explicit return, m_v2w -> u_view).
+// (HLSL float3 param -> explicit return, m_v2w -> u_invView).
 float compute_height_fog(vec3 P_view)
 {
     //Settings
@@ -80,7 +81,7 @@ float compute_height_fog(vec3 P_view)
     float base_height = u_lowlandFogParams.z; //Fog base height (base height of lowland fog, for current level)
 
     //Transform view space position into world space
-    vec3 P_world = mul(u_view, vec4(P_view, 1.0)).xyz;
+    vec3 P_world = mul(u_invView, vec4(P_view, 1.0)).xyz;
 
     //Calculate height factor
     float height_factor = base_height + height - P_world.y;
@@ -96,11 +97,34 @@ float compute_height_fog(vec3 P_view)
 }
 
 // game_unpacked/shaders/r3/common_functions.h:49-75 blend_soft, ported 1:1 (HLSL inout/out
-// params -> explicit returns). ACES_LMT(b) is left out: without USE_ACES it is Color_Grading
-// (ASC-CDL with Slope 1 / Offset 0 / Power 1 / Saturation 1) followed by Contrast_Reduction,
-// and the anomaly build drives that CDL from pp_img_corrections / pp_img_cg, which the bgfx
-// port does not bind (ACES_Color_Grading.h:21-55, ACES_LMT.h:11-31,
-// ACES_LMTs/LMT_Contrast_Reduction.h:7-11).
+// params -> explicit returns). ACES_LMT(b) without USE_ACES is Color_Grading
+// (ACES_Color_Grading.h:25-56, wired from pp_img_corrections / pp_img_cg by
+// ACES_settings.h with USE_LOG_GRADING on) followed by Contrast_Reduction
+// (ACES_LMTs/LMT_Contrast_Reduction.h:6-11); both land on the bloom arm below.
+// game_unpacked/shaders/r3/ACES.H:134-174 lin_to_ACEScc / ACEScc_to_lin.
+float lin_to_ACESccF(float x) { return (x < 0.00003051757) ? (log2(0.00001525878 + x * 0.5) + 9.72) / 17.52 : (log2(x) + 9.72) / 17.52; }
+vec3 lin_to_ACEScc(vec3 x)
+{
+    x = clamp(x, vec3(0.0), vec3(65504.0)); // HALF_MAX, ACES.H:7
+    return vec3(lin_to_ACESccF(x.r), lin_to_ACESccF(x.g), lin_to_ACESccF(x.b));
+}
+float ACEScc_to_linF(float x) { return (x < -0.3013698630) ? (exp2(x * 17.52 - 9.72) - 0.00001525878) * 2.0 : exp2(x * 17.52 - 9.72); }
+vec3 ACEScc_to_lin(vec3 x) { return vec3(ACEScc_to_linF(x.r), ACEScc_to_linF(x.g), ACEScc_to_linF(x.b)); }
+// ASC-CDL (ACES_Color_Grading.h:7-23 ASC_CDL, :25-56 Color_Grading): Offset is 0
+// and x = 0 maps to 0 either way, so sign() stands in for the IsNeg branch.
+vec3 color_grading(vec3 aces)
+{
+    vec3 Slope = u_ppImg.xxx; // ACES_settings.h: brightness
+    vec3 Power = 2.0 * (vec3(1.0) - u_ppCg.rgb); // ACES_settings.h: color grading
+    float Saturation = u_ppImg.z; // ACES_settings.h: saturation
+    vec3 x = lin_to_ACEScc(aces);
+    x *= Slope;
+    vec3 s = sign(x);
+    x = pow(abs(x), Power) * s;
+    float luma = dot(x, vec3(0.2125, 0.7154, 0.0721)); // LUMINANCE_VECTOR, anomaly_shaders.h:9
+    x = luma + Saturation * (x - luma);
+    return ACEScc_to_lin(x);
+}
 vec3 blend_soft(vec3 low, vec3 high)
 {
     //gamma correct and inverse tonemap to add bloom
@@ -112,6 +136,9 @@ vec3 blend_soft(vec3 low, vec3 high)
     float Contrast_Amount = 0.7;
     const float mid = 0.18;
     a = pow(a, Contrast_Amount) * mid / pow(mid, Contrast_Amount);
+
+    b = color_grading(b); //ACES_LMT(b), color grading bloom
+    b = pow(b, Contrast_Amount) * mid / pow(mid, Contrast_Amount);
 
     a += b; //bloom add
 
@@ -277,7 +304,7 @@ void main()
     float scale = texture2D(s_tonemap, vec2(0.5, 0.5)).x;
 
     // game_unpacked/shaders/r3/combine_1.ps:213 tonemap(o.low, o.high, color, tm_scale).
-    vec3 low = tonemap(c, u_exposure.x * scale);
+    vec3 low = tonemap(c, scale);
 
     // game_unpacked/shaders/r3/vignette.ps:5-6, fused: PhaseVignette darkens
     // rt_Generic_0 (= this low) in its own pass ahead of combine_2

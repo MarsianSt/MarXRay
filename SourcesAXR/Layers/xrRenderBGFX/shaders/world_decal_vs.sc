@@ -22,7 +22,7 @@ void main()
     // Decals are AXR's deffer_base_aref_flat / deffer_model_flat_d pair; the
     // normal and the vertex hemi come from the same place as the static path
     // (deffer_base_flat.vs:13-15, deffer_base_flat.ps:37).
-    vec3 Nw = normalize(unpack_bx2(a_normal.xyz));
+    vec3 Nw = normalize(unpack_bx2(a_normal.zyx)); // BGRA, see gbuf_pack.h
     v_viewNormal = mul((mat3)u_modelView, Nw);
     // Hemi, the reference I.Nh.w the decal PS reads back as I.position.w
     // (deffer_base_aref_flat.ps:83, packed at :90) - same byte as the static

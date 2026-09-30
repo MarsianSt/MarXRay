@@ -37,8 +37,9 @@ uniform vec4 u_fogParams;
 uniform vec4 u_fogColor;
 uniform vec4 u_lowlandFogParams;
 
-// u_view is the bgfx predefined per-view uniform (bgfx_shader.sh), the mirror of the AXR
-// m_v2w that compute_height_fog uses; it is fed by bgfx_set_view_transform on kHighView.
+// u_invView is the bgfx predefined per-view inverse-view uniform (bgfx_shader.sh),
+// the mirror of the AXR m_v2w that compute_height_fog uses; it is derived from the
+// bgfx_set_view_transform on kHighView.
 
 // game_unpacked/shaders/r3/srgb.h:7-53, cheap gamma (pow 2.2 in, pow 1/2.2 out).
 float SRGBToLinearF(float x) { return pow(max(0.0, x), 2.2); }
@@ -55,7 +56,7 @@ float compute_height_fog(vec3 P_view)
     float base_height = u_lowlandFogParams.z; //Fog base height for current level
 
     //Transform view space position into world space
-    vec3 P_world = mul(u_view, vec4(P_view, 1.0)).xyz;
+    vec3 P_world = mul(u_invView, vec4(P_view, 1.0)).xyz;
 
     //Calculate height factor
     float height_factor = base_height + height - P_world.y;

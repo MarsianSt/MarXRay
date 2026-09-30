@@ -168,11 +168,6 @@ namespace bgfxHDR
     const bgfx_view_id_t kSmaaEdgeView = 17;
     const bgfx_view_id_t kSmaaBlendView = 18;
     const bgfx_view_id_t kSmaaResolveView = 19;
-    // Stage-1 G-buffer inspector: draws one of the four attachment views over
-    // the finished frame, so it is the last view of the post chain. The
-    // reference has no such pass; it is gated behind XRGBUF_DEBUG and draws
-    // nothing by default.
-    const bgfx_view_id_t kGbufDebugView = 20;
     // Intro video / second-viewport playback (was the bare 1 in
     // bgfxUISequenceVideoItem.cpp:166). It draws into the backbuffer and has to
     // run after the post chain, so it does not overwrite the finished frame.
@@ -320,10 +315,6 @@ namespace bgfxHDR
     // when SMAA is unavailable; CombinePass then targets the backbuffer
     // directly, so the frame stays intact either way.
     bool SMAAPass(uint16_t _width, uint16_t _height);
-    // Stage-1 G-buffer inspector: draws one of the four attachment views over
-    // the combine result. Returns false when the inspector is disabled, which is
-    // the default (no env var set), so the frame is untouched.
-    bool GbufDebugPass(uint16_t _width, uint16_t _height);
     bgfx_texture_handle_t GetTonemapTexture();
     bgfx_texture_handle_t GetBloomTexture();
     // Position G-buffer (Anomaly gbuf position): view-space position written by

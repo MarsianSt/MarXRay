@@ -4,6 +4,7 @@
 #include <gbuf_pack.h>
 
 uniform vec4 u_alphaCtrl;
+uniform vec4 u_sunStatic;
 uniform vec4 u_fogParams;
 uniform vec4 u_fogColor;
 // 1 while a level lightmap is bound for this draw, 0 otherwise. The reference
@@ -38,9 +39,13 @@ void main()
     // (as in Anomaly); keeping both gives 2f-f^2 overfog.
     // gl_FragData[0] instead of gl_FragColor: once the PS declares a second
     // output shaderc stops emitting the gl_FragColor/SV_TARGET0 alias.
-    gl_FragData[0] = c;
-    // Position G-buffer (Anomaly gbuf position): view-space position.
-    gl_FragData[1] = vec4(v_viewPos, 1.0);
+    // deffer_base_flat.ps:54 float4(D.rgb, def_gloss): the albedo alpha is the
+    // gloss byte (common_defines.h:6, 2/255), not the diffuse alpha.
+    gl_FragData[0] = vec4(c.rgb, 2.0 / 255.0);
+    // Position G-buffer (Anomaly gbuf position): view-space position shifted by
+    // half the virtual height along the pixel normal, deffer_base_flat.ps:54
+    // I.position.xyz + Ne.xyz*def_virtualh/2.h (common_defines.h:9, 0.05/2).
+    gl_FragData[1] = vec4(v_viewPos + normalize(v_viewNormal) * 0.025, 1.0);
     // Packed G-buffer, AXR f_deffer::position (gbuffer_stage.h:7):
     // XY = packed normal, Z = view-space z, W = hemi.
     //
@@ -80,5 +85,14 @@ void main()
     // the mix reproduces the fallback exactly.
     vec4 lm = texture2D(u_lmap, v_texcoord1);
     float hemi = mix(v_hemi, lm.a, u_lmapValid.x);
-    gl_FragData[2] = gbuf_pack_gbuffer(normalize(v_viewNormal), v_viewPos.z, hemi, GBUF_MTL);
+    // deffer_base_flat.ps:51/:54 float4(..., ms): ms = xmaterial normally, and
+    // under USE_R2_STATIC_SUN ms = get_sun(lm) with a lightmap (lm.g,
+    // common_functions.h:139-145) else ms = I.tcdh.w, which the current r3 VS
+    // writes as tc.y (deffer_base_flat.vs: O.tcdh = float4(tc.xyyy), the
+    // I.color.w variant commented out). The resolve reads the channel back as
+    // mtl-or-sun (combine_1.ps:86/:106/:109).
+    float ms = GBUF_MTL;
+    if (u_sunStatic.x > 0.5)
+        ms = (u_lmapValid.x > 0.5) ? lm.g : v_texcoord0.y;
+    gl_FragData[2] = gbuf_pack_gbuffer(normalize(v_viewNormal), v_viewPos.z, hemi, ms);
 }

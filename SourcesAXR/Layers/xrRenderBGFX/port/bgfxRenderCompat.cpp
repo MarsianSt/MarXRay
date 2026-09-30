@@ -88,6 +88,8 @@ float		ps_r2_GI_clip = EPS_L;											// xrRender_console.cpp:296
 float		ps_r2_GI_refl = .9f;											// xrRender_console.cpp:297
 float		ps_r2_slight_fade = 0.5f;										// xrRender_console.cpp:325
 float		ps_r2_sun_lumscale = 1.0f;	// xrRender_console.cpp:312 fallback ("start_settings"/"sun_lumscale", no advanced_settings in this layer)
+float		ps_r2_aref_strength = 300.f;	// xrRender_console.cpp (READ_IF_EXISTS "start_settings"/"r2_aref_strength", 300.f)
+BOOL		r2_sun_static = FALSE;	// xrRender_console.cpp (no CCC_Mask command; R2FLAG_SUN_STATIC half of o.sunstatic in r4.cpp:279 deliberately dropped, see bgfxRenderInterface.h:169-182)
 float		r_ssaGLOD_start = 0.f, r_ssaGLOD_end = 0.f;	// r__dsgraph_build.cpp:20 (runtime-computed in r2_R_calculate, not ported)
 
 // ============================================================================
@@ -596,12 +598,13 @@ namespace
     }
 
     // Encodes a normalized normal into the D3DCOLOR byte order the reference
-    // shader sees: unpack_D3DCOLOR() is a bgra swizzle (common_functions.h:114)
-    // and a D3DCOLOR's memory bytes are B, G, R, A, so byte 0 carries what the
-    // shader calls Nh.x. wByte is the hemi byte, 0..255.
+    // shader sees: a D3DCOLOR's memory bytes are B, G, R, A and
+    // unpack_D3DCOLOR() is the bgra swizzle that turns them into (R, G, B, A)
+    // (common_functions.h:114-115), so byte 0 gets B, byte 2 gets R. wByte is
+    // the hemi byte, 0..255.
     void packBx2Normal(float x, float y, float z, u32 wByte, u8 out[4])
     {
-        const float enc[3] = { x, y, z };
+        const float enc[3] = { z, y, x };
         for (int i = 0; i < 3; ++i)
         {
             const float v = enc[i] * 0.5f + 0.5f;
@@ -668,6 +671,7 @@ namespace
 	xr_vector<WorldTexEntry> g_worldTextures;
 	bgfx_uniform_handle_t   g_worldSampler = BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t   g_worldAlphaCtrl = BGFX_INVALID_HANDLE;
+	bgfx_uniform_handle_t   g_worldSunStatic = BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t   g_worldFogParams = BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t   g_worldFogColor = BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t   g_worldMaskSampler = BGFX_INVALID_HANDLE;
@@ -1174,6 +1178,7 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 			return;
 		g_worldSampler = bgfx_create_uniform("u_texture", BGFX_UNIFORM_TYPE_SAMPLER, 1);
 		g_worldAlphaCtrl = bgfx_create_uniform("u_alphaCtrl", BGFX_UNIFORM_TYPE_VEC4, 1);
+		g_worldSunStatic = bgfx_create_uniform("u_sunStatic", BGFX_UNIFORM_TYPE_VEC4, 1);
 		g_worldFogParams = bgfx_create_uniform("u_fogParams", BGFX_UNIFORM_TYPE_VEC4, 1);
 		g_worldFogColor = bgfx_create_uniform("u_fogColor", BGFX_UNIFORM_TYPE_VEC4, 1);
 		g_worldMaskSampler = bgfx_create_uniform("u_mask", BGFX_UNIFORM_TYPE_SAMPLER, 1);
@@ -1759,10 +1764,22 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 		const bool isAref = sh && strstr(sh, "def_aref");
 		const bool isTrans = sh && strstr(sh, "def_trans");
 		const bool alphaTest = isAref || isDecal || isTree;
-		const float alphaRef = (isAref || isTree) ? 0.33f : 0.001f;
+		// deffer_base_aref_flat.ps clip(D.w - def_aref): def_aref is aref_params.x
+		// (common_defines.h:7), which the engine drives from ps_r2_aref_strength
+		// / 500 (Blender_Recorder_StandartBinding.cpp:821-827; local copy at the
+		// top of this file, default 300 -> 0.6). Bisect-verified: not the cause
+		// of the 25.5->16.3 inter-run delta (revert measured 16.46).
+		const float alphaRef = (isAref || isTree) ? ps_r2_aref_strength / 500.0f : 0.001f;
 		float alphaCtrl[4] = { alphaRef, alphaTest ? 1.0f : 0.0f, 0.0f, 0.0f };
 		if (bgfxIsValid(g_worldAlphaCtrl))
 			bgfx_set_uniform(g_worldAlphaCtrl, alphaCtrl, 1);
+		// o.sunstatic (r4.cpp:279): the G-buffer mtl-or-sun channel packs sun
+		// occlusion in static mode (deffer_base_flat.ps ms branch).
+		if (bgfxIsValid(g_worldSunStatic))
+		{
+			float sunStatic[4] = { r2_sun_static ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+			bgfx_set_uniform(g_worldSunStatic, sunStatic, 1);
+		}
 
 		uint64_t st = WORLD_STATE;
 		if (isDistort)

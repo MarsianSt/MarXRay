@@ -46,12 +46,12 @@ void main()
     if (u_grassAlpha.y > 0.5 && base.w < u_grassAlpha.x)
         discard;
     // Forward fog removed: single fog layer in combine (Anomaly).
-    // deffer_grass.ps:74  surface_bumped S = sload(I);  -> S.base = tbase(I.tcdh)
-    // and deffer_grass.ps:135  float4(S.base.rgb, S.gloss). The reference albedo
-    // is the plain texture: the per-blade colour row c0 (c_sun, c_sun, c_sun,
-    // c_hemi; DetailManager_VS.cpp:294) is read by deffer_grass.vs:115 for the
-    // hemi only and never multiplies the diffuse, so nothing is multiplied here.
-    gl_FragData[0] = base;
+    // deffer_grass.ps:135  float4(S.base.rgb, S.gloss). S.gloss comes out of
+    // the s_bump sample (sload.h: S.gloss = Nu.x), which has no port binding
+    // yet (PORT: grass bump) - meanwhile the albedo alpha carries def_gloss
+    // (common_defines.h:6), the value the resolve spends as alb_gloss.w, so a
+    // texture alpha never leaks into the gloss channel.
+    gl_FragData[0] = vec4(base.rgb, 2.0 / 255.0);
     // Position G-buffer (Anomaly gbuf position): view-space position.
     gl_FragData[1] = vec4(v_viewPos, 1.0);
     // Packed G-buffer, AXR f_deffer::position (gbuffer_stage.h:7), with the hemi
