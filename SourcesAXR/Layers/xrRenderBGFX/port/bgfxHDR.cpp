@@ -646,8 +646,8 @@ namespace
             bgfxIsValid(s_filterSetup))
             return EnsureBloomLayout();
         EnsureBloomLayout();
-        s_bloomBuildProgram = BuildProgram("bloom_vs.sc", "bloom_build_ps.sc");
-        s_bloomFilterProgram = BuildProgram("bloom_vs.sc", "bloom_filter_ps.sc");
+        s_bloomBuildProgram = BuildProgram("stub_screen_space_vs.sc", "bloom_build_ps.sc");
+        s_bloomFilterProgram = BuildProgram("stub_screen_space_vs.sc", "bloom_filter_ps.sc");
         if (!bgfxIsValid(s_bloomBuildProgram) || !bgfxIsValid(s_bloomFilterProgram))
         {
             LogError("[BGFX] Bloom program build failed");
@@ -747,9 +747,9 @@ namespace
             bgfxIsValid(s_sunshaftsQuality))
             return EnsureSunshaftsLayout();
         EnsureSunshaftsLayout();
-        s_sunshaftsMaskProgram = BuildProgram("sunshafts_vs.sc", "sunshafts_mask_ps.sc");
-        s_sunshaftsBlurProgram = BuildProgram("sunshafts_vs.sc", "sunshafts_blur_ps.sc");
-        s_sunshaftsFinalProgram = BuildProgram("sunshafts_vs.sc", "sunshafts_final_ps.sc");
+        s_sunshaftsMaskProgram = BuildProgram("sunshafts_vs.sc", "ogse_sunshafts_mask_ps.sc");
+        s_sunshaftsBlurProgram = BuildProgram("sunshafts_vs.sc", "ogse_sunshafts_blur_ps.sc");
+        s_sunshaftsFinalProgram = BuildProgram("sunshafts_vs.sc", "ogse_sunshafts_final_ps.sc");
         if (!bgfxIsValid(s_sunshaftsMaskProgram) || !bgfxIsValid(s_sunshaftsBlurProgram) ||
             !bgfxIsValid(s_sunshaftsFinalProgram))
         {
@@ -1554,7 +1554,7 @@ namespace
         // combine_vs.sc emits the same fullscreen triangle and v_texcoord0 the
         // resolve and the high pass consume, and the reference's own combine
         // vertex shader (combine_1.vs) does nothing else for this pass either.
-        s_ssaoProgram = BuildProgram("combine_vs.sc", "ssao_calc_ps.sc");
+        s_ssaoProgram = BuildProgram("combine_1_vs.sc", "ssao_calc_ps.sc");
         if (!bgfxIsValid(s_ssaoProgram))
         {
             LogError("[BGFX] SSAO program build failed");
@@ -2059,8 +2059,8 @@ namespace
 
         std::vector<uint8_t> vsBlob;
         std::vector<uint8_t> psBlob;
-        if (!bgfxShaderCompileFile("combine_vs.sc", 'v', vsBlob) ||
-            !bgfxShaderCompileFile("combine_ps.sc", 'f', psBlob) ||
+        if (!bgfxShaderCompileFile("combine_1_vs.sc", 'v', vsBlob) ||
+            !bgfxShaderCompileFile("combine_1_ps.sc", 'f', psBlob) ||
             vsBlob.empty() || psBlob.empty())
         {
             LogError("[BGFX] Combine program build failed");
@@ -2146,7 +2146,7 @@ namespace
 
         // combine_vs.sc emits the same fullscreen triangle and v_texcoord0 the
         // other post passes consume.
-        s_resolveProgram = BuildProgram("combine_vs.sc", "deferred_light_ps.sc");
+        s_resolveProgram = BuildProgram("combine_1_vs.sc", "deferred_light_ps.sc");
         if (!bgfxIsValid(s_resolveProgram))
         {
             LogError("[BGFX] Lighting resolve program build failed");
@@ -2222,7 +2222,7 @@ namespace
             s_highLayoutReady = true;
         }
 
-        s_highProgram = BuildProgram("combine_vs.sc", "high_ps.sc");
+        s_highProgram = BuildProgram("combine_1_vs.sc", "high_ps.sc");
         if (!bgfxIsValid(s_highProgram))
         {
             LogError("[BGFX] Split-HDR high program build failed");
@@ -4193,8 +4193,8 @@ namespace bgfxHDR
             return true;
         std::vector<uint8_t> vsBlob;
         std::vector<uint8_t> psBlob;
-        if (!bgfxShaderCompileFile("raindrops_vs.sc", 'v', vsBlob) ||
-            !bgfxShaderCompileFile("raindrops_ps.sc", 'f', psBlob) ||
+        if (!bgfxShaderCompileFile("stub_screen_space_vs.sc", 'v', vsBlob) ||
+            !bgfxShaderCompileFile("ogsr_rain_drops_ps.sc", 'f', psBlob) ||
             vsBlob.empty() || psBlob.empty())
         {
             LogError("[BGFX] Rain drops program build failed");
@@ -4981,9 +4981,9 @@ namespace bgfxHDR
             LogError("[BGFX] SMAA needs the combine vertex layout");
             return false;
         }
-        s_smaaEdgeProgram = BuildProgram("smaa_vs.sc", "smaa_edge_ps.sc");
-        s_smaaBlendProgram = BuildProgram("smaa_vs.sc", "smaa_blend_ps.sc");
-        s_smaaResolveProgram = BuildProgram("smaa_vs.sc", "smaa_resolve_ps.sc");
+        s_smaaEdgeProgram = BuildProgram("stub_screen_space_vs.sc", "smaa_edge_detect_ps.sc");
+        s_smaaBlendProgram = BuildProgram("stub_screen_space_vs.sc", "smaa_neighbour_blend_ps.sc");
+        s_smaaResolveProgram = BuildProgram("stub_screen_space_vs.sc", "smaa_bweight_calc_ps.sc");
         s_smaaImage = bgfx_create_uniform("s_smaaImage", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         s_smaaEdgesU = bgfx_create_uniform("s_smaaEdges", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         s_smaaArea = bgfx_create_uniform("s_smaaArea", BGFX_UNIFORM_TYPE_SAMPLER, 1);
