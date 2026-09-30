@@ -1,7 +1,8 @@
 // UI shader programs for bgfx.
 // Shaders (.sc) are compiled at startup by the bgfx shaderc tool loaded as
 // shaderc.dll (see bgfxShaderCompiler.cpp) for the active backend. The source
-// files live in $game_shaders$ (ui_solid.*, ui_textured.*, hud_font.*).
+// files live in $game_shaders$ (simple_color.ps, ui_textured.ps, hud_font.ps,
+// stub_notransform_t_vs.sc).
 
 #include "stdafx.h"
 #include "bgfxUIProgram.h"
@@ -65,7 +66,7 @@ bgfx_program_handle_t bgfxUITexturedProgramGet()
     if (bgfxUIProgramValid(s_uiTexProgram))
         return s_uiTexProgram;
 
-    ShaderBlob vs = CompileStage("ui_textured_vs.sc", 'v');
+    ShaderBlob vs = CompileStage("stub_notransform_t_vs.sc", 'v');
     ShaderBlob ps = CompileStage("ui_textured_ps.sc", 'f');
     s_uiTexProgram = BuildProgram6x2(vs, ps);
     if (!bgfxUIProgramValid(s_uiTexProgram))
@@ -133,7 +134,7 @@ bgfx_program_handle_t bgfxFontProgramGet()
     if (bgfxUIProgramValid(s_fontProgram))
         return s_fontProgram;
 
-    ShaderBlob vs = CompileStage("hud_font_vs.sc", 'v');
+    ShaderBlob vs = CompileStage("stub_notransform_t_vs.sc", 'v');
     ShaderBlob ps = CompileStage("hud_font_ps.sc", 'f');
     s_fontProgram = BuildProgram6x2(vs, ps);
     if (!bgfxUIProgramValid(s_fontProgram))
@@ -150,8 +151,8 @@ bgfx_program_handle_t bgfxUIProgramGet()
     if (bgfxUIProgramValid(s_uiProgram))
         return s_uiProgram;
 
-    ShaderBlob vs = CompileStage("ui_solid_vs.sc", 'v');
-    ShaderBlob ps = CompileStage("ui_solid_ps.sc", 'f');
+    ShaderBlob vs = CompileStage("stub_notransform_t_vs.sc", 'v');
+    ShaderBlob ps = CompileStage("simple_color_ps.sc", 'f');
     s_uiProgram = BuildProgram6x2(vs, ps);
     if (!bgfxUIProgramValid(s_uiProgram))
         return BGFX_INVALID_HANDLE;
