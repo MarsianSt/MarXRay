@@ -153,11 +153,12 @@ extern float	g_smart_cover_animation_speed_factor;
 
 extern	BOOL	g_ai_use_old_vision;
 float			g_aim_predict_time = 0.44f;
-// TEMP-PORT: 0 disables the "Press any key to play" gate (CGamePersistent::game_loaded,
-// GamePersistent.cpp:517) so an automated run goes straight into the level. The
-// console command "keypress_on_start 1" and the -nogameintro key bring it back;
-// revert this to 1 when the porting runs are done.
-int				g_keypress_on_start	= 0;
+// TEMP-PORT: the "Press any key to play" gate (CGamePersistent::game_loaded,
+// GamePersistent.cpp:517) is turned off in the user profile instead - see
+// mfs_userdata\user.ltx (keypress_on_start), which the engine executes at boot and
+// which therefore overrides whatever this initializer says. Left at the reference
+// value 1 on purpose.
+int				g_keypress_on_start	= 1;
 extern	BOOL	g_advanced_crosshair;
 
 extern	BOOL	g_b_COD_PickUpMode;
