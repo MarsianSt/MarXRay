@@ -1,0 +1,117 @@
+$input v_texcoord0
+
+#include <bgfx_shader.sh>
+#include <gbuf_pack.h>
+
+SAMPLER2D(s_diffuse, 0);
+SAMPLER2D(s_position, 1);
+SAMPLER2D(s_gbuf, 2);
+SAMPLER2D(s_smap, 5);
+
+uniform vec4 u_sunDir;
+uniform vec4 u_sunColor;
+uniform vec4 u_sunSpec;
+uniform mat4 u_shadowMat;
+uniform vec4 u_shadowParams;
+
+const vec3 LUMINANCE = vec3(0.2125, 0.7154, 0.0721);
+
+float SRGBToLinearF(float x) { return pow(max(0.0, x), 2.2); }
+vec3 SRGBToLinearC(vec3 x) { return vec3(SRGBToLinearF(x.r), SRGBToLinearF(x.g), SRGBToLinearF(x.b)); }
+
+vec3 compute_lighting_lmodel(vec3 N, vec3 V, vec3 L, vec4 alb_gloss, float mat_id, float lightW)
+{
+    vec3 albedo = SRGBToLinearC(alb_gloss.rgb);
+    float spec = SRGBToLinearF(alb_gloss.a * lightW);
+
+    vec3 H = normalize(L + V);
+    float NdotL = saturate(dot(N, L));
+    float NdotH = saturate(dot(N, H));
+    float HdotL = saturate(dot(H, L));
+
+    float metalness = ceil(mat_id - 0.75);
+    float gloss = saturate(mat_id / 0.75);
+    gloss -= 0.5 * metalness;
+    float exponent = ((gloss * 0.5) * 0.8) + 0.6;
+
+    vec3 diffuse = pow(NdotL, exponent) * ((exponent + 1.0) * 0.5);
+
+    float glossiness = exp2(pow(gloss, 1.5) * 14.0);
+    float specular = pow(NdotH, glossiness) * (glossiness + 2.0 / 8.0) * saturate(4.0 * NdotL);
+
+    float f0 = lerp(0.04, 0.75, metalness);
+    specular *= lerp(f0, 1.0, pow(1.0 - HdotL, 5.0));
+
+    specular *= spec;
+
+    vec3 metaltint = mix(vec3(1.0), albedo / max(dot(LUMINANCE, albedo), 0.01), metalness);
+
+    return diffuse * albedo + specular * metaltint;
+}
+
+float4 plight_infinity(float m, float3 pnt, vec3 normal, vec4 c_tex, vec3 light_direction)
+{
+    vec3 N = normalize(normal);
+    vec3 V = -normalize(pnt);
+    vec3 L = -normalize(light_direction);
+
+    vec3 light = compute_lighting_lmodel(N, V, L, c_tex, m, u_sunSpec.x);
+
+    return float4(light, 0.0);
+}
+
+const vec2 POISSON_0 = vec2(0.0617981, 0.07294159);
+const vec2 POISSON_1 = vec2(0.6470215, 0.7474022);
+const vec2 POISSON_2 = vec2(-0.5987766, -0.7512833);
+const vec2 POISSON_3 = vec2(-0.693034, 0.6913887);
+const vec2 POISSON_4 = vec2(0.6987045, -0.6843052);
+const vec2 POISSON_5 = vec2(-0.9402866, 0.04474335);
+const vec2 POISSON_6 = vec2(0.8934509, 0.07369385);
+const vec2 POISSON_7 = vec2(0.1592735, -0.9686295);
+
+float shadow_smap_test(vec2 tc, float ref)
+{
+    return step(ref, texture2D(s_smap, tc).r);
+}
+
+float shadow_smap_pcss(vec3 tc)
+{
+    float fRatio = 4.0 / u_shadowParams.x;
+    float s = 0.0;
+    s += shadow_smap_test(tc.xy + POISSON_0 * fRatio, tc.z);
+    s += shadow_smap_test(tc.xy + POISSON_1 * fRatio, tc.z);
+    s += shadow_smap_test(tc.xy + POISSON_2 * fRatio, tc.z);
+    s += shadow_smap_test(tc.xy + POISSON_3 * fRatio, tc.z);
+    s += shadow_smap_test(tc.xy + POISSON_4 * fRatio, tc.z);
+    s += shadow_smap_test(tc.xy + POISSON_5 * fRatio, tc.z);
+    s += shadow_smap_test(tc.xy + POISSON_6 * fRatio, tc.z);
+    s += shadow_smap_test(tc.xy + POISSON_7 * fRatio, tc.z);
+    return s * 0.125;
+}
+
+void main()
+{
+    vec2 tc = v_texcoord0;
+    vec4 D = texture2D(s_diffuse, tc);
+    vec3 P = texture2D(s_position, tc).xyz;
+    vec4 G = texture2D(s_gbuf, tc);
+
+    vec3 N = gbuf_unpack_normal(G.xy);
+    float mtl = gbuf_unpack_mtl(G.w);
+
+    float4 _P = vec4(P, mtl);
+    float4 _N = vec4(N, 0.0);
+    float4 _C = vec4(D.rgb, D.a);
+
+    float m = mtl;
+
+    vec4 light = plight_infinity(m, _P, _N, _C, u_sunDir.xyz);
+
+    vec4 P4 = vec4(P, 1.0);
+    vec4 PS = mul(u_shadowMat, P4);
+
+    vec3 shadowTc = PS.xyz / PS.w;
+    float s = (u_shadowParams.y > 0.5) ? shadow_smap_pcss(shadowTc) : 1.0;
+
+    gl_FragColor = vec4(u_sunColor.rgb * light.rgb * s, u_sunColor.w * light.w * s);
+}
