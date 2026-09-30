@@ -218,11 +218,18 @@ namespace
     bgfx_texture_handle_t s_lum64 = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_lum8 = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_lum1[2] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
-    bgfx_program_handle_t s_lumProgram = BGFX_INVALID_HANDLE;
+    // Three programs, one per element of CBlender_luminance
+    // (archive_sourse/Layers/xrRenderPC_R4/blender_luminance.cpp:15-38):
+    //   0  stub_notransform_build  x bloom_luminance_1   rt_Bloom_1 => rt_LUM_64
+    //   1  stub_notransform_filter x bloom_luminance_2   rt_LUM_64  => rt_LUM_8
+    //   2  stub_notransform_filter x bloom_luminance_3   rt_LUM_8   => rt_LUM_pool
+    bgfx_program_handle_t s_lumProgram1 = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_lumProgram2 = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_lumProgram3 = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_lumImage = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_lumPrev = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_lumMiddleGray = BGFX_INVALID_HANDLE;
-    bgfx_uniform_handle_t s_lumParams = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_lumTexel = BGFX_INVALID_HANDLE;
     bgfx_vertex_layout_t s_lumLayout = {};
     bool s_lumLayoutReady = false;
     bool s_lumTonemapIndex = false;
@@ -424,21 +431,27 @@ namespace
 
     void DestroyLuminancePrograms()
     {
-        if (bgfxIsValid(s_lumProgram))
-            bgfx_destroy_program(s_lumProgram);
+        if (bgfxIsValid(s_lumProgram1))
+            bgfx_destroy_program(s_lumProgram1);
+        if (bgfxIsValid(s_lumProgram2))
+            bgfx_destroy_program(s_lumProgram2);
+        if (bgfxIsValid(s_lumProgram3))
+            bgfx_destroy_program(s_lumProgram3);
         if (bgfxIsValid(s_lumImage))
             bgfx_destroy_uniform(s_lumImage);
         if (bgfxIsValid(s_lumPrev))
             bgfx_destroy_uniform(s_lumPrev);
         if (bgfxIsValid(s_lumMiddleGray))
             bgfx_destroy_uniform(s_lumMiddleGray);
-        if (bgfxIsValid(s_lumParams))
-            bgfx_destroy_uniform(s_lumParams);
-        s_lumProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_lumTexel))
+            bgfx_destroy_uniform(s_lumTexel);
+        s_lumProgram1 = BGFX_INVALID_HANDLE;
+        s_lumProgram2 = BGFX_INVALID_HANDLE;
+        s_lumProgram3 = BGFX_INVALID_HANDLE;
         s_lumImage = BGFX_INVALID_HANDLE;
         s_lumPrev = BGFX_INVALID_HANDLE;
         s_lumMiddleGray = BGFX_INVALID_HANDLE;
-        s_lumParams = BGFX_INVALID_HANDLE;
+        s_lumTexel = BGFX_INVALID_HANDLE;
         s_lumLayoutReady = false;
     }
 
@@ -1944,12 +1957,19 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
 
     bool EnsureLuminancePrograms()
     {
-        if (bgfxIsValid(s_lumProgram) && bgfxIsValid(s_lumImage) && bgfxIsValid(s_lumPrev) &&
-            bgfxIsValid(s_lumMiddleGray) && bgfxIsValid(s_lumParams))
+        if (bgfxIsValid(s_lumProgram1) && bgfxIsValid(s_lumProgram2) && bgfxIsValid(s_lumProgram3) &&
+            bgfxIsValid(s_lumImage) && bgfxIsValid(s_lumPrev) &&
+            bgfxIsValid(s_lumMiddleGray) && bgfxIsValid(s_lumTexel))
             return EnsureLuminanceLayout();
         EnsureLuminanceLayout();
-        s_lumProgram = BuildProgram("luminance_vs.sc", "luminance_ps.sc");
-        if (!bgfxIsValid(s_lumProgram))
+        // blender_luminance.cpp:16/:23/:30 - three elements, each a separate
+        // shader:begin pair. The port keeps one program per element instead of
+        // selecting the pass from a uniform, which is what the reference does by
+        // having three shaders in the first place.
+        s_lumProgram1 = BuildProgram("stub_notransform_build_vs.sc", "bloom_luminance_1_ps.sc");
+        s_lumProgram2 = BuildProgram("stub_notransform_filter_vs.sc", "bloom_luminance_2_ps.sc");
+        s_lumProgram3 = BuildProgram("stub_notransform_filter_vs.sc", "bloom_luminance_3_ps.sc");
+        if (!bgfxIsValid(s_lumProgram1) || !bgfxIsValid(s_lumProgram2) || !bgfxIsValid(s_lumProgram3))
         {
             LogError("[BGFX] Luminance program build failed");
             DestroyLuminancePrograms();
@@ -1958,15 +1978,16 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         s_lumImage = bgfx_create_uniform("s_image", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         s_lumPrev = bgfx_create_uniform("s_prev", BGFX_UNIFORM_TYPE_SAMPLER, 1);
         s_lumMiddleGray = bgfx_create_uniform("u_middleGray", BGFX_UNIFORM_TYPE_VEC4, 1);
-        s_lumParams = bgfx_create_uniform("u_luminanceParams", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_lumTexel = bgfx_create_uniform("u_texel", BGFX_UNIFORM_TYPE_VEC4, 1);
         if (!bgfxIsValid(s_lumImage) || !bgfxIsValid(s_lumPrev) || !bgfxIsValid(s_lumMiddleGray) ||
-            !bgfxIsValid(s_lumParams))
+            !bgfxIsValid(s_lumTexel))
         {
             LogError("[BGFX] Luminance uniforms create failed");
             DestroyLuminancePrograms();
             return false;
         }
-        LogInfo("[BGFX] Luminance program created: %u", s_lumProgram.idx);
+        LogInfo("[BGFX] Luminance programs created: %u/%u/%u", s_lumProgram1.idx, s_lumProgram2.idx,
+            s_lumProgram3.idx);
         return true;
     }
 
@@ -2243,9 +2264,9 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
     }
 
     bool SubmitLuminancePass(bgfx_view_id_t _view, bgfx_frame_buffer_handle_t _fb,
-        uint16_t _width, uint16_t _height, float _pass, bgfx_texture_handle_t _source,
-        bgfx_texture_handle_t _previous, float _sourceWidth, float _sourceHeight,
-        const float _middleGray[4])
+        uint16_t _width, uint16_t _height, bgfx_program_handle_t _program,
+        bgfx_texture_handle_t _source, bgfx_texture_handle_t _previous,
+        float _sourceWidth, float _sourceHeight, const float _middleGray[4])
     {
         bgfx_set_view_frame_buffer(_view, _fb);
         bgfx_set_view_rect(_view, 0, 0, _width, _height);
@@ -2270,14 +2291,17 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         };
         std::memcpy(tvb.data, vertices, sizeof(vertices));
 
-        const float params[4] = { _pass, _sourceWidth, _sourceHeight, 0.0f };
+        // The reference hands each element its kernel corners in the vertex buffer
+        // (r4_rendertarget_phase_luminance.cpp:39-44 / :70-75 / :111-117); the port's
+        // screen-space triangle carries one uv, so u_texel of the SOURCE replaces them.
+        const float texel[4] = { 1.0f / _sourceWidth, 1.0f / _sourceHeight, 0.0f, 0.0f };
         bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
         bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
         bgfx_set_texture(0, s_lumImage, _source, 0);
         bgfx_set_texture(1, s_lumPrev, _previous, 0);
-        bgfx_set_uniform(s_lumParams, params, 1);
+        bgfx_set_uniform(s_lumTexel, texel, 1);
         bgfx_set_uniform(s_lumMiddleGray, _middleGray, 1);
-        bgfx_submit(_view, s_lumProgram, 0, BGFX_DISCARD_ALL);
+        bgfx_submit(_view, _program, 0, BGFX_DISCARD_ALL);
         return true;
     }
 
@@ -3868,11 +3892,20 @@ namespace bgfxHDR
         // domain, which bloom_luminance_1.ps:9 undoes with the def_hdr factor. This is
         // phase_bloom:131, i.e. after the bright pass and before the two gaussian
         // passes that overwrite rt_Bloom_1, so the chain has to run between them.
-        if (!SubmitLuminancePass(kLuminance64View, s_lum64Fb, 64, 64, 0.0f,
+        // Three elements of CBlender_luminance (blender_luminance.cpp:15-38), each
+        // its own reference program, run in the order phase_luminance does it
+        // (r4_rendertarget_phase_luminance.cpp:19-143):
+        //   0  rt_Bloom_1 256x256 => rt_LUM_64   bloom_luminance_1, "first 8 bilinear
+        //      samples (8x4 = 32 pixels)" (:32-60)
+        //   1  rt_LUM_64  64x64   => rt_LUM_8    bloom_luminance_2, "step (B)",
+        //      4x4 bilinear over 8x8p (:62-91)
+        //   2  rt_LUM_8   8x8     => rt_LUM_pool 1x1, "with exp", the only pass that
+        //      mixes in the previous frame's result (:93-147)
+        if (!SubmitLuminancePass(kLuminance64View, s_lum64Fb, 64, 64, s_lumProgram1,
             s_bloom1, s_lum1[previous], float(kBloomSize), float(kBloomSize), middleGray) ||
-            !SubmitLuminancePass(kLuminance8View, s_lum8Fb, 8, 8, 1.0f,
+            !SubmitLuminancePass(kLuminance8View, s_lum8Fb, 8, 8, s_lumProgram2,
             s_lum64, s_lum1[previous], 64.0f, 64.0f, middleGray) ||
-            !SubmitLuminancePass(kLuminance1View, s_lum1Fb[current], 1, 1, 2.0f,
+            !SubmitLuminancePass(kLuminance1View, s_lum1Fb[current], 1, 1, s_lumProgram3,
             s_lum8, s_lum1[previous], 8.0f, 8.0f, middleGray))
         {
             static bool s_luminanceLogged = false;

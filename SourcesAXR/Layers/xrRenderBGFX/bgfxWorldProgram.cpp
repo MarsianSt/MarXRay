@@ -80,7 +80,7 @@ bgfx_program_handle_t bgfxWorldDecalProgramGet()
     if (s_valid(s_worldDecalProgram))
         return s_worldDecalProgram;
 
-    ShaderBlob vs = CompileStage("world_decal_vs.sc", 'v');
+    ShaderBlob vs = CompileStage("deffer_model_flat_d_vs.sc", 'v');
     ShaderBlob ps = CompileStage("deffer_base_flat_ps.sc", 'f');
     s_worldDecalProgram = BuildProgram(vs, ps);
     if (s_valid(s_worldDecalProgram))
