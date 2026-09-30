@@ -602,18 +602,27 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kForwardView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kForwardView);
 
-    // Screen-space sunshafts (AXR CRenderTarget::phase_sunshafts). The view
-    // always exists in the order so the pass order stays stable;
-    // bgfxHDR::SunshaftsPass rebinds it to the ping-pong / output targets and
+    // Screen-space sunshafts (AXR CRenderTarget::phase_sunshafts). The views
+    // always exist in the order so the pass order stays stable;
+    // bgfxHDR::SunshaftsPass rebinds them to the ping-pong / output targets and
     // submits only under the reference gate (no menu PP, ps_r_sun_shafts > 0,
-    // screen-space or combine mode), otherwise an empty view draws nothing. It
-    // sits after the forward view and before the SMAA edge view, matching
-    // r4_rendertarget_phase_combine.cpp:448-452.
-    bgfx_set_view_frame_buffer(bgfxHDR::kSunshaftsView, BGFX_INVALID_HANDLE);
-    bgfx_set_view_rect(bgfxHDR::kSunshaftsView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
-    bgfx_set_view_clear(bgfxHDR::kSunshaftsView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
-    bgfx_set_view_mode(bgfxHDR::kSunshaftsView, BGFX_VIEW_MODE_SEQUENTIAL);
-    bgfx_touch(bgfxHDR::kSunshaftsView);
+    // screen-space or combine mode), otherwise empty views draw nothing. They
+    // sit after the forward view and before the SMAA edge view, matching
+    // r4_rendertarget_phase_combine.cpp:448-452. One view per target, because
+    // the reference rebinds per draw and bgfx binds per view.
+    const bgfx_view_id_t sunshaftsViews[] =
+    {
+        bgfxHDR::kSunshaftsView, bgfxHDR::kSunshaftsBlurAView,
+        bgfxHDR::kSunshaftsBlurBView, bgfxHDR::kSunshaftsFinalView,
+    };
+    for (const bgfx_view_id_t view : sunshaftsViews)
+    {
+        bgfx_set_view_frame_buffer(view, BGFX_INVALID_HANDLE);
+        bgfx_set_view_rect(view, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+        bgfx_set_view_clear(view, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(view, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_touch(view);
+    }
 
     // Volumetric combine placeholder (AXR r4_rendertarget_phase_combine.cpp:390-393).
     // In the order only so every id in [0, count) appears exactly once; draws nothing.
@@ -728,6 +737,11 @@ void bgfxRenderDeviceRender::Begin()
     //     and high targets it therefore has to stay a G-buffer writer, and its id
     //     8 slot becomes correct as soon as that move lands. TODO: move the submit
     //     to the low/high targets, then restore the ascending order.
+    //   * the four sunshafts views are one slot each even though the reference
+    //     has a single pass: it rebinds the render target between the five draws
+    //     (r4_rendertarget_phase_ss_sunshafts.cpp:37, :59, :84, :109, :136), and
+    //     bgfx binds per view, copied once per frame (bgfx.cpp:2951). They keep
+    //     the reference draw order here.
     const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSpotSmapView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
         bgfxHDR::kWallmarkView, bgfxHDR::kSkyView,
         bgfxHDR::kSsaoView, bgfxHDR::kResolveView,
@@ -736,7 +750,9 @@ void bgfxRenderDeviceRender::Begin()
         bgfxHDR::kBloomBlurHView, bgfxHDR::kBloomBlurVView,
         bgfxHDR::kDistortView,
         bgfxHDR::kCombineView, bgfxHDR::kRainView, bgfxHDR::kForwardView,
-        bgfxHDR::kSunshaftsView, bgfxHDR::kReservedVolumetricView,
+        bgfxHDR::kSunshaftsView, bgfxHDR::kSunshaftsBlurAView, bgfxHDR::kSunshaftsBlurBView,
+        bgfxHDR::kSunshaftsFinalView,
+        bgfxHDR::kReservedVolumetricView,
         bgfxHDR::kReservedDofView, bgfxHDR::kRainDropsView,
         bgfxHDR::kSmaaEdgeView, bgfxHDR::kSmaaBlendView,
         bgfxHDR::kSmaaResolveView, bgfxHDR::kPpView, bgfxHDR::kGbufDebugView,

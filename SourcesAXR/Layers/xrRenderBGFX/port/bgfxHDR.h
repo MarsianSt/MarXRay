@@ -215,7 +215,21 @@ namespace bgfxHDR
     // The reference slot is after the forward pass and before the SMAA edge
     // pass, which is where order[] puts it - the third deliberate exception to
     // the ascending-id order (after the shadow and sky ones above).
+    //
+    // The reference switches the render target between every one of the five
+    // passes (r4_rendertarget_phase_ss_sunshafts.cpp:37, :59, :84, :109, :136 -
+    // u_setrt right before each RCache.Render()), which is per-DRAW semantics.
+    // bgfx binds the framebuffer per VIEW instead and copies the view to the
+    // render thread once per frame (bgfx.cpp:2951, View::m_fbh at bgfx_p.h:3038),
+    // so five draws sharing one view all end up on the LAST target. Sunshafts
+    // therefore need one view per target; the ping-pong blur reuses two of them.
+    // 32 writes rt_sunshafts_1 (blurs 1 and 3), 33 writes rt_sunshafts_0
+    // (blur 2), 34 is the blend into rt_Generic. All three sit in order[]
+    // directly after kSunshaftsView, which keeps the reference pass order.
     const bgfx_view_id_t kSunshaftsView = 27;
+    const bgfx_view_id_t kSunshaftsBlurAView = 32;
+    const bgfx_view_id_t kSunshaftsBlurBView = 33;
+    const bgfx_view_id_t kSunshaftsFinalView = 34;
     // Reserved view ids for passes the port has not built yet (volumetric
     // combine at r4_rendertarget_phase_combine.cpp:390-393, DOF/phase_pp).
     // kReservedVolumetricView IS in order[] next to kSunshaftsView because the

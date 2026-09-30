@@ -3975,9 +3975,6 @@ namespace bgfxHDR
     bool SunshaftsPass()
     {
         s_sunshaftsRan = false;
-        // TEMP-BISECT: disabled until the black-world report is root-caused.
-        // The SMAA edge pass falls back to the plain combine output below.
-        return false;
         if (!IsReady())
             return false;
         // Gate 1:1 with r4_rendertarget_phase_combine.cpp:448-452:
@@ -4095,12 +4092,16 @@ namespace bgfxHDR
         const float sizes[3] = { 1.0f, 0.7f, 0.3f };
         bgfx_frame_buffer_handle_t blurDst[3] = { s_sunshafts1Fb, s_sunshafts0Fb, s_sunshafts1Fb };
         bgfx_texture_handle_t blurSrc[3] = { s_sunshafts0, s_sunshafts1, s_sunshafts0 };
+        // Blurs 1 and 3 share a target, so they share a view; blur 2 needs its
+        // own. bgfx keeps one framebuffer per view (bgfx_p.h:3038), so a single
+        // view for all three would send every one of them to the last target.
+        const bgfx_view_id_t blurView[3] = { kSunshaftsBlurAView, kSunshaftsBlurBView, kSunshaftsBlurAView };
         for (u32 i = 0; i < 3; ++i)
         {
             const float params[4] = { paramsX, paramsY, sizes[i], paramsW };
             bgfx_set_uniform(s_sunshaftsParams, params, 1);
             bgfx_set_texture(0, s_sunshaftsShafts, blurSrc[i], 0);
-            if (!SubmitSunshafts(kSunshaftsView, blurDst[i], s_sunshaftsBlurProgram, width, height, writeState))
+            if (!SubmitSunshafts(blurView[i], blurDst[i], s_sunshaftsBlurProgram, width, height, writeState))
                 return false;
         }
 
@@ -4116,7 +4117,7 @@ namespace bgfxHDR
         bgfx_set_texture(3, s_sunshaftsJitterU0, s_sunshaftsJitterTex0, pointFlags);
         bgfx_set_texture(4, s_sunshaftsJitterU1, s_sunshaftsJitterTex1, pointFlags);
         bgfx_set_texture(5, s_sunshaftsNoiseU, s_sunshaftsNoiseTex, 0);
-        if (!SubmitSunshafts(kSunshaftsView, s_sunshaftsOutFb, s_sunshaftsFinalProgram, width, height, writeState))
+        if (!SubmitSunshafts(kSunshaftsFinalView, s_sunshaftsOutFb, s_sunshaftsFinalProgram, width, height, writeState))
             return false;
 
         s_sunshaftsRan = true;
