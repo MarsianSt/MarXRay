@@ -3978,18 +3978,6 @@ namespace bgfxHDR
     bool SunshaftsPass()
     {
         s_sunshaftsRan = false;
-        // TEMP-DIAG gate-hunt: log every gate conjunct once per session.
-        {
-            static bool s_gateLogged = false;
-            if (!s_gateLogged)
-            {
-                s_gateLogged = true;
-                const bool menuPP0 = g_pGamePersistent ? g_pGamePersistent->OnRenderPPUI_query() : false;
-                LogInfo("[BGFX] Sunshafts gate: ready=%d menuPP=%d shafts=%u mode=%u wh=%ux%u",
-                    IsReady() ? 1 : 0, menuPP0 ? 1 : 0, ps_r_sun_shafts, ps_sunshafts_mode,
-                    (uint16_t)Device.dwWidth, (uint16_t)Device.dwHeight);
-            }
-        }
         if (!IsReady())
             return false;
         // Gate 1:1 with r4_rendertarget_phase_combine.cpp:448-452:
@@ -4077,14 +4065,6 @@ namespace bgfxHDR
         // SUN_SHAFTS_QUALITY, r4.cpp:1352-1359: the ps_r_sun_shafts value, defined
         // only under advancedpp - the same gate the pass itself runs under.
         const float quality[4] = { float(ps_r_sun_shafts), 0.0f, 0.0f, 0.0f };
-        // TEMP-DIAG NaN-hunt: log the final-formula scalars once per session.
-        static bool s_sunshaftsScalarsLogged = false;
-        if (!s_sunshaftsScalarsLogged)
-        {
-            s_sunshaftsScalarsLogged = true;
-            LogInfo("[BGFX] Sunshafts scalars: intensity=%f sunColor=(%f,%f,%f)",
-                paramsX, sunColor[0], sunColor[1], sunColor[2]);
-        }
 
         const uint64_t pointFlags =
             BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT;
