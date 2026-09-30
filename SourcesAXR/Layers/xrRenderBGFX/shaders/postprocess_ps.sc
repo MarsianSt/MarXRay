@@ -5,7 +5,8 @@ $input v_texcoord0, v_texcoord1, v_texcoord2, v_color0, v_color1
 // 1:1 with game_unpacked/shaders/r3/postprocess.ps (s_postprocess E[0],
 // r4_rendertarget_phase_PP.cpp:106-160). s_base0/s_base1 are both rt_Color
 // ($user$albedo, postprocess.s:14-15); s_noise is fx\fx_noise2. I.Tex0/1/2,
-// I.Color and I.Gray arrive interpolated from the TL_2c3uv vertices (see pp_vs).
+// I.Color and I.Gray arrive interpolated from the TL_2c3uv vertices (see
+// postprocess_vs.sc, the port of the r3 stub_notransform_postpr pass).
 SAMPLER2D(s_base0, 0);
 SAMPLER2D(s_base1, 1);
 SAMPLER2D(s_noise, 2);
