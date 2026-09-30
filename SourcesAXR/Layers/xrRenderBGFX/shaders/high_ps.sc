@@ -13,9 +13,27 @@ $input v_texcoord0
 //   high = rgb / def_hdr;                // :32  <- THIS PASS
 //
 // The sky branch of the same encoding is sky2.ps:59-60, o.high = o.low/def_hdr, and
-// the volumetric one is combine_volumetric.ps:33. Nothing else in r3 writes a second
+// the volumetric one is combine_volumetric.ps:87. Nothing else in r3 writes a second
 // SV_Target, and nothing but the bloom bright pass (bloom_build.ps:27-30, fed
 // r2_RT_generic1 by blender_bloom_build.cpp:18) ever reads it back.
+//
+// WHY THIS PASS EXISTS INSTEAD OF LIVING IN THE THREE REFERENCE WRITERS. There is no
+// r2 or r3 file for it - `high` is a target name (r2_RT_generic1,
+// r4_rendertarget.cpp:490), not a shader - so it is not renamed here; a reference
+// name cannot be invented for it. It also cannot be folded into the writers:
+//   sky2_ps.sc and combine_volumetric_ps.sc already emit attachment 1 themselves
+//     (sky2.ps:60 / combine_volumetric.ps:87, i.e. exactly the /def_hdr line below),
+//     so there is nothing left to move;
+//   combine_1.ps:213 is the only reference writer still missing it, and it cannot
+//     take it: in r4 that writer sits in phase_combine BEFORE phase_bloom
+//     (r4_rendertarget_phase_combine.cpp:406 calls phase_bloom), whereas this port
+//     runs the combine AFTER the bloom, because the one-pass combine needs tm_scale
+//     and the bloom texture (bgfxHDR.h:55-57). The high channel's only reader is the
+//     bright pass, which runs earlier still (bgfxHDR.h:111-117, kHighView = 7 before
+//     kBloomBuildView = 9), so combine_1 - at kCombineView = 15 - would write the
+//     target long after it had been consumed.
+// The fog and skyblend block below is the same combine_1.ps:198-204 text
+// combine_1_ps.sc runs, kept 1:1 in both so the low and high channels fog alike.
 //
 // Inputs therefore mirror what combine_1.ps hands to tonemap(): s_hdr is the lit,
 // gamma-corrected accumulator (combine_1.ps:187-188 color = LinearTosRGB(L + hdiffuse),
