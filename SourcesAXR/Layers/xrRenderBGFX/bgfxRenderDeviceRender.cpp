@@ -769,6 +769,12 @@ void bgfxRenderDeviceRender::SetCacheXform(Fmatrix &mView, Fmatrix &mProject)
     // xform to identity and the projection to Device.mProject), so the phase view
     // needs the same transform the scene view has.
     bgfx_set_view_transform(bgfxHDR::kWallmarkView, mView.m, mProject.m);
+    // The sky needs the same transform as the scene. RenderSky submits the half box
+    // through u_modelViewProj (bgfxEnvironmentRender.cpp), so a view left without a
+    // transform keeps bgfx's default projection, which flattens the box into a
+    // degenerate screen-filling triangle: the cube then gets sampled at one constant
+    // direction and the sky comes out as a flat gradient instead of the skybox.
+    bgfx_set_view_transform(bgfxHDR::kSkyView, mView.m, mProject.m);
 }
 
 void bgfxRenderDeviceRender::OnAssetsChanged()
