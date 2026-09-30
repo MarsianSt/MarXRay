@@ -747,9 +747,9 @@ namespace
             bgfxIsValid(s_sunshaftsQuality))
             return EnsureSunshaftsLayout();
         EnsureSunshaftsLayout();
-        s_sunshaftsMaskProgram = BuildProgram("sunshafts_vs.sc", "ogse_sunshafts_mask_ps.sc");
-        s_sunshaftsBlurProgram = BuildProgram("sunshafts_vs.sc", "ogse_sunshafts_blur_ps.sc");
-        s_sunshaftsFinalProgram = BuildProgram("sunshafts_vs.sc", "ogse_sunshafts_final_ps.sc");
+s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunshafts_mask_ps.sc");
+        s_sunshaftsBlurProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunshafts_blur_ps.sc");
+        s_sunshaftsFinalProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunshafts_final_ps.sc");
         if (!bgfxIsValid(s_sunshaftsMaskProgram) || !bgfxIsValid(s_sunshaftsBlurProgram) ||
             !bgfxIsValid(s_sunshaftsFinalProgram))
         {

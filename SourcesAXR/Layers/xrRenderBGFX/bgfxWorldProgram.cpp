@@ -130,6 +130,13 @@ bgfx_program_handle_t bgfxWorldDistortProgramGet()
 
 // Skinned models (vertHW_1W..4W, SkeletonX._Load_hw) index their bones through
 // u_bones (3 rows per bone, see SkeletonX::_Render matrix packing).
+// The four files are the SKIN_1..SKIN_4 specializations of the single reference
+// game_unpacked/shaders/r3/deffer_model_flat.vs: its body is _main() plus five
+// #ifdef blocks (:43-61) picking skinning_1..skinning_4 (skin.h), one per bone
+// weight, all feeding the same eye-space position / normal / hemi cube. AXR
+// compiles that one source once per define; bgfxShaderCompileFile takes no
+// defines, so the port keeps one .sc per weight and names them after the
+// reference plus the define that selects them.
 bgfx_program_handle_t bgfxSkinProgramGet(uint32_t mode)
 {
     if (mode > 3)
@@ -137,7 +144,8 @@ bgfx_program_handle_t bgfxSkinProgramGet(uint32_t mode)
     if (s_valid(s_skinProgram[mode]))
         return s_skinProgram[mode];
 
-    static const char* vsNames[4] = { "skin1w_vs.sc", "skin2w_vs.sc", "skin3w_vs.sc", "skin4w_vs.sc" };
+    static const char* vsNames[4] = { "deffer_model_flat_1w_vs.sc", "deffer_model_flat_2w_vs.sc",
+                                      "deffer_model_flat_3w_vs.sc", "deffer_model_flat_4w_vs.sc" };
     ShaderBlob vs = CompileStage(vsNames[mode], 'v');
     ShaderBlob ps = CompileStage("skin_ps.sc", 'f');
     s_skinProgram[mode] = BuildProgram(vs, ps);
