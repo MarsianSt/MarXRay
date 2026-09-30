@@ -74,8 +74,8 @@ namespace
 		}
 
 		std::vector<u8> vsBlob, psBlob;
-		if (!bgfxShaderCompileFile("wallmark_vs.sc", 'v', vsBlob) ||
-		    !bgfxShaderCompileFile("wallmark_ps.sc", 'f', psBlob))
+		if (!bgfxShaderCompileFile("wmark_vs.sc", 'v', vsBlob) ||
+		    !bgfxShaderCompileFile("simple_ps.sc", 'f', psBlob))
 		{
 			LogError("[BGFX] Wallmark program build failed");
 			return false;

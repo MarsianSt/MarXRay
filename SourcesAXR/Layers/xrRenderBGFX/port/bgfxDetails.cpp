@@ -464,8 +464,8 @@ namespace
 		}
 
 		std::vector<u8> vsBlob, psBlob;
-		if (!bgfxShaderCompileFile("grass_vs.sc", 'v', vsBlob) ||
-		    !bgfxShaderCompileFile("grass_ps.sc", 'f', psBlob))
+		if (!bgfxShaderCompileFile("deffer_grass_vs.sc", 'v', vsBlob) ||
+		    !bgfxShaderCompileFile("deffer_grass_ps.sc", 'f', psBlob))
 		{
 			LogError("[BGFX] Grass program build failed");
 			return false;
