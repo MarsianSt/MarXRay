@@ -52,6 +52,50 @@ namespace
     bool XrCbCacheRead(void*, uint64_t, void*, uint32_t) { return false; }
     void XrCbCacheWrite(void*, uint64_t, const void*, uint32_t) {}
 
+    // PNG writer for the screenshot callback below. bgfx hands over a raw BGRA
+    // frame, and this layer used to dump it as an uncompressed TGA; PNG is the
+    // format the tooling reads. There is no zlib/libpng in the tree, so the
+    // zlib stream is emitted as stored (uncompressed) deflate blocks - valid
+    // input for any PNG reader, just larger than a real deflate would give.
+    u32 XrCrc32(const u8* _data, u32 _size, u32 _crc)
+    {
+        static u32 s_table[256];
+        static bool s_tableReady = false;
+        if (!s_tableReady)
+        {
+            for (u32 n = 0; n < 256; ++n)
+            {
+                u32 c = n;
+                for (u32 k = 0; k < 8; ++k)
+                    c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                s_table[n] = c;
+            }
+            s_tableReady = true;
+        }
+        for (u32 i = 0; i < _size; ++i)
+            _crc = s_table[(_crc ^ _data[i]) & 0xFF] ^ (_crc >> 8);
+        return _crc;
+    }
+
+    void XrPutBE32(xr_vector<u8>& _out, u32 _v)
+    {
+        _out.push_back((u8)(_v >> 24));
+        _out.push_back((u8)(_v >> 16));
+        _out.push_back((u8)(_v >> 8));
+        _out.push_back((u8)_v);
+    }
+
+    void XrPutChunk(xr_vector<u8>& _out, const char* _type, const u8* _data, u32 _size)
+    {
+        XrPutBE32(_out, _size);
+        const u32 crcStart = (u32)_out.size();
+        for (u32 i = 0; i < 4; ++i)
+            _out.push_back((u8)_type[i]);
+        for (u32 i = 0; i < _size; ++i)
+            _out.push_back(_data[i]);
+        XrPutBE32(_out, XrCrc32(&_out[crcStart], _size + 4, 0xFFFFFFFFu) ^ 0xFFFFFFFFu);
+    }
+
     void XrCbScreenShot(void*, const char* filePath, uint32_t width, uint32_t height, uint32_t pitch, int, const void* data, uint32_t size, bool yflip)
     {
         LogInfo("[BGFX] Screenshot cb '%s': %ux%u pitch=%u size=%u yflip=%d",
@@ -59,30 +103,84 @@ namespace
         if (!filePath || !data || width == 0 || height == 0)
             return;
 
-        IWriter* fs = FS.w_open("$screenshots$", filePath);
+        // The file name gets the extension here: the request passes a bare base
+        // name (bgfxRenderInterface.h Screenshot), and everything lands in
+        // $screenshots$.
+        char name[128] = {};
+        strncpy_s(name, filePath, _TRUNCATE);
+        char* dot = strrchr(name, '.');
+        if (dot)
+            *dot = 0;
+        xr_strcat(name, ".png");
+
+        // Raw scanlines, PNG order: RGBA top-down. The callback frame is BGRA, and
+        // yflip means row 0 is the BOTTOM of the image (that is why the old TGA
+        // header set a bottom-left origin in exactly that case).
+        xr_vector<u8> raw;
+        raw.reserve((size_t)width * height * 4 + height);
+        for (u32 y = 0; y < height; ++y)
+        {
+            const u32 srcRow = yflip ? (height - 1 - y) : y;
+            const u8* src = (const u8*)data + (size_t)srcRow * pitch;
+            raw.push_back(0);    // filter type 0 (None)
+            for (u32 x = 0; x < width; ++x)
+            {
+                raw.push_back(src[x * 4 + 2]);
+                raw.push_back(src[x * 4 + 1]);
+                raw.push_back(src[x * 4 + 0]);
+                raw.push_back(src[x * 4 + 3]);
+            }
+        }
+
+        xr_vector<u8> idat;
+        idat.push_back(0x78);
+        idat.push_back(0x01);
+        u32 offset = 0;
+        while (offset < raw.size())
+        {
+            const u32 chunk = ((u32)raw.size() - offset) > 65535 ? 65535 : (u32)raw.size() - offset;
+            const bool last = (offset + chunk) >= raw.size();
+            idat.push_back(last ? 1 : 0);
+            idat.push_back((u8)(chunk & 0xFF));
+            idat.push_back((u8)(chunk >> 8));
+            idat.push_back((u8)(~chunk & 0xFF));
+            idat.push_back((u8)((~chunk >> 8) & 0xFF));
+            for (u32 i = 0; i < chunk; ++i)
+                idat.push_back(raw[offset + i]);
+            offset += chunk;
+        }
+        u32 a = 1, b = 0;
+        for (u32 i = 0; i < raw.size(); ++i)
+        {
+            a = (a + raw[i]) % 65521;
+            b = (b + a) % 65521;
+        }
+        XrPutBE32(idat, (b << 16) | a);
+
+        xr_vector<u8> png;
+        static const u8 k_signature[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+        for (u32 i = 0; i < 8; ++i)
+            png.push_back(k_signature[i]);
+        u8 ihdr[13] = {};
+        ihdr[0] = (u8)(width >> 24); ihdr[1] = (u8)(width >> 16);
+        ihdr[2] = (u8)(width >> 8);  ihdr[3] = (u8)width;
+        ihdr[4] = (u8)(height >> 24); ihdr[5] = (u8)(height >> 16);
+        ihdr[6] = (u8)(height >> 8);  ihdr[7] = (u8)height;
+        ihdr[8] = 8;    // bit depth
+        ihdr[9] = 6;    // colour type RGBA
+        XrPutChunk(png, "IHDR", ihdr, sizeof(ihdr));
+        XrPutChunk(png, "IDAT", idat.data(), (u32)idat.size());
+        XrPutChunk(png, "IEND", nullptr, 0);
+
+        IWriter* fs = FS.w_open("$screenshots$", name);
         if (!fs)
+        {
+            LogError("[BGFX] Screenshot: cannot open $screenshots$/%s", name);
             return;
-
-        // TGA: uncompressed 32-bit BGRA
-        u8 hdr[18];
-        memset(hdr, 0, sizeof(hdr));
-        hdr[2]  = 2;
-        hdr[12] = (u8)(width & 0xFF);
-        hdr[13] = (u8)((width >> 8) & 0xFF);
-        hdr[14] = (u8)(height & 0xFF);
-        hdr[15] = (u8)((height >> 8) & 0xFF);
-        hdr[16] = 32;
-        hdr[17] = yflip ? 0x00 : 0x20; // bottom-up origin when yflip
-        fs->w(hdr, 18);
-
-        if (pitch == width * 4)
-            fs->w(data, width * height * 4);
-        else
-            for (u32 y = 0; y < height; y++)
-                fs->w((const u8*)data + y * pitch, width * 4);
-
+        }
+        fs->w(png.data(), (u32)png.size());
         FS.w_close(fs);
-        LogInfo("[BGFX] Screenshot saved: $screenshots$\\%s", filePath);
+        LogInfo("[BGFX] Screenshot saved: $screenshots$\\%s (%u bytes)", name, (u32)png.size());
     }
     void XrCbCaptureBegin(void*, uint32_t, uint32_t, uint32_t, int, bool) {}
     void XrCbCaptureEnd(void*) {}

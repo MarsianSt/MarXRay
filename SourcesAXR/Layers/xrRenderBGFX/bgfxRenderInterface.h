@@ -324,6 +324,24 @@ public:
             return;
         }
         // R2 combine: sky/clouds are the background, submitted before the world.
+        // TEMP-PORT: one automatic frame grab 3 s into the level, so an
+        // unattended run leaves something to look at. Delete with the rest of
+        // the temporary porting scaffolding.
+        {
+            static float s_sshotT = 0.f;
+            static u32 s_sshotN = 0;
+            static bool s_sshotDone = false;
+            s_sshotT += Device.fTimeDelta;
+            ++s_sshotN;
+            // Both gates matter: 3 s of game time can elapse inside the load
+            // screen (where dt keeps ticking but there is no 3D yet), and the
+            // frame count keeps the grab out of the pre-cache as well.
+            if (!s_sshotDone && s_sshotT >= 3.f && s_sshotN >= 600)
+            {
+                s_sshotDone = true;
+                Screenshot(SM_NORMAL, "auto");
+            }
+        }
         bgfxRenderEnvironmentSky();
         bgfxRenderSceneObjects();
         bgfxRenderWorld();
@@ -412,10 +430,20 @@ public:
 
         static u32 s_ssCount = 0;
         char buf[64];
-        xr_sprintf(buf, sizeof(buf), "ssq_%u.tga", ++s_ssCount);
+        // bgfx hands the frame to XrCbScreenShot (bgfxRenderDeviceRender.cpp:55),
+        // which writes the PNG into $screenshots$ - the name is just the file.
+        if (name && name[0])
+        {
+            strncpy_s(buf, name, _TRUNCATE);
+        }
+        else
+        {
+            xr_sprintf(buf, sizeof(buf), "ssq_%u", ++s_ssCount);
+        }
         bgfx_frame_buffer_handle_t fb;
         fb.idx = 0xFFFF; // default framebuffer
-        bgfx_request_screen_shot(fb, buf);    }
+        bgfx_request_screen_shot(fb, buf);
+    }
     virtual void Screenshot(ScreenshotMode mode, CMemoryWriter& memory_writer) override {}
     virtual void ScreenshotAsyncBegin() override {}
     virtual void ScreenshotAsyncEnd(CMemoryWriter& memory_writer) override {}
