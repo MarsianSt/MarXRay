@@ -144,7 +144,13 @@ bgfx_program_handle_t bgfxSkinProgramGet(uint32_t mode)
     if (s_valid(s_skinProgram[mode]))
         return s_skinProgram[mode];
 
-    static const char* vsNames[4] = { "deffer_model_flat_1w_vs.sc", "deffer_model_flat_2w_vs.sc",
+    // Mode 0 is vertHW_1W, i.e. the SKIN_0 specialisation of deffer_model_flat.vs,
+    // which is what deffer_model_flat_vs.sc holds. Modes 1..3 are SKIN_1..SKIN_3
+    // and still carry their own files: they have a different $input (a_texcoord2,
+    // plus a_tangent / a_bitangent on mode 2 and 3) and therefore a different
+    // vertex layout, so they cannot be served by this one until a compile can
+    // select the skinning with a define. See the note above.
+    static const char* vsNames[4] = { "deffer_model_flat_vs.sc", "deffer_model_flat_2w_vs.sc",
                                       "deffer_model_flat_3w_vs.sc", "deffer_model_flat_4w_vs.sc" };
     ShaderBlob vs = CompileStage(vsNames[mode], 'v');
     ShaderBlob ps = CompileStage("skin_ps.sc", 'f');
