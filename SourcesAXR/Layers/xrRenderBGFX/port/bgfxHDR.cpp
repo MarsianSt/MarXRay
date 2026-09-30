@@ -3975,6 +3975,13 @@ namespace bgfxHDR
     bool SunshaftsPass()
     {
         s_sunshaftsRan = false;
+        // TEMP-BISECT: the framebuffer/view split below is correct, but the pass still
+        // blacks the world. intensity is exactly 0 in this weather, so the reference
+        // formula (ogse_sunshafts_final.ps:76) must return `img` untouched - the frame
+        // only goes black if one of the multiplied factors is non-finite, and
+        // 0 * Inf = NaN. The mask chain (sunshafts_mask_ps.sc -> sunshafts_blur_ps.sc)
+        // is the suspect, not this shader. Disabled until that is root-caused.
+        return false;
         if (!IsReady())
             return false;
         // Gate 1:1 with r4_rendertarget_phase_combine.cpp:448-452:
