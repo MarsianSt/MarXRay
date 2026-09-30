@@ -18,6 +18,8 @@ namespace
 		, u32* _outSize
 		, char* _errMsg
 		, u32 _errSize
+		, const char* const* _defines
+		, u32 _numDefines
 		);
 
 	typedef void (__cdecl* PFN_shaderc_free)(void* _data);
@@ -78,7 +80,8 @@ namespace
 	}
 } // namespace
 
-bool bgfxShaderCompileFile(const char* _scFile, char _type, std::vector<std::uint8_t>& _outBlob)
+bool bgfxShaderCompileFile(const char* _scFile, char _type, std::vector<std::uint8_t>& _outBlob
+	, const char* const* _defines, std::uint32_t _numDefines)
 {
 	_outBlob.clear();
 
@@ -131,6 +134,8 @@ bool bgfxShaderCompileFile(const char* _scFile, char _type, std::vector<std::uin
 		, &blobSize
 		, errMsg
 		, sizeof(errMsg)
+		, _defines
+		, _defines ? _numDefines : 0
 		);
 
 	if (rc != 0 || !blob || blobSize == 0)
