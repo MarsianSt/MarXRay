@@ -1,4 +1,4 @@
-﻿$input v_texcoord0, v_texcoord1, v_viewPos, v_viewNormal, v_hemi
+﻿$input v_texcoord0, v_texcoord1, v_viewPos, v_viewNormal, v_hemi, v_tcdbump
 
 #include <bgfx_shader.sh>
 #include <gbuf_pack.h>
@@ -21,6 +21,26 @@ SAMPLER2D(u_texture, 0);
 // stage 1, the next free stage after the diffuse, on the terrain path the mask
 // - the two never share a draw.
 SAMPLER2D(u_lmap, 1);
+// The detail texture of the USE_TDETAIL permutation - the AXR `s_detail` of
+// common_samplers.h:24, sampled at deffer_base_flat.ps:17
+//     D.rgb = 2*D.rgb * s_detail.Sample( smp_base, I.tcdbump ).rgb;
+// Sampler stage 2, the next free stage after the lightmap: it is a THIRD
+// sampler in R4 too (s_base = 0, s_hemi = 1, s_detail = 2, common_samplers.h:
+// 12/:24/:27), and the terrain draw that shares this program never binds it,
+// so stage 2 stays free for it exactly as stage 1 does for the lightmap.
+// The companion vertex stage of that permutation is deffer_base_flat_d_vs.sc,
+// which writes v_tcdbump; without USE_TDETAIL on the pixel side the fetch is
+// still issued unconditionally (implicit derivatives are undefined in
+// non-uniform control flow) and discarded by the mix below.
+SAMPLER2D(u_detail, 2);
+
+// dx = dt_params.x - the R4 global detail_scaler
+// (Blender_Recorder_StandartBinding.cpp:1035 r_Constant("dt_params",
+// detail_scaler)), the same uniform deffer_base_flat_d_vs.sc multiplies the
+// base uv by. 1.0 is the identity, i.e. "no detail texture": D.rgb * 2*1 = D.rgb
+// only if the fetch is 1, and the fallback below takes the else branch instead,
+// so the identity case never relies on the texture being bound white.
+uniform vec4 u_dtParams;
 
 // xmaterial with USE_R2_STATIC_SUN (common.h:17-18) = float(1.0h/4.h). The
 // static and decal classes share it in the reference - `float ms = xmaterial`
@@ -35,6 +55,21 @@ void main()
     vec4 c = texture2D(u_texture, v_texcoord0);
     if (u_alphaCtrl.y > 0.5 && c.a < u_alphaCtrl.x)
         discard;
+    // deffer_base_flat.ps:8-9
+    //   float3 D = tbase( I.tcdh );    // IN: rgb.a
+    // plus deffer_base_flat.ps:15-18, the USE_TDETAIL detail modulation:
+    //   #ifdef USE_TDETAIL
+    //   D.rgb = 2*D.rgb * s_detail.Sample( smp_base, I.tcdbump ).rgb;
+    //   #endif
+    // The reference makes that choice at shader-compile time, this port per draw
+    // through u_dtParams.x - the same substitution the lightmap gets through
+    // u_lmapValid.x above (deffer_base_flat.ps:22-27). Sampled unconditionally
+    // and mixed afterwards, because texture2D takes implicit derivatives and
+    // those only exist in uniform control flow. With nothing bound at stage 2
+    // the fetch is 0, and u_dtParams.x = 1.0 reproduces the no-detail branch
+    // exactly.
+    vec4 det = texture2D(u_detail, v_tcdbump);
+    c.rgb = (u_dtParams.x > 0.5) ? (2.0 * c.rgb * det.rgb) : c.rgb;
     // Forward fog removed: screenspace fog in combine is the single layer
     // (as in Anomaly); keeping both gives 2f-f^2 overfog.
     // gl_FragData[0] instead of gl_FragColor: once the PS declares a second

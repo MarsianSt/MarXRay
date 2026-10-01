@@ -1,4 +1,15 @@
-$input v_texcoord0, v_texcoord1, v_viewPos, v_viewNormal, v_hemi
+// v_tcdbump, v_M1, v_M2, v_M3 and v_RDrops are the five members
+// deffer_terrain_flat_d_vs.sc gained in this port (v2p_bumped::tcdbump/M1/M2/
+// M3/RDrops, common_iostructs.h:302-309 and :305). bgfx refuses a program whose
+// vertex outputs and fragment inputs differ ("Vertex shader output doesn't
+// match fragment shader input"), so the pixel stage has to declare them even
+// though deffer_terrain_mid_flat.ps reads none of them: the detail blend below
+// is the reference's own mid-writer blend (deffer_terrain_mid_flat.ps), which
+// derives its detail uv from tc/dt_params itself rather than from I.tcdbump,
+// and the mid writer is the un-bumped one - I.M1..I.M3 and I.RDrops belong to
+// deffer_impl_flat.ps / deffer_base_hud_flat.ps, the bumped and HUD arms.
+// The bumped terrain pixel stage is deffer_impl_flat_ps.sc (still missing).
+$input v_texcoord0, v_texcoord1, v_viewPos, v_viewNormal, v_hemi, v_tcdbump, v_M1, v_M2, v_M3, v_RDrops
 
 #include <bgfx_shader.sh>
 #include <gbuf_pack.h>

@@ -52,3 +52,48 @@ vec2 v_texcoord2 : TEXCOORD8 = vec2(0.0, 0.0);
 // the only varying in the set that carries one. TEXCOORD9 is the next free
 // semantic after v_texcoord2's TEXCOORD8. Only copy_p_ps.sc declares it.
 vec4 v_texcoordW : TEXCOORD9 = vec4(0.0, 0.0, 0.0, 1.0);
+// AXR r3 v2p_flat::tcdbump (common_iostructs.h:344, the `#ifdef USE_TDETAIL`
+// member of the "Defer flat" struct, TEXCOORD3 there). It is the detail-texture
+// modulator coordinate every USE_TDETAIL writer emits as
+// `O.tcdbump = O.tcdh * dt_params` (deffer_base_flat.vs:33,
+// deffer_model_flat.vs:32, deffer_terrain_flat_d.vs:58,
+// deffer_tree_flat.vs:77, deffer_particle.vs:29 and sload.h:139/:164), and every
+// matching pixel stage reads back at the same coord
+// (deffer_base_flat.ps:17 `s_detail.Sample(smp_base, I.tcdbump).rgb`).
+// `dt_params` is the R4 global detail_scaler (Blender_Recorder_StandartBinding.cpp:
+// 1035 `r_Constant("dt_params", detail_scaler)`), a per-frame xy repeat scale;
+// the port binds it as u_dtParams below. TEXCOORD10 is the next free semantic
+// after v_texcoordW's TEXCOORD9. Only the USE_TDETAIL writers/readers declare
+// it - bgfx refuses a program whose VS outputs and PS inputs differ, so a
+// deffer_*_d pair must declare it on both sides.
+vec2 v_tcdbump : TEXCOORD10 = vec2(0.0, 0.0);
+// AXR r3 v2p_bumped::M1/M2/M3 (common_iostructs.h:302-304, TEXCOORD2/3/4 of
+// the "Bumped surface" struct) - the three ROWS of the tangent-to-eye matrix
+// every bumped terrain writer emits:
+//   O.M1 = xform[0]; O.M2 = xform[1]; O.M3 = xform[2];
+// (deffer_terrain_flat_d.vs:53-55, deffer_tree_bump.vs, deffer_base_bump.vs::
+// the same block). The pixel stage rebuilds the world normal as
+// mul(M1, normal.x) + mul(M2, normal.y) + mul(M3, normal.z), so these carry the
+// xform in ROW form, not the column form a mat3 uniform would - the reference
+// transposes on purpose (deffer_terrain_flat_d.vs:31 "object2eye *
+// transpose(object2tangent)"). TEXCOORD11..13 are the next free semantics after
+// v_tcdbump's TEXCOORD10. Only bumped terrain declares them.
+vec3 v_M1 : TEXCOORD11 = vec3(1.0, 0.0, 0.0);
+vec3 v_M2 : TEXCOORD12 = vec3(0.0, 1.0, 0.0);
+vec3 v_M3 : TEXCOORD13 = vec3(0.0, 0.0, 1.0);
+// AXR r3 v2p_bumped::RDrops (common_iostructs.h:305, TEXCOORD7) - the HUD
+// raindrops coordinate. xyz is the world-space position the droplet ripple is
+// centred on and .w the world-space normal-Y mask:
+//   O.RDrops.xyz = mul(m_W, I.P);
+//   O.RDrops.xyz = psp;                      // camera-relative variant
+//   O.RDrops.w   = Nw.y;                     // Normal-Y [ World Space ]
+// (deffer_model_hud_bump.vs:65-69, deffer_model_hud_flat.vs:38-42), read back at
+// deffer_base_hud_flat.ps:17/:20 as
+//   drops.xyz = ssfx_hud_raindrops(s_hud_rain, I.RDrops.xyz, 1.0f);
+//   drops.xyz *= saturate(I.RDrops.w);
+// TEXCOORD14 is the next free semantic after v_M3's TEXCOORD13. NOTE that
+// deffer_terrain_flat_d.vs never assigns O.RDrops - the member exists in
+// v2p_bumped but the only terrain writer that would use it does not, so the
+// reference leaves the interpolator unwritten; the port writes zeros, which is
+// the defined spelling of "not written", and no terrain pixel stage reads it.
+vec4 v_RDrops : TEXCOORD14 = vec4(0.0, 0.0, 0.0, 0.0);

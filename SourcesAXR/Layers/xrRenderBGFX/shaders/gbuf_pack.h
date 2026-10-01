@@ -44,6 +44,23 @@ vec3 unpack_bx2(vec3 v)
     return 2.0 * v - 1.0;
 }
 
+// common_functions.h:111 unpack_bx4(), the TANGENT-frame decoder - every bumped
+// writer feeds a_tangent/a_bitangent through it before building the tangent-to-eye
+// matrix (deffer_terrain_flat_d.vs:35-37:
+//     float3 N = unpack_bx4(I.Nh) * normal_strength_params.z;
+//     float3 T = unpack_bx4(I.T);
+//     float3 B = unpack_bx4(I.B);
+// ). It is bx2 stretched to the [-0.5, 0.5] range the reference comments on at
+// deffer_terrain_flat_d.vs:35 - "just scale (assume normal in the -.5f, .5f)" -
+// i.e. 4*v-2 rather than 2*v-1, the extra factor of two bought back by the
+// [-1,1] bump-map remap the same comment spells out. Same .zyx precondition as
+// unpack_bx2: unpack_D3DCOLOR (common_functions.h:114) is a bgra swizzle, so
+// every call site must swizzle first.
+vec3 unpack_bx4(vec3 v)
+{
+    return 4.0 * v - 2.0;
+}
+
 // gbuffer_stage.h:68-81 gbuf_pack_hemi_mtl, verbatim, in the GLSL subset the .sc
 // files are written in. The reference bit-crafts an 8-bit hemi and a 5-bit
 // material id into the fp32 bit pattern and stores that as a float:
