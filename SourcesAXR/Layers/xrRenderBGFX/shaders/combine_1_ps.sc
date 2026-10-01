@@ -133,14 +133,17 @@ void main()
     // equivalent of u_setrt(rt_Generic_0, rt_Generic_1, 0, HW.pBaseZB)
     // (r4_rendertarget_phase_combine.cpp:143-145):
     //   common_functions.h:32 o.high = rgb / def_hdr  - the pre-tonemap rgb, def_hdr = 9
-    //                       (common_defines.h:11), i.e. the fogged `color` and not low
+    //                       (common_defines.h:11), i.e. the fogged `color` after
+    //                       common_functions.h:25-27 and not low
     //   combine_1.ps:214   o.low.a = o.high.a = skyblend
-    // `c` is already the fogged rgb the reference passes as `color`, so the high half
-    // is one divide of the same value the tonemap consumes - it is not a second
-    // tonemap and the two never disagree.
+    // `c` is already the fogged rgb the reference passes as `color`, and the rgb the
+    // reference divides is the one common_functions.h:25-27 leaves behind
+    // (SRGBToLinear -> *scale -> LinearTosRGB) - the very same value tonemap_sRGB
+    // consumes for `low`, so the halves never disagree, but it is NOT the raw `c`:
+    // it carries tm_scale. Same shape as combine_volumetric_ps.sc:59-62.
     const float DEF_HDR = 9.0;
+    vec3 high = LinearTosRGB(SRGBToLinearC(c) * scale) / DEF_HDR;
     vec3 low = tonemap(c, scale);
-    vec3 high = c / DEF_HDR;
 
     // MRT, no gl_FragColor: bgfx drops a single-output shader on a two-attachment
     // framebuffer, and the high half is what the bloom bright pass reads
