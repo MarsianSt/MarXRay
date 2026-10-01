@@ -181,12 +181,16 @@ vec3 Soft_Light(vec3 base, vec3 blend)
     return mix(hi, lo, step(blend, vec3(0.5)));
 }
 
-// pbr_brdf.h:20-41 calc_metalness. The reference's `? 1 : 0` is step() and its
-// METALNESS_SOFTNESS constant is unused (it is commented out there too).
+// pbr_brdf.h:20-41 calc_metalness. The reference's binary metalness is the ternary
+// `saturate(material_ID - 0.75 - 0.001) > 0 ? 1 : 0` and is kept as one: it must
+// NOT be spelled step(), because saturate() of that expression is >= 0 for every
+// material_ID, so step() would collapse the test to a constant 1 and make every
+// surface metal. METALNESS_SOFTNESS is unused on purpose (commented out at
+// pbr_brdf.h:31, :38).
 float calc_metalness(vec4 alb_gloss, float material_ID)
 {
     float metallerp = max(0.0, (material_ID * 4.0) - 0.5) / 4.0;
-    float metalness = step(0.0, saturate(material_ID - 0.75 - 0.001));
+    float metalness = (saturate(material_ID - 0.75 - 0.001) > 0.0) ? 1.0 : 0.0;
     float metal_thres = pow(METALNESS_THRESHOLD, exp2(metallerp));
     float metal_soft = metal_thres * 0.9;
     metalness *= saturate((alb_gloss.a - (metal_thres - metal_soft)) /

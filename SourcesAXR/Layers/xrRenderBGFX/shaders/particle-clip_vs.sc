@@ -2,7 +2,15 @@ $input a_position, a_color0, a_texcoord0
 $output v_color0, v_texcoord0
 #include <bgfx_shader.sh>
 
-// AXR r3/particle.vs, the vertex stage the distortion particle materials bind
+// NAME WARNING: despite the file name, this is NOT a port of the reference
+// r3/particle-clip.vs. That reference stage is an unrelated depth-clip VS - it
+// only does mul(m_WVP, v.P) followed by abs() on o.hpos.z and o.hpos.w, it
+// unpacks no color and publishes no fog - and no r3 .s script references it at
+// all, so nothing in R4 ever builds it.
+//
+// What is actually here is AXR r3/particle.vs (see below) with the fog
+// interpolant dropped, which is what the distortion particle materials need:
+// the vertex stage the distortion particle materials bind
 // (particles_xadd.s:20, particles_xdistort.s:2) - the same reference stage as
 // particle_fwd_vs.sc, with one output left out.
 //

@@ -28,9 +28,9 @@ uniform vec4 pp_img_cg;
 // (tonemapping.h:12-13), so the branch is a no-op either way.
 uniform vec4 tnmp_onoff;
 
-// LUMINANCE_VECTOR (anomaly_shaders.h) - the 0.299/0.587/0.114 Rec.601 weights
-// img_corrections.h uses in both dp3 calls.
-const vec3 kLuminanceVector = vec3(0.299, 0.587, 0.114);
+// LUMINANCE_VECTOR (anomaly_shaders.h:9) - the 0.2125/0.7154/0.0721 weights
+// img_corrections.h uses in both dp3 calls (:12, :22).
+const vec3 kLuminanceVector = vec3(0.2125, 0.7154, 0.0721);
 
 // img_corrections.h:5-24, verbatim.
 vec3 img_corrections(vec3 img)
