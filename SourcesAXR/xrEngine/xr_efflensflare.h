@@ -66,6 +66,7 @@ DEFINE_VECTOR(CLensFlareDescriptor*,LensFlareDescVec,LensFlareDescIt);
 class ENGINE_API CLensFlare
 {
 	friend class dxLensFlareRender;
+	friend class bgfxLensFlareRender;
 public:
 	enum
 	{
