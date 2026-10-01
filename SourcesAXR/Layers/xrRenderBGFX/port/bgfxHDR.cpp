@@ -1,4 +1,4 @@
-#include "stdafx.h"
+﻿#include "stdafx.h"
 #pragma hdrstop
 
 #include "bgfxHDR.h"
@@ -33,6 +33,12 @@ namespace
     bgfx_texture_handle_t s_hdrGbuf = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_hdrDepth = BGFX_INVALID_HANDLE;
     bgfx_program_handle_t s_combineProgram = BGFX_INVALID_HANDLE;
+    // combine_2_naa (AXR blender_combine.cpp:63-160, r4_rendertarget_phase_combine.cpp
+    // :557-657): the LATER of the two reference combine passes. It reads the low
+    // channel combine_1 wrote (s_image = rt_Generic_0), the bloom the bright pass left
+    // in rt_Bloom_1 and the distortion mask, and produces the final LDR image. It is a
+    // pass of its own because phase_bloom (:406) runs between the two combines.
+    bgfx_program_handle_t s_combine2Program = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_hdrSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_tonemapSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_positionSampler = BGFX_INVALID_HANDLE;
@@ -212,6 +218,16 @@ namespace
     // one has its own: the pass reads the lit image, so it cannot write into it.
     bgfx_frame_buffer_handle_t s_hdrHighFb = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_hdrHigh = BGFX_INVALID_HANDLE;
+    // rt_Generic_0 (AXR r4_rendertarget.cpp:490, D3DFMT_A16B16G16R16F): the low half
+    // of the split-HDR pair the reference holds for the whole of phase_combine under
+    // u_setrt(rt_Generic_0, rt_Generic_1, 0, HW.pBaseZB)
+    // (r4_rendertarget_phase_combine.cpp:143-145). combine_1 writes both halves here
+    // (common_functions.h:23-33), the bright pass reads the high one, and combine_2
+    // reads the low one back as s_image (blender_combine.cpp:65). It is a target of its
+    // own because the combine READS the lit image (the accumulator's port twin) while
+    // it writes - same reason the lit target cannot be reused here.
+    bgfx_frame_buffer_handle_t s_hdrGeneric0Fb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_hdrGeneric0 = BGFX_INVALID_HANDLE;
     // Distortion mask (AXR rt_Generic_1, D3DFMT_A8R8G8B8,
     // r4_rendertarget.cpp:490, cleared to the neutral 127,127,0,127,
     // r4_rendertarget_phase_combine.cpp:419-423). Full-res 8-bit, its own
@@ -225,13 +241,7 @@ namespace
     // 1x1 texture holding the neutral 127,127,0,127, handed out by
     // GetDistortTexture() when the pass could not run this frame.
     bgfx_texture_handle_t s_distortFallback = BGFX_INVALID_HANDLE;
-    bgfx_program_handle_t s_highProgram = BGFX_INVALID_HANDLE;
-    bgfx_uniform_handle_t s_highSampler = BGFX_INVALID_HANDLE;
-    bgfx_uniform_handle_t s_highTonemapSampler = BGFX_INVALID_HANDLE;
-    bgfx_uniform_handle_t s_highPositionSampler = BGFX_INVALID_HANDLE;
-    bgfx_vertex_layout_t s_highLayout = {};
-    bool s_highLayoutReady = false;
-    bool s_highOk = false;
+    
     bgfx_vertex_layout_t s_combineLayout = {};
     bool s_combineLayoutReady = false;
     uint16_t s_width = 0;
@@ -421,6 +431,8 @@ namespace
             bgfx_destroy_texture(s_hdrAmbient);
         if (bgfxIsValid(s_hdrHigh))
             bgfx_destroy_texture(s_hdrHigh);
+        if (bgfxIsValid(s_hdrGeneric0))
+            bgfx_destroy_texture(s_hdrGeneric0);
         if (bgfxIsValid(s_hdrDistort))
             bgfx_destroy_texture(s_hdrDistort);
         s_hdrColor = BGFX_INVALID_HANDLE;
@@ -431,8 +443,8 @@ namespace
         s_hdrAccum = BGFX_INVALID_HANDLE;
         s_hdrAmbient = BGFX_INVALID_HANDLE;
         s_hdrHigh = BGFX_INVALID_HANDLE;
+        s_hdrGeneric0 = BGFX_INVALID_HANDLE;
         s_hdrDistort = BGFX_INVALID_HANDLE;
-        s_highOk = false;
         s_distortOk = false;
     }
 
@@ -1118,6 +1130,8 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
     {
         if (bgfxIsValid(s_combineProgram))
             bgfx_destroy_program(s_combineProgram);
+        if (bgfxIsValid(s_combine2Program))
+            bgfx_destroy_program(s_combine2Program);
         if (bgfxIsValid(s_hdrSampler))
             bgfx_destroy_uniform(s_hdrSampler);
         if (bgfxIsValid(s_tonemapSampler))
@@ -1161,6 +1175,7 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         if (bgfxIsValid(s_ppTime))
             bgfx_destroy_uniform(s_ppTime);
         s_combineProgram = BGFX_INVALID_HANDLE;
+        s_combine2Program = BGFX_INVALID_HANDLE;
         s_hdrSampler = BGFX_INVALID_HANDLE;
         s_tonemapSampler = BGFX_INVALID_HANDLE;
         s_positionSampler = BGFX_INVALID_HANDLE;
@@ -1615,7 +1630,7 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         }
 
         // combine_vs.sc emits the same fullscreen triangle and v_texcoord0 the
-        // resolve and the high pass consume, and the reference's own combine
+        // resolve and the combine consume, and the reference's own combine
         // vertex shader (combine_1.vs) does nothing else for this pass either.
         s_ssaoProgram = BuildProgram("combine_1_vs.sc", "ssao_calc_ps.sc");
         if (!bgfxIsValid(s_ssaoProgram))
@@ -2107,6 +2122,12 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         return CreateLuminanceTargets();
     }
 
+    // combine_1 (AXR blender_combine.cpp:14-61, combine_1_nomsaa): the pass that
+    // owns BOTH halves of the split-HDR pair (common_functions.h:23-33), so its
+    // framebuffer is the two-attachment rt_Generic_0 / rt_Generic_1 of
+    // u_setrt(rt_Generic_0, rt_Generic_1, 0, HW.pBaseZB)
+    // (r4_rendertarget_phase_combine.cpp:143-145) and combine_1_ps.sc writes
+    // gl_FragData[0] (low) and gl_FragData[1] (high).
     bool EnsureCombineProgram()
     {
     if (bgfxIsValid(s_combineProgram) && bgfxIsValid(s_hdrSampler) && bgfxIsValid(s_tonemapSampler) &&
@@ -2194,6 +2215,25 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         }
 
         LogInfo("[BGFX] Combine program created: %u", s_combineProgram.idx);
+        return true;
+    }
+
+    // combine_2_naa (AXR blender_combine.cpp:63-160, driven from
+    // r4_rendertarget_phase_combine.cpp:557-657). Its own program because the
+    // reference's two combine passes are two different shaders - the split here is
+    // exactly the reference's, not a fusion undone.
+    bool EnsureCombine2Program()
+    {
+        if (bgfxIsValid(s_combine2Program))
+            return true;
+
+        s_combine2Program = BuildProgram("combine_1_vs.sc", "combine_2_naa_ps.sc");
+        if (!bgfxIsValid(s_combine2Program))
+        {
+            LogError("[BGFX] Combine_2_naa program build failed");
+            return false;
+        }
+        LogInfo("[BGFX] Combine_2_naa program created: %u", s_combine2Program.idx);
         return true;
     }
 
@@ -2290,58 +2330,6 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         LogInfo("[BGFX] Lighting programs created: resolve=%u sun=%u base=%u hmodel=%u",
             s_resolveProgram.idx, s_accumSunProgram.idx, s_accumBaseProgram.idx,
             s_ambientProgram.idx);
-        return true;
-    }
-
-    void DestroyHighProgram()
-    {
-        if (bgfxIsValid(s_highProgram))
-            bgfx_destroy_program(s_highProgram);
-        if (bgfxIsValid(s_highSampler))
-            bgfx_destroy_uniform(s_highSampler);
-        if (bgfxIsValid(s_highTonemapSampler))
-            bgfx_destroy_uniform(s_highTonemapSampler);
-        if (bgfxIsValid(s_highPositionSampler))
-            bgfx_destroy_uniform(s_highPositionSampler);
-        s_highProgram = BGFX_INVALID_HANDLE;
-        s_highSampler = BGFX_INVALID_HANDLE;
-        s_highTonemapSampler = BGFX_INVALID_HANDLE;
-        s_highPositionSampler = BGFX_INVALID_HANDLE;
-        s_highLayoutReady = false;
-    }
-
-    bool EnsureHighProgram()
-    {
-        if (bgfxIsValid(s_highProgram) && bgfxIsValid(s_highSampler) &&
-            bgfxIsValid(s_highTonemapSampler) && bgfxIsValid(s_highPositionSampler))
-            return true;
-
-        if (!s_highLayoutReady)
-        {
-            bgfx_vertex_layout_begin(&s_highLayout, bgfx_get_renderer_type());
-            bgfx_vertex_layout_add(&s_highLayout, BGFX_ATTRIB_POSITION, 3, BGFX_ATTRIB_TYPE_FLOAT, false, false);
-            bgfx_vertex_layout_add(&s_highLayout, BGFX_ATTRIB_TEXCOORD0, 2, BGFX_ATTRIB_TYPE_FLOAT, false, false);
-            bgfx_vertex_layout_end(&s_highLayout);
-            s_highLayoutReady = true;
-        }
-
-        s_highProgram = BuildProgram("combine_1_vs.sc", "high_ps.sc");
-        if (!bgfxIsValid(s_highProgram))
-        {
-            LogError("[BGFX] Split-HDR high program build failed");
-            return false;
-        }
-        s_highSampler = bgfx_create_uniform("s_hdr", BGFX_UNIFORM_TYPE_SAMPLER, 1);
-        s_highTonemapSampler = bgfx_create_uniform("s_tonemap", BGFX_UNIFORM_TYPE_SAMPLER, 1);
-        s_highPositionSampler = bgfx_create_uniform("s_position", BGFX_UNIFORM_TYPE_SAMPLER, 1);
-        if (!bgfxIsValid(s_highSampler) || !bgfxIsValid(s_highTonemapSampler) ||
-            !bgfxIsValid(s_highPositionSampler))
-        {
-            LogError("[BGFX] Split-HDR high uniforms create failed");
-            DestroyHighProgram();
-            return false;
-        }
-        LogInfo("[BGFX] Split-HDR high program created: %u", s_highProgram.idx);
         return true;
     }
 
@@ -2951,7 +2939,7 @@ namespace bgfxHDR
 
         if (bgfxIsValid(s_hdrFb) && s_width == _width && s_height == _height)
             return EnsureLuminanceTargets() && EnsureBloomTargets() && EnsureBloomPrograms() &&
-                EnsureCombineProgram() && EnsureResolveProgram() && EnsureHighProgram();
+                EnsureCombineProgram() && EnsureResolveProgram();
 
         DestroyHDRTarget();
 
@@ -3044,6 +3032,10 @@ namespace bgfxHDR
         // which is why the bright pass has to run before the luminance chain and
         // before the high target is reused for anything else.
         s_hdrHigh = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
+        // rt_Generic_0, the low half of the same pair. Its own texture for the reason
+        // the lit target could not be reused: the combine reads the lit image and
+        // writes this one in the same pass.
+        s_hdrGeneric0 = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
         // Distortion mask (AXR rt_Generic_1, r4_rendertarget.cpp:490): full-res
         // 8-bit, 1:1 with the reference D3DFMT_A8R8G8B8 - the offset encoding
         // (127 = zero, def_distort = 0.05) is defined against 8-bit steps, so
@@ -3058,6 +3050,7 @@ namespace bgfxHDR
         // EnsureSsaoTargets() below builds it once the size is known.
         if (!bgfxIsValid(s_hdrColor) || !bgfxIsValid(s_hdrPosition) || !bgfxIsValid(s_hdrGbuf) ||
             !bgfxIsValid(s_hdrDepth) || !bgfxIsValid(s_hdrLit) || !bgfxIsValid(s_hdrHigh) ||
+            !bgfxIsValid(s_hdrGeneric0) ||
             !bgfxIsValid(s_hdrDistort) || !bgfxIsValid(s_hdrAccum) || !bgfxIsValid(s_hdrAmbient))
         {
             LogError("[BGFX] HDR target texture create failed (%ux%u)", _width, _height);
@@ -3142,6 +3135,21 @@ namespace bgfxHDR
             DestroyTextures();
             return false;
         }
+        // rt_Generic_0 + rt_Generic_1 (r4_rendertarget_phase_combine.cpp:143-145), the
+        // pair the reference holds for the whole of phase_combine. combine_1 writes
+        // both halves here in one MRT pass (common_functions.h:23-33), the bloom
+        // bright pass reads the high attachment and combine_2 reads the low one -
+        // no depth attachment, because the combine tests nothing: it covers the
+        // whole viewport.
+        bgfx_texture_handle_t genericAttachments[2] = { s_hdrGeneric0, s_hdrHigh };
+        s_hdrGeneric0Fb = bgfx_create_frame_buffer_from_handles(2, genericAttachments, false);
+        if (!bgfxIsValid(s_hdrGeneric0Fb))
+        {
+            LogError("[BGFX] Generic low/high framebuffer create failed (%ux%u)", _width, _height);
+            s_hdrGeneric0Fb = BGFX_INVALID_HANDLE;
+            DestroyTextures();
+            return false;
+        }
         // Distort target: the 8-bit mask plus the scene depth, i.e. the bgfx
         // twin of u_setrt(rt_Generic_1,0,0,HW.pBaseZB)
         // (r4_rendertarget_phase_combine.cpp:422) - the same attachment pair
@@ -3162,7 +3170,7 @@ namespace bgfxHDR
             (int)s_depthFormat, s_hdrFb.idx, s_hdrLitFb.idx, s_hdrHighFb.idx);
 
         if (!CreateLuminanceTargets() || !EnsureBloomTargets() || !EnsureBloomPrograms() ||
-            !EnsureCombineProgram() || !EnsureResolveProgram() || !EnsureHighProgram() ||
+            !EnsureCombineProgram() || !EnsureResolveProgram() ||
             !EnsureShadowTargets() || !EnsureShadowProgram() ||
             !EnsureSsaoTargets() || !EnsureSsaoProgram() || !EnsureSsaoJitter())
         {
@@ -3191,6 +3199,9 @@ namespace bgfxHDR
         if (bgfxIsValid(s_hdrHighFb))
             bgfx_destroy_frame_buffer(s_hdrHighFb);
         s_hdrHighFb = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_hdrGeneric0Fb))
+            bgfx_destroy_frame_buffer(s_hdrGeneric0Fb);
+        s_hdrGeneric0Fb = BGFX_INVALID_HANDLE;
         if (bgfxIsValid(s_hdrDistortFb))
             bgfx_destroy_frame_buffer(s_hdrDistortFb);
         s_hdrDistortFb = BGFX_INVALID_HANDLE;
@@ -3202,7 +3213,6 @@ namespace bgfxHDR
         s_height = 0;
         DestroyCombineProgram();
         DestroyResolveProgram();
-        DestroyHighProgram();
         DestroyDistort();
         DestroyBloomPrograms();
         DestroyBloomTargets();
@@ -3223,7 +3233,7 @@ namespace bgfxHDR
     {
         if (bgfxIsValid(s_hdrFb) && s_width == _width && s_height == _height)
             return EnsureLuminanceTargets() && EnsureBloomTargets() && EnsureBloomPrograms() &&
-                EnsureCombineProgram() && EnsureResolveProgram() && EnsureHighProgram();
+                EnsureCombineProgram() && EnsureResolveProgram();
         // Full-res SMAA targets follow the window size; drop them here,
         // the passes recreate them lazily at the new size.
         DestroySmaaTargets();
@@ -3984,67 +3994,6 @@ namespace bgfxHDR
         return BGFX_INVALID_HANDLE;
     }
 
-    // Split-HDR high channel, the AXR r2_RT_generic1 (r4_rendertarget.cpp:490). In the
-    // reference three shaders write it - sky2.ps:60, combine_1.ps:213 through
-    // tonemap()'s high line (common_functions.h:32) and combine_volumetric.ps:33 - and
-    // the single reader is the bloom bright pass (blender_bloom_build.cpp:18). Here the
-    // three writers collapse into one fullscreen pass over the lit image: the sky and
-    // the clouds are already part of that image (the resolve passes their radiance
-    // through) and the volumetric term has no bgfx counterpart, so one pass over the
-    // lit image is the same set of values.
-    // It runs before the bright pass and after the resolve, and it reads the same
-    // tm_scale the sky and the combine read, so all three agree for the whole frame.
-    bool HighPass()
-    {
-        s_highOk = false;
-        if (!IsReady() || !EnsureHighProgram() || !bgfxIsValid(s_hdrHighFb))
-            return false;
-        const bgfx_texture_handle_t tonemap = GetTonemapTexture();
-        if (!bgfxIsValid(tonemap))
-            return false;
-
-        bgfx_set_view_frame_buffer(kHighView, s_hdrHighFb);
-        bgfx_set_view_rect(kHighView, 0, 0, s_width, s_height);
-        bgfx_set_view_clear(kHighView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
-        bgfx_set_view_mode(kHighView, BGFX_VIEW_MODE_SEQUENTIAL);
-        // Needed for compute_height_fog, which rebuilds the world-space position with
-        // the predefined u_view - the mirror of the AXR m_v2w (combine_1.ps:194).
-        bgfx_set_view_transform(kHighView, Device.mView.m, Device.mProject.m);
-        bgfx_touch(kHighView);
-
-        bgfx_transient_vertex_buffer_t tvb;
-        bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_highLayout);
-        if (!tvb.data)
-            return false;
-        struct Vertex
-        {
-            float x, y, z, u, v;
-        };
-        const Vertex vertices[3] =
-        {
-            { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
-            {  3.0f, -1.0f, 0.0f, 2.0f, 1.0f },
-            { -1.0f,  3.0f, 0.0f, 0.0f, -1.0f },
-        };
-        std::memcpy(tvb.data, vertices, sizeof(vertices));
-
-        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
-        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
-        SetEnvironmentUniforms();
-        bgfx_set_texture(0, s_highSampler, GetLitTexture(), 0);
-        bgfx_set_texture(1, s_highTonemapSampler, tonemap, 0);
-        bgfx_set_texture(2, s_highPositionSampler, s_hdrPosition, 0);
-        bgfx_submit(kHighView, s_highProgram, 0, BGFX_DISCARD_ALL);
-        s_highOk = true;
-        return true;
-    }
-
-    bgfx_texture_handle_t GetHighTexture()
-    {
-        if (s_highOk && bgfxIsValid(s_hdrHigh))
-            return s_hdrHigh;
-        return BGFX_INVALID_HANDLE;
-    }
 
     void DestroyDistort()
     {
@@ -4110,7 +4059,7 @@ namespace bgfxHDR
 
     // The swap of r2_RT_luminance_cur / r2_RT_luminance_dest. The reference performs it
     // at the end of phase_combine (r4_rendertarget_phase_combine.cpp:678), which is why
-    // the sky, the high pass and combine_1 all read the previous frame's tm_scale. The
+    // the sky and combine_1 both read the previous frame's tm_scale. The
     // bgfx post chain has the same consumers, so the index flips here rather than inside
     // LuminancePass, which would publish the new value to the combine mid-frame.
     void EndFrameLuminance()
@@ -4177,17 +4126,21 @@ namespace bgfxHDR
     //   pass 1 (view kBloomBlurHView)  bloom_filter rt_Bloom_1 -> rt_Bloom_2, gaussian X
     //   pass 2 (view kBloomBlurVView)  bloom_filter rt_Bloom_2 -> rt_Bloom_1, gaussian Y
     // The bright pass reads the HIGH channel (blender_bloom_build.cpp:15-20,
-    // s_image = r2_RT_generic1), which is why HighPass has to run before it and why
-    // b_params.x stays AXR's ps_r2_ls_bloom_threshold untouched: it is already a
-    // high-domain value. phase_luminance() sits between the build and the filter in the
-    // original (:131), and LuminancePass runs there.
+    // s_image = r2_RT_generic1), which the combine_1 view wrote as its second MRT
+    // attachment (common_functions.h:32) - so order[] has to place the whole bloom
+    // chain AFTER kCombineView, which is what the reference does too (combine_1 at
+    // r4_rendertarget_phase_combine.cpp:316, phase_bloom at :406). That is also why
+    // b_params.x stays AXR's ps_r2_ls_bloom_threshold untouched: the value it
+    // thresholds is already a high-domain (rgb/9) one.
+    // phase_luminance() sits between the build and the filter in the original (:131),
+    // and LuminancePass runs there.
     bool BloomPass()
     {
         if (!IsReady() || !EnsureBloomTargets() || !EnsureBloomPrograms())
             return false;
         // No high channel means no bright pass. Reading the un-encoded lit image here
         // would be 9x too bright, which is worse than a frame without bloom.
-        const bgfx_texture_handle_t high = GetHighTexture();
+        const bgfx_texture_handle_t high = s_hdrHigh;
         if (!bgfxIsValid(high))
             return false;
 
@@ -5031,9 +4984,18 @@ namespace bgfxHDR
         return true;
     }
 
-    bool CombinePass(uint16_t _width, uint16_t _height)
+// combine_1 (AXR r4_rendertarget_phase_combine.cpp:299-316,
+    // blender_combine.cpp:14-61 driving combine_1_nomsaa). It writes BOTH halves of
+    // the split-HDR pair - gl_FragData[0] low, gl_FragData[1] high - into the two
+    // attachments of s_hdrGeneric0Fb, i.e. the bgfx twin of
+    // u_setrt(rt_Generic_0, rt_Generic_1, 0, HW.pBaseZB) at :143-145, and the
+    // reference's own tonemap() output pair at common_functions.h:23-33.
+    // It has to run BEFORE the bloom chain, because the bright pass reads the high
+    // attachment (blender_bloom_build.cpp:18) - the reference order is combine_1 at
+    // :316 and phase_bloom at :406.
+    bool CombinePass1()
     {
-        if (!IsReady() || !EnsureCombineProgram() || _width == 0 || _height == 0)
+        if (!IsReady() || !EnsureCombineProgram() || !bgfxIsValid(s_hdrGeneric0Fb))
             return false;
         const bgfx_texture_handle_t tonemap = GetTonemapTexture();
         if (!bgfxIsValid(tonemap))
@@ -5042,10 +5004,75 @@ namespace bgfxHDR
             if (!s_combineTonemapLogged)
             {
                 s_combineTonemapLogged = true;
-                LogError("[BGFX] CombinePass: tonemap invalid, skipped");
+                LogError("[BGFX] CombinePass1: tonemap invalid, skipped");
             }
             return false;
         }
+
+        struct Vertex
+        {
+            float x, y, z, u, v;
+        };
+        const Vertex vertices[3] =
+        {
+            { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
+            {  3.0f, -1.0f, 0.0f, 2.0f, 1.0f },
+            { -1.0f,  3.0f, 0.0f, 0.0f, -1.0f },
+        };
+
+        bgfx_set_view_frame_buffer(kCombineView, s_hdrGeneric0Fb);
+        bgfx_set_view_rect(kCombineView, 0, 0, s_width, s_height);
+        bgfx_set_view_clear(kCombineView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kCombineView, BGFX_VIEW_MODE_SEQUENTIAL);
+        // combine_vs.sc emits clip space straight from a_position, so the camera
+        // transform does not move the fullscreen triangle. It is still needed here:
+        // bgfx derives the predefined per-view u_invView from it, which is the
+        // mirror of the AXR m_v2w / m_inv_V that compute_height_fog and
+        // combine_1.ps:194 read. Same pattern as the world pass in
+        // bgfxRenderDeviceRender::SetCacheXform and bgfxParticleRender.cpp:85.
+        bgfx_set_view_transform(kCombineView, Device.mView.m, Device.mProject.m);
+        bgfx_touch(kCombineView);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_combineLayout);
+        if (!tvb.data)
+        {
+            static bool s_combineVbLogged = false;
+            if (!s_combineVbLogged)
+            {
+                s_combineVbLogged = true;
+                LogError("[BGFX] CombinePass1: transient vertex buffer failed, skipped");
+            }
+            return false;
+        }
+        std::memcpy(tvb.data, vertices, sizeof(vertices));
+
+        const float exposure[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+        SetEnvironmentUniforms();
+        bgfx_set_texture(0, s_hdrSampler, GetLitTexture(), 0);
+        bgfx_set_texture(1, s_tonemapSampler, tonemap, 0);
+        bgfx_set_texture(2, s_positionSampler, GetPositionTexture(), 0);
+        bgfx_set_uniform(s_exposure, exposure, 1);
+        bgfx_submit(kCombineView, s_combineProgram, 0, BGFX_DISCARD_ALL);
+        return true;
+    }
+
+    // combine_2_naa (AXR r4_rendertarget_phase_combine.cpp:557-657,
+    // blender_combine.cpp:63-160): the LATER reference combine pass, the one the
+    // bloom chain exists for. It reads the low channel combine_1 left in
+    // rt_Generic_0 as s_image (:65), rt_Bloom_1 as s_bloom
+    // (blender_bloom_build.cpp:22-35) and the distortion mask as s_distort (:125),
+    // then produces the final LDR image. It therefore runs AFTER phase_bloom and
+    // AFTER the distort fill (:411-437) - the reference's own order, and the reason
+    // the two combines are separate shaders here.
+    bool CombinePass2(uint16_t _width, uint16_t _height)
+    {
+        if (!IsReady() || !EnsureCombine2Program() || !bgfxIsValid(s_hdrGeneric0))
+            return false;
+        if (_width == 0 || _height == 0)
+            return false;
 
         struct Vertex
         {
@@ -5067,43 +5094,28 @@ namespace bgfxHDR
         // to the backbuffer. Falls back to the backbuffer when s_color is down
         // so the frame stays intact (PpPass then draws nothing).
         if (IsSmaaReady(_width, _height))
-            bgfx_set_view_frame_buffer(kCombineView, s_smaaInputFb);
+            bgfx_set_view_frame_buffer(kCombine2View, s_smaaInputFb);
         else if (EnsurePpTargets(_width, _height))
-            bgfx_set_view_frame_buffer(kCombineView, s_colorFb);
+            bgfx_set_view_frame_buffer(kCombine2View, s_colorFb);
         else
-            bgfx_set_view_frame_buffer(kCombineView, BGFX_INVALID_HANDLE);
-        bgfx_set_view_rect(kCombineView, 0, 0, _width, _height);
-        bgfx_set_view_clear(kCombineView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
-        bgfx_set_view_mode(kCombineView, BGFX_VIEW_MODE_SEQUENTIAL);
-        // combine_vs.sc emits clip space straight from a_position, so the camera
-        // transform does not move the fullscreen triangle. It is still needed here:
-        // bgfx derives the predefined per-view u_invView from it, which is the
-        // mirror of the AXR m_v2w / m_inv_V that compute_height_fog and
-        // combine_1.ps:194 read. Same pattern as the world pass in
-        // bgfxRenderDeviceRender::SetCacheXform and bgfxParticleRender.cpp:85.
-        bgfx_set_view_transform(kCombineView, Device.mView.m, Device.mProject.m);
-        bgfx_touch(kCombineView);
+            bgfx_set_view_frame_buffer(kCombine2View, BGFX_INVALID_HANDLE);
+        bgfx_set_view_rect(kCombine2View, 0, 0, _width, _height);
+        bgfx_set_view_clear(kCombine2View, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kCombine2View, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(kCombine2View, Device.mView.m, Device.mProject.m);
+        bgfx_touch(kCombine2View);
 
         bgfx_transient_vertex_buffer_t tvb;
         bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_combineLayout);
         if (!tvb.data)
-        {
-            static bool s_combineVbLogged = false;
-            if (!s_combineVbLogged)
-            {
-                s_combineVbLogged = true;
-                LogError("[BGFX] CombinePass: transient vertex buffer failed, skipped");
-            }
             return false;
-        }
         std::memcpy(tvb.data, vertices, sizeof(vertices));
 
-        const float exposure[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
         bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
         bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
-        SetEnvironmentUniforms();
-        bgfx_set_texture(0, s_hdrSampler, GetLitTexture(), 0);
-        bgfx_set_texture(1, s_tonemapSampler, tonemap, 0);
+        // s_image = rt_Generic_0 (blender_combine.cpp:65): the low channel combine_1
+        // wrote one pass ago, plus whatever forward geometry landed on it since.
+        bgfx_set_texture(0, s_hdrSampler, s_hdrGeneric0, 0);
         bgfx_set_texture(2, s_positionSampler, GetPositionTexture(), 0);
         const bgfx_texture_handle_t bloom = GetBloomTexture();
         if (bgfxIsValid(bloom))
@@ -5117,12 +5129,11 @@ namespace bgfxHDR
         const bgfx_texture_handle_t distort = GetDistortTexture();
         if (bgfxIsValid(distort))
             bgfx_set_texture(4, s_distortSampler, distort, 0);
-        bgfx_set_uniform(s_exposure, exposure, 1);
-        // combine_2 vanilla tail (r4_rendertarget_phase_combine.cpp:95-114,
+        // combine_2 tail (r4_rendertarget_phase_combine.cpp:95-114,
         // combine_2_naa.ps:97-98,152-155,173-174): motion matrices, blur scale,
-        // post-screen switches, img/cg grading, r_color_drag, grain clock. The
-        // port renders MAIN_VIEWPORT only, so Matrix_previous always advances
-        // (no SECONDARY_WEAPON_SCOPE branch) and isSecondVPActive is 0.
+        // post-screen switches, img/cg grading, r_color_drag. The port renders
+        // MAIN_VIEWPORT only, so Matrix_previous always advances (no
+        // SECONDARY_WEAPON_SCOPE branch) and isSecondVPActive is 0.
         {
             static Fmatrix m_saved_viewproj;
             Fmatrix m_invview;
@@ -5141,7 +5152,7 @@ namespace bgfxHDR
             bgfx_set_uniform(s_mBlur, mblur, 1);
             // R_FLAG_VIGNETTE/R_FLAG_FILM_GRAIN both default off
             // (xrRender_console.cpp:363-367); the port carries no postscreen
-            // flags yet, so the fused factors stay off.
+            // flags yet, so the factors stay off.
             const float ppflags[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             bgfx_set_uniform(s_ppFlags, ppflags, 1);
             // pp_img_corrections/pp_img_cg defaults (xrRender_console.cpp:411-414).
@@ -5153,10 +5164,8 @@ namespace bgfxHDR
             // fold has no port counterpart yet.
             const float drag[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
             bgfx_set_uniform(s_colorDrag, drag, 1);
-            const float ppt[4] = { Device.fTimeGlobal, 0.0f, 0.0f, 0.0f };
-            bgfx_set_uniform(s_ppTime, ppt, 1);
         }
-        bgfx_submit(kCombineView, s_combineProgram, 0, BGFX_DISCARD_ALL);
+        bgfx_submit(kCombine2View, s_combine2Program, 0, BGFX_DISCARD_ALL);
         return true;
     }
 

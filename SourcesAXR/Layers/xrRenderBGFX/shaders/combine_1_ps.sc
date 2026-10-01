@@ -129,9 +129,22 @@ void main()
     float scale = texture2D(s_tonemap, vec2(0.5, 0.5)).x;
 
     // game_unpacked/shaders/r3/combine_1.ps:213 tonemap(o.low, o.high, color, tm_scale).
-    // The high half of that pair (common_functions.h:32, rgb/def_hdr) is a separate
-    // target in this port - high_ps.sc writes it - so only o.low comes out of here.
+    // Both halves of that pair leave here, into the two attachments of the bgfx
+    // equivalent of u_setrt(rt_Generic_0, rt_Generic_1, 0, HW.pBaseZB)
+    // (r4_rendertarget_phase_combine.cpp:143-145):
+    //   common_functions.h:32 o.high = rgb / def_hdr  - the pre-tonemap rgb, def_hdr = 9
+    //                       (common_defines.h:11), i.e. the fogged `color` and not low
+    //   combine_1.ps:214   o.low.a = o.high.a = skyblend
+    // `c` is already the fogged rgb the reference passes as `color`, so the high half
+    // is one divide of the same value the tonemap consumes - it is not a second
+    // tonemap and the two never disagree.
+    const float DEF_HDR = 9.0;
     vec3 low = tonemap(c, scale);
+    vec3 high = c / DEF_HDR;
 
-    gl_FragColor = vec4(low, skyblend);
+    // MRT, no gl_FragColor: bgfx drops a single-output shader on a two-attachment
+    // framebuffer, and the high half is what the bloom bright pass reads
+    // (blender_bloom_build.cpp:18 s_image = r2_RT_generic1).
+    gl_FragData[0] = vec4(low, skyblend);
+    gl_FragData[1] = vec4(high, skyblend);
 }

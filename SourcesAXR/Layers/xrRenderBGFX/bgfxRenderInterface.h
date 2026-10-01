@@ -362,9 +362,13 @@ public:
         // combine_1.ps:114-166). Falls back to the unlit attachment 0 when the
         // resolve is unavailable, so the frame never breaks.
         bgfxHDR::ResolvePass();
-        // Split-HDR high channel (AXR r2_RT_generic1): the /9 encoding of the
-        // pre-tonemap image, written for the bloom bright pass and by nothing else.
-        bgfxHDR::HighPass();
+        // combine_1 (r4_rendertarget_phase_combine.cpp:299-316, blender_combine.cpp:14-61):
+        // the fog, the sky blend and tonemap() over the lit image. Writes BOTH halves of
+        // the split-HDR pair - low into rt_Generic_0, high into rt_Generic_1 - as the two
+        // attachments of one MRT pass (common_functions.h:23-33, the u_setrt pair at
+        // :143-145). It runs before the bloom because the bright pass reads the high
+        // attachment (blender_bloom_build.cpp:18).
+        bgfxHDR::CombinePass1();
         bgfxHDR::BloomPass();
         // phase_bloom:131 - the middle-grey measurement reads the bright-pass output,
         // so the luminance chain runs after the bright pass and before the gaussians.
@@ -378,7 +382,14 @@ public:
         bgfxHDR::DistortPass();
         bgfxParticles::SetDistortFrameBuffer(bgfxHDR::GetDistortFrameBuffer());
         bgfxParticles::RenderDistortPass();
-        bgfxHDR::CombinePass((u16)Device.dwWidth, (u16)Device.dwHeight);
+        // combine_2_naa (r4_rendertarget_phase_combine.cpp:557-657,
+        // blender_combine.cpp:63-160): the later combine pass, and the consumer of
+        // everything phase_combine produced between the two combines - it reads the
+        // low channel combine_1 wrote (s_image = rt_Generic_0), the bloom the bright
+        // pass left in rt_Bloom_1 and the mask filled just above, then produces the
+        // final LDR image. This is the pass that used to be missing, which is why
+        // s_bloomSampler was bound and thrown away before.
+        bgfxHDR::CombinePass2((u16)Device.dwWidth, (u16)Device.dwHeight);
         // render_forward (r4_rendertarget_phase_combine.cpp:374-388, call at :386 ->
         // r4_R_render.cpp:617-640) runs after combine_1 and before phase_bloom, into
         // rt_Generic_0 with the scene depth attached (u_setrt(rt_Generic_0,0,0,HW.pBaseZB)).
@@ -399,7 +410,7 @@ public:
         // output as before.
         bgfxHDR::RainDropsPass((u16)Device.dwWidth, (u16)Device.dwHeight);
         // r2_RT_luminance_cur / _dest swap (r4_rendertarget_phase_combine.cpp:678): the
-        // value the sky, the high pass and the combine just used stays current for the
+        // value the sky and combine_1 just used stays current for the
         // whole frame, the result of this frame's chain becomes it for the next one.
         bgfxHDR::EndFrameLuminance();
         bgfxHDR::SMAAPass((u16)Device.dwWidth, (u16)Device.dwHeight);

@@ -139,10 +139,26 @@ namespace bgfxHDR
     // Split-HDR high channel (AXR r2_RT_generic1, D3DFMT_A8R8G8B8,
     // r4_rendertarget.cpp:490): the /9 encoding of the pre-tonemap image that
     // tonemap() writes as its second output (common_functions.h:32, sky2.ps:60,
-    // combine_1.ps:213). It has to run before the sky, which writes the high
-    // channel itself (sky2.ps:60 does its own /def_hdr), and before the bloom
-    // bright pass, the other reader (blender_bloom_build.cpp:18).
-    const bgfx_view_id_t kHighView = 7;
+    // combine_1.ps:213). There is no pass of its own for it in the reference and
+    // there is none here: it is the SECOND ATTACHMENT of the combine_1 view
+    // (kCombineView), which writes low and high into one MRT pair - the bgfx twin
+    // of u_setrt(rt_Generic_0, rt_Generic_1, 0, HW.pBaseZB)
+    // (r4_rendertarget_phase_combine.cpp:143-145). Its only reader is the bloom
+    // bright pass (blender_bloom_build.cpp:18 s_image = r2_RT_generic1), which is
+    // why the combine has to run BEFORE the bloom chain.
+    // combine_2_naa (AXR r4_rendertarget_phase_combine.cpp:557-657,
+    // blender_combine.cpp:63-160): the LATER of the two reference combine passes and
+    // the consumer of everything phase_combine produced between them. It reads the low
+    // channel combine_1 left in rt_Generic_0 as s_image (:65), rt_Bloom_1 as s_bloom
+    // and the distortion mask as s_distort (:125), and writes the final LDR image.
+// Hence its slot: AFTER the bloom chain and AFTER the distort fill (:411-437).
+    //
+    // It carries id 7, the slot the separate high_pass view used to occupy before the
+    // high channel became the combine_1 view's second MRT attachment. The id itself
+    // carries no meaning - order[] position is the frame order, which is why this
+    // pass sits after kCombineView although its id is lower. Reusing the freed id
+    // also keeps the id set of order[] unchanged.
+    const bgfx_view_id_t kCombine2View = 7;
     // Sky and clouds (AXR r4_rendertarget_phase_combine.cpp:166 RenderSky and
     // :170 RenderClouds, both after the clear of rt_Generic_0/1 at :143-144, with
     // CULL_NONE at :153 and no stencil at :154). They are drawn into the low and
@@ -177,8 +193,14 @@ namespace bgfxHDR
     // it, and before the combine, the consumer of rt_Bloom_1 (combine_bloom).
     const bgfx_view_id_t kBloomBlurHView = 13;
     const bgfx_view_id_t kBloomBlurVView = 14;
-    // combine_1 (AXR r4_rendertarget_phase_combine.cpp:299-316): the light, the
-    // fog and the sky blend over the lit target into the LDR output.
+    // combine_1 (AXR r4_rendertarget_phase_combine.cpp:299-316,
+    // blender_combine.cpp:14-61 driving combine_1_nomsaa): the light, the fog and
+    // the sky blend over the lit target, and the pass writes BOTH halves of the
+    // split-HDR pair (common_functions.h:23-33) - low into rt_Generic_0, high into
+    // rt_Generic_1, the pair bound by :143-145. It runs BEFORE the bloom chain
+    // because the bright pass reads the high attachment
+    // (blender_bloom_build.cpp:18) - the reference's order, combine_1 at :316 and
+    // phase_bloom at :406.
     const bgfx_view_id_t kCombineView = 15;
     // Forward rendering (AXR r4_rendertarget_phase_combine.cpp:374-388,
     // RImplementation.render_forward() at :386 -> r4_R_render.cpp:617-640): the
@@ -321,16 +343,23 @@ namespace bgfxHDR
     // holding the neutral 1.0, so the frame stays intact exactly as it was
     // before this pass existed.
     bool SSAOPass();
-    // Split-HDR high channel: high = high(tonemap(fog(lit), tm_scale)), i.e. the
-    // AXR /9 encoding of the pre-tonemap image. Returns false (drawing nothing)
-    // when the target or the program is unavailable; BloomPass then skips instead
-    // of reading an unscaled image, so the frame stays intact.
-    bool HighPass();
-    // The high channel, or an invalid handle when the pass is unavailable.
-    bgfx_texture_handle_t GetHighTexture();
+    // combine_1: writes the low channel into rt_Generic_0 and the high channel into
+    // rt_Generic_1 as the second attachment of one MRT pass
+    // (common_functions.h:23-33, r4_rendertarget_phase_combine.cpp:143-145), which is
+    // why it runs before the bloom chain - the bright pass reads the high attachment
+    // (blender_bloom_build.cpp:18). Returns false (drawing nothing) when the pair or
+    // the program is unavailable; GetGeneric0Texture() then hands out an invalid
+    // handle, CombinePass2 draws nothing and BloomPass skips instead of reading an
+    // unscaled image, so the frame stays intact.
+    bool CombinePass1();
+    // combine_2_naa: the later reference combine pass
+    // (r4_rendertarget_phase_combine.cpp:557-657), which blends the bloom and the
+    // distortion mask into the low channel and produces the final LDR image. Runs
+    // after phase_bloom and after the distort fill, 1:1 with the reference.
+    bool CombinePass2(uint16_t _width, uint16_t _height);
     // Publishes the luminance result of this frame: the swap of r2_RT_luminance_cur /
     // _dest (r4_rendertarget_phase_combine.cpp:678) at the end of the frame. The
-    // reference swaps there, so the sky, the high pass and the combine all read the
+    // reference swaps there, so the sky and combine_1 all read the
     // previous frame's tm_scale; this is the bgfx equivalent of that swap point.
     void EndFrameLuminance();
     // The HDR image the post chain has to sample: the lit target when the
@@ -338,9 +367,8 @@ namespace bgfxHDR
     bgfx_texture_handle_t GetLitTexture();
     bool LuminancePass();
     bool BloomPass();
-    bool CombinePass(uint16_t _width, uint16_t _height);
     // SMAA resolve of the combine output. Returns false (drawing nothing)
-    // when SMAA is unavailable; CombinePass then targets the backbuffer
+    // when SMAA is unavailable; CombinePass2 then targets the backbuffer
     // directly, so the frame stays intact either way.
     bool SMAAPass(uint16_t _width, uint16_t _height);
     bgfx_texture_handle_t GetTonemapTexture();

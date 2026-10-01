@@ -454,6 +454,15 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kCombineView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kCombineView);
 
+    // combine_2_naa: the later reference combine pass. Bound here for the same
+    // reason kCombineView is - bgfx drops the submits of a view that was never given
+    // a framebuffer - and rebound to its real target by bgfxHDR::CombinePass2.
+    bgfx_set_view_frame_buffer(bgfxHDR::kCombine2View, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kCombine2View, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kCombine2View, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kCombine2View, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kCombine2View);
+
     // 2D UI: the default target of bgfxUISubmitView(). The video item switches that
     // to the intro view while a clip plays (bgfxUISequenceVideoItem.cpp), which is
     // why both views are bound here rather than at their submit sites.
@@ -483,16 +492,6 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_clear(bgfxHDR::kResolveView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
     bgfx_set_view_mode(bgfxHDR::kResolveView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kResolveView);
-
-    // Split-HDR high channel. The view always exists in the order so the pass order
-    // stays stable; bgfxHDR::HighPass rebinds it to the high target and submits only
-    // when that target and its program are available, otherwise the bloom bright pass
-    // skips instead of reading an un-encoded image.
-    bgfx_set_view_frame_buffer(bgfxHDR::kHighView, BGFX_INVALID_HANDLE);
-    bgfx_set_view_rect(bgfxHDR::kHighView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
-    bgfx_set_view_clear(bgfxHDR::kHighView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
-    bgfx_set_view_mode(bgfxHDR::kHighView, BGFX_VIEW_MODE_SEQUENTIAL);
-    bgfx_touch(bgfxHDR::kHighView);
 
     // Rain (AXR render_rain, r4_R_render.cpp:505). It draws rain and
     // thunderbolts, and the reference renders it forward with blending off
@@ -548,9 +547,10 @@ void bgfxRenderDeviceRender::Begin()
     // so the target is the albedo framebuffer: attachment 0 is the rt_Color surface
     // the reference writes the low channel into, and it carries the scene depth, so
     // the LEQUAL test in RenderSky keeps the sky behind the geometry. The high
-    // channel needs no target here: HighPass derives it from the lit image, and the
-    // resolve passes the sky radiance through untouched (the P == 0 early-out of
-    // combine_1_nomsaa_ps.sc).
+    // channel needs no target here: the resolve passes the sky radiance through
+    // untouched (the P == 0 early-out of combine_1_nomsaa_ps.sc), so the combine_1
+    // view's second attachment picks the sky up like any other pixel - the same value
+    // sky2.ps:60 writes itself, from the same rgb.
     //
     // This view has to be bound once per frame, like every other one in the order:
     // bgfx drops the submits of a view that was never given a framebuffer, which is
@@ -744,14 +744,16 @@ void bgfxRenderDeviceRender::Begin()
     const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSpotSmapView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
         bgfxHDR::kWallmarkView, bgfxHDR::kSkyView,
         bgfxHDR::kSsaoView, bgfxHDR::kAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
-        bgfxHDR::kHighView, bgfxHDR::kBloomBuildView,
+        bgfxHDR::kCombineView,
+        bgfxHDR::kBloomBuildView,
         bgfxHDR::kLuminance64View, bgfxHDR::kLuminance8View, bgfxHDR::kLuminance1View,
         bgfxHDR::kBloomBlurHView, bgfxHDR::kBloomBlurVView,
+        bgfxHDR::kRainView, bgfxHDR::kForwardView,
+        bgfxHDR::kReservedVolumetricView,
         bgfxHDR::kDistortView,
-        bgfxHDR::kCombineView, bgfxHDR::kRainView, bgfxHDR::kForwardView,
+        bgfxHDR::kCombine2View,
         bgfxHDR::kSunshaftsView, bgfxHDR::kSunshaftsBlurAView, bgfxHDR::kSunshaftsBlurBView,
         bgfxHDR::kSunshaftsFinalView,
-        bgfxHDR::kReservedVolumetricView,
         bgfxHDR::kReservedDofView, bgfxHDR::kRainDropsView,
         bgfxHDR::kSmaaEdgeView, bgfxHDR::kSmaaBlendView,
         bgfxHDR::kSmaaResolveView, bgfxHDR::kPpView,
@@ -789,6 +791,7 @@ void bgfxRenderDeviceRender::SetCacheXform(Fmatrix &mView, Fmatrix &mProject)
     // transform keeps bgfx's default projection, which flattens the box into a
     // degenerate screen-filling triangle: the cube then gets sampled at one constant
     // direction and the sky comes out as a flat gradient instead of the skybox.
+    bgfx_set_view_transform(bgfxHDR::kCombine2View, mView.m, mProject.m);
     bgfx_set_view_transform(bgfxHDR::kSkyView, mView.m, mProject.m);
 }
 
