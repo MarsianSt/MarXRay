@@ -1,7 +1,7 @@
 // UI shader programs for bgfx.
 // Shaders (.sc) are compiled at startup by the bgfx shaderc tool loaded as
 // shaderc.dll (see bgfxShaderCompiler.cpp) for the active backend. The source
-// files live in $game_shaders$ (simple_color.ps, ui_textured.ps, hud_font.ps,
+// files live in $game_shaders$ (simple_color.ps, stub_default.ps, hud_font.ps,
 // stub_notransform_t_vs.sc).
 
 #include "stdafx.h"
@@ -67,12 +67,14 @@ bgfx_program_handle_t bgfxUITexturedProgramGet()
         return s_uiTexProgram;
 
     ShaderBlob vs = CompileStage("stub_notransform_t_vs.sc", 'v');
-    ShaderBlob ps = CompileStage("ui_textured_ps.sc", 'f');
+    ShaderBlob ps = CompileStage("stub_default_ps.sc", 'f');
     s_uiTexProgram = BuildProgram6x2(vs, ps);
     if (!bgfxUIProgramValid(s_uiTexProgram))
         return BGFX_INVALID_HANDLE;
 
-    s_texSampler = bgfx_create_uniform("u_texture", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+    // r3\stub_default.s and r3\hud_font.s both bind the base slot as "s_base",
+    // so the textured UI program and the font program share one sampler handle.
+    s_texSampler = bgfx_create_uniform("s_base", BGFX_UNIFORM_TYPE_SAMPLER, 1);
     LogInfo("[BGFX] Textured UI program created: %u", s_uiTexProgram.idx);
     bgfxUIFallbackIsMagenta();    // report the missing-texture fallback mode once
     return s_uiTexProgram;
