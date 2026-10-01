@@ -40,6 +40,13 @@ namespace
     // pass of its own because phase_bloom (:406) runs between the two combines.
     bgfx_program_handle_t s_combine2Program = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_hdrSampler = BGFX_INVALID_HANDLE;
+    // combine_2_naa_ps.sc:9 declares SAMPLER2D(s_image, 0), NOT s_hdr - s_hdr is
+    // combine_1_ps.sc:10. bgfx resolves a sampler's regIndex by NAME inside the bound
+    // program, so the combine_2 input needs its own uniform handle called "s_image";
+    // reusing s_hdrSampler left the slot-0 sampler register unset and the whole LDR
+    // frame black (combine_2 is the last LDR pass). blender_combine.cpp:65/:94
+    // confirms the reference name is s_image.
+    bgfx_uniform_handle_t s_combine2ImageSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_tonemapSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_positionSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_bloomSampler = BGFX_INVALID_HANDLE;
@@ -169,6 +176,20 @@ namespace
     // non-MSAA accumulator programs, blender_light_direct.cpp:24 and
     // blender_light_point.cpp:28 / blender_light_spot.cpp:28.
     bgfx_program_handle_t s_accumSunProgram = BGFX_INVALID_HANDLE;
+    // The min/max flavour of the same element, i.e. blender_light_direct.cpp:110
+    // "accum_sun_near_nomsaa_minmax" - which r4_rendertarget_accum_direct.cpp:41-42
+    // selects for SE_SUN_NEAR whenever use_minmax_sm_this_frame() holds. Its
+    // producer / consumer pair only changes anything when USE_ULTRA_SHADOWS is on
+    // (shadow.h:283-294 routes both flavours to shadow_pcss() otherwise), which is
+    // SUN_QUALITY > 2 (accum_sun_near.ps:7-13). See UseSunMinmax().
+    bgfx_program_handle_t s_accumSunMinmaxProgram = BGFX_INVALID_HANDLE;
+    // r2_RT_smap_depth_minmax (r4_rendertarget.cpp:640, D3DFMT_R32F at
+    // ps_r2_smapsize / 4) and its producer, create_minmax_sm_ps.sc =
+    // CBlender_createminmax (dx11MinMaxSMBlender.cpp:11-18).
+    bgfx_frame_buffer_handle_t s_smapMinmaxFb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_smapMinmax = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_minmaxProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_smapMinmaxSampler = BGFX_INVALID_HANDLE;
     bgfx_program_handle_t s_accumBaseProgram = BGFX_INVALID_HANDLE;
     // hmodel_ps.sc, the diffuse half of combine_1.ps:166.
     bgfx_program_handle_t s_ambientProgram = BGFX_INVALID_HANDLE;
@@ -213,6 +234,21 @@ namespace
     bgfx_uniform_handle_t s_spotShadowMat = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_spotSmapSampler = BGFX_INVALID_HANDLE;
     std::vector<float> s_spotShadowData;  // kMaxDynamicLights mat4
+    // accum_indirect_ps.sc (accum_indirect.ps), the CBlender_accum_reflected element
+    // (blender_light_reflected.cpp:15). Its sources are not lights but the per-photon
+    // area lights CRender::render_indirect synthesises out of light::indirect
+    // (r2_R_lights.cpp:277-311), so it gets its own list and never enters u_lights.
+    // Three vec4 per photon, the same interleaving as u_lights and for the same
+    // reason: [0] Ldynamic_pos, [1] Ldynamic_color, [2] the shader's own `direction`
+    // global (accum_indirect.ps:8, bound at r4_rendertarget_accum_reflected.cpp:48).
+    // One light yields up to ps_r2_GI_photons photons, so the capacity is per light
+    // times a small multiplier; ps_r2_GI_photons itself is 8..256
+    // (xrRender_console.cpp:295, :1202) and only reachable with R2FLAG_GI on.
+    const u32 kMaxIndirectLights = 64;
+    bgfx_program_handle_t s_accumIndirectProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_indirectCount = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_indirect = BGFX_INVALID_HANDLE;
+    std::vector<float> s_indirectData;  // 3 * kMaxIndirectLights vec4
     // Split-HDR high channel, the /9 encoding of the pre-tonemap image
     // (common_functions.h:32). Its own full-res target for the same reason the lit
     // one has its own: the pass reads the lit image, so it cannot write into it.
@@ -1096,8 +1132,10 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
     {
         bgfx_set_view_frame_buffer(_view, _fb);
         bgfx_set_view_rect(_view, 0, 0, (uint16_t)kBloomSize, (uint16_t)kBloomSize);
-        // phase_bloom:77 - "Clear - don't clear - it's stupid here :)": the bright pass blends
-        // onto the previous rt_Bloom_1 content, and the vertical filter then overwrites it.
+        // phase_bloom:77 - "Clear - don't clear - it's stupid here :)". Nothing clears rt_Bloom_1
+        // because every pass of the chain overwrites it: the bright pass has bABlend=FALSE
+        // (blender_bloom_build.cpp:16) and both gaussian filters have only three bools
+        // (:23/:30), i.e. no blend arguments at all.
         bgfx_set_view_clear(_view, BGFX_CLEAR_NONE, 0, 1.0f, 0);
         bgfx_set_view_mode(_view, BGFX_VIEW_MODE_SEQUENTIAL);
         bgfx_set_view_transform(_view, s_identity, s_identity);
@@ -1134,6 +1172,8 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
             bgfx_destroy_program(s_combine2Program);
         if (bgfxIsValid(s_hdrSampler))
             bgfx_destroy_uniform(s_hdrSampler);
+        if (bgfxIsValid(s_combine2ImageSampler))
+            bgfx_destroy_uniform(s_combine2ImageSampler);
         if (bgfxIsValid(s_tonemapSampler))
             bgfx_destroy_uniform(s_tonemapSampler);
         if (bgfxIsValid(s_positionSampler))
@@ -1176,7 +1216,8 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
             bgfx_destroy_uniform(s_ppTime);
         s_combineProgram = BGFX_INVALID_HANDLE;
         s_combine2Program = BGFX_INVALID_HANDLE;
-        s_hdrSampler = BGFX_INVALID_HANDLE;
+s_hdrSampler = BGFX_INVALID_HANDLE;
+        s_combine2ImageSampler = BGFX_INVALID_HANDLE;
         s_tonemapSampler = BGFX_INVALID_HANDLE;
         s_positionSampler = BGFX_INVALID_HANDLE;
         s_bloomSampler = BGFX_INVALID_HANDLE;
@@ -1207,6 +1248,8 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
             bgfx_destroy_program(s_accumSunProgram);
         if (bgfxIsValid(s_accumBaseProgram))
             bgfx_destroy_program(s_accumBaseProgram);
+        if (bgfxIsValid(s_accumIndirectProgram))
+            bgfx_destroy_program(s_accumIndirectProgram);
         if (bgfxIsValid(s_ambientProgram))
             bgfx_destroy_program(s_ambientProgram);
         if (bgfxIsValid(s_accumSampler))
@@ -1241,9 +1284,14 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
             bgfx_destroy_uniform(s_spotShadowMat);
         if (bgfxIsValid(s_spotSmapSampler))
             bgfx_destroy_uniform(s_spotSmapSampler);
+        if (bgfxIsValid(s_indirectCount))
+            bgfx_destroy_uniform(s_indirectCount);
+        if (bgfxIsValid(s_indirect))
+            bgfx_destroy_uniform(s_indirect);
         s_resolveProgram = BGFX_INVALID_HANDLE;
         s_accumSunProgram = BGFX_INVALID_HANDLE;
         s_accumBaseProgram = BGFX_INVALID_HANDLE;
+        s_accumIndirectProgram = BGFX_INVALID_HANDLE;
         s_ambientProgram = BGFX_INVALID_HANDLE;
         s_accumSampler = BGFX_INVALID_HANDLE;
         s_ambientSampler = BGFX_INVALID_HANDLE;
@@ -1261,9 +1309,12 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         s_lightParams = BGFX_INVALID_HANDLE;
         s_spotShadowMat = BGFX_INVALID_HANDLE;
         s_spotSmapSampler = BGFX_INVALID_HANDLE;
+        s_indirectCount = BGFX_INVALID_HANDLE;
+        s_indirect = BGFX_INVALID_HANDLE;
         s_lightData.clear();
         s_lightParamData.clear();
         s_spotShadowData.clear();
+        s_indirectData.clear();
         s_resolveLayoutReady = false;
         s_resolveOk = false;
     }
@@ -1331,6 +1382,18 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         if (bgfxIsValid(s_shadowDepth))
             bgfx_destroy_texture(s_shadowDepth);
         s_shadowDepth = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_smapMinmax))
+            bgfx_destroy_texture(s_smapMinmax);
+        s_smapMinmax = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_smapMinmaxFb))
+            bgfx_destroy_frame_buffer(s_smapMinmaxFb);
+        s_smapMinmaxFb = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_minmaxProgram))
+            bgfx_destroy_program(s_minmaxProgram);
+        s_minmaxProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_smapMinmaxSampler))
+            bgfx_destroy_uniform(s_smapMinmaxSampler);
+        s_smapMinmaxSampler = BGFX_INVALID_HANDLE;
         s_shadowPassActive = false;
         s_shadowMapValid = false;
     }
@@ -1397,6 +1460,71 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
             return false;
         }
         LogInfo("[BGFX] Shadow program created: %u", s_shadowProgram.idx);
+        return true;
+    }
+
+    // r4_rendertarget.cpp:1369-1390, use_minmax_sm_this_frame(): the switch on
+    // ps_r2_minmax_sm (MMSM_ON / MMSM_AUTO -> need_to_render_sunshafts() /
+    // MMSM_AUTODETECT -> screen area). The port has no console of its own, so the
+    // three cases collapse to the one thing that decides whether the pair changes
+    // anything at all: shadow.h:283-294 sends BOTH flavours through shadow_pcss()
+    // unless USE_ULTRA_SHADOWS is defined, and accum_sun_near.ps:7-13 only defines
+    // it for SUN_QUALITY > 2. Below that the reference's min/max build and its
+    // nominminmax build compile to the same function, so producing and sampling the
+    // min/max map would be two extra passes per cascade for a bit-exact no-op.
+    bool UseSunMinmax()
+    {
+        return kSunQuality > 2;
+    }
+
+    // r2_RT_smap_depth_minmax (r4_rendertarget.cpp:640): D3DFMT_R32F at
+    // ps_r2_smapsize / 4, i.e. 512 for the default 2048 map, written by
+    // CRenderTarget::create_minmax_SM (r4_rendertarget_create_minmaxSM.cpp:3-28)
+    // through element 0 of CBlender_createminmax (dx11MinMaxSMBlender.cpp:11-18,
+    // r_Pass "stub_notransform_2uv" / "create_minmax_sm", s_smap = r2_RT_smap_depth,
+    // PassSET_ZB all false - no depth test, no depth attachment).
+    bool EnsureSunMinmax()
+    {
+        if (!UseSunMinmax())
+            return false;
+        if (bgfxIsValid(s_smapMinmaxFb) && bgfxIsValid(s_smapMinmax) &&
+            bgfxIsValid(s_minmaxProgram) && bgfxIsValid(s_smapMinmaxSampler))
+            return true;
+
+        const u32 size = kSunSmapSize / 4;
+        const uint64_t flags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        s_smapMinmax = bgfx_create_texture_2d(size, size, false, 1, BGFX_TEXTURE_FORMAT_R32F, flags, nullptr, 0);
+        bgfx_texture_handle_t attachments[1] = { s_smapMinmax };
+        s_smapMinmaxFb = bgfx_create_frame_buffer_from_handles(1, attachments, true);
+        if (!bgfxIsValid(s_smapMinmax) || !bgfxIsValid(s_smapMinmaxFb))
+        {
+            LogError("[BGFX] Sun min/max map create failed (%ux%u)", size, size);
+            if (bgfxIsValid(s_smapMinmaxFb))
+                bgfx_destroy_frame_buffer(s_smapMinmaxFb);
+            if (bgfxIsValid(s_smapMinmax))
+                bgfx_destroy_texture(s_smapMinmax);
+            s_smapMinmaxFb = BGFX_INVALID_HANDLE;
+            s_smapMinmax = BGFX_INVALID_HANDLE;
+            return false;
+        }
+        s_minmaxProgram = BuildProgram("combine_1_vs.sc", "create_minmax_sm_ps.sc");
+        s_smapMinmaxSampler = bgfx_create_uniform("s_smap_minmax", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        if (!bgfxIsValid(s_minmaxProgram) || !bgfxIsValid(s_smapMinmaxSampler))
+        {
+            LogError("[BGFX] Sun min/max program or sampler failed");
+            if (bgfxIsValid(s_minmaxProgram))
+                bgfx_destroy_program(s_minmaxProgram);
+            if (bgfxIsValid(s_smapMinmaxSampler))
+                bgfx_destroy_uniform(s_smapMinmaxSampler);
+            bgfx_destroy_frame_buffer(s_smapMinmaxFb);
+            bgfx_destroy_texture(s_smapMinmax);
+            s_minmaxProgram = BGFX_INVALID_HANDLE;
+            s_smapMinmaxSampler = BGFX_INVALID_HANDLE;
+            s_smapMinmaxFb = BGFX_INVALID_HANDLE;
+            s_smapMinmax = BGFX_INVALID_HANDLE;
+            return false;
+        }
+        LogInfo("[BGFX] Sun min/max map created: %ux%u (AXR r2_RT_smap_depth_minmax, r4_rendertarget.cpp:640)", size, size);
         return true;
     }
 
@@ -2233,6 +2361,13 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
             LogError("[BGFX] Combine_2_naa program build failed");
             return false;
         }
+        if (!bgfxIsValid(s_combine2ImageSampler))
+            s_combine2ImageSampler = bgfx_create_uniform("s_image", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        if (!bgfxIsValid(s_combine2ImageSampler))
+        {
+            LogError("[BGFX] Combine_2_naa s_image sampler create failed");
+            return false;
+        }
         LogInfo("[BGFX] Combine_2_naa program created: %u", s_combine2Program.idx);
         return true;
     }
@@ -2273,7 +2408,26 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         // non-MSAA name R4 compiles for a build without MSAA_OPTIMIZATION
         // (blender_combine.cpp:16).
         s_accumSunProgram = BuildProgram("combine_1_vs.sc", "accum_sun_near_ps.sc");
+        // SE_SUN_NEAR_MINMAX, blender_light_direct.cpp:110 - the element
+        // r4_rendertarget_accum_direct.cpp:41-42 substitutes for SE_SUN_NEAR when
+        // use_minmax_sm_this_frame() holds. Same VS, same base file; the only
+        // difference is USE_MINMAX_SM, i.e. cheap_reject() in front of the PCSS
+        // kernel (shadow.h:263-277). A missing program is not fatal here: with
+        // SUN_QUALITY <= 2 the two elements are the same function (UseSunMinmax).
+        if (UseSunMinmax())
+            s_accumSunMinmaxProgram = BuildProgram("combine_1_vs.sc", "accum_sun_near_nomsaa_minmax_ps.sc");
         s_accumBaseProgram = BuildProgram("combine_1_vs.sc", "accum_base_ps.sc");
+        // The reflected/indirect element, the fourth accumulator of the reference:
+        // blender_light_reflected.cpp:15 pairs it with the same "accum_volume" VS
+        // (accum_volume.vs, which is accum_sun.vs byte for byte - accum_sun_vs.sc is
+        // its twin in this port and accumulate_1_vs.sc supplies the fullscreen texcoord).
+        // Unlike the three above, a failure here does NOT take the resolve down: the
+        // element is unreachable unless R2FLAG_GI is set, which it is not in this
+        // build (xrRender_console.cpp:247-264 vs :204), so a missing program costs
+        // nothing that the reference itself does not already cost.
+        s_accumIndirectProgram = BuildProgram("combine_1_vs.sc", "accum_indirect_ps.sc");
+        if (!bgfxIsValid(s_accumIndirectProgram))
+            LogInfo("[BGFX] accum_indirect_ps.sc unavailable, indirect accumulation off (R2FLAG_GI is 0 anyway)");
         s_ambientProgram = BuildProgram("combine_1_vs.sc", "hmodel_ps.sc");
         s_resolveProgram = BuildProgram("combine_1_vs.sc", "combine_1_nomsaa_ps.sc");
         if (!bgfxIsValid(s_resolveProgram) || !bgfxIsValid(s_accumSunProgram) ||
@@ -2313,6 +2467,8 @@ s_sunshaftsMaskProgram = BuildProgram("ogse_ssss_notransform_vs.sc", "ogse_sunsh
         s_lightParams = bgfx_create_uniform("u_lightParams", BGFX_UNIFORM_TYPE_VEC4, kMaxDynamicLights);
         s_spotShadowMat = bgfx_create_uniform("u_spotShadow", BGFX_UNIFORM_TYPE_MAT4, kMaxDynamicLights);
         s_spotSmapSampler = bgfx_create_uniform("s_spotSmap", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_indirectCount = bgfx_create_uniform("u_indirectCount", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_indirect = bgfx_create_uniform("u_indirect", BGFX_UNIFORM_TYPE_VEC4, 3 * kMaxIndirectLights);
         if (!bgfxIsValid(s_litSampler) || !bgfxIsValid(s_litPositionSampler) ||
             !bgfxIsValid(s_litGbufSampler) || !bgfxIsValid(s_litOccSampler) ||
             !bgfxIsValid(s_accumSampler) || !bgfxIsValid(s_ambientSampler) ||
@@ -4179,8 +4335,12 @@ namespace bgfxHDR
         // snapshots the currently bound uniform values, not the ones set afterwards.
         bgfx_set_uniform(s_bloomSetup, buildSetup, 1);
         bgfx_set_uniform(s_bloomParams, buildParams, 1);
+        // blender_bloom_build.cpp:16 - r_Pass(..., FALSE, FALSE, FALSE, FALSE, SRCALPHA,
+        // INVSRCALPHA): the 4th bool is bABlend and it is FALSE, so Blender_Recorder.cpp:236-239
+        // forces ALPHABLENDENABLE=FALSE, SRCBLEND=ONE, DESTBLEND=ZERO. The trailing SRCALPHA /
+        // INVSRCALPHA arguments are dead and the pass OVERWRITES rt_Bloom_1. No BLEND_ALPHA here.
         if (!SubmitBloomPass(kBloomBuildView, s_bloom1Fb, s_bloomBuildProgram, s_bloomImage, high,
-            BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_BLEND_ALPHA))
+            BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A))
             return false;
 
         bgfx_set_uniform(s_filterSetup, filterSetupH, 1);
@@ -5115,7 +5275,7 @@ namespace bgfxHDR
         bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
         // s_image = rt_Generic_0 (blender_combine.cpp:65): the low channel combine_1
         // wrote one pass ago, plus whatever forward geometry landed on it since.
-        bgfx_set_texture(0, s_hdrSampler, s_hdrGeneric0, 0);
+        bgfx_set_texture(0, s_combine2ImageSampler, s_hdrGeneric0, 0);
         bgfx_set_texture(2, s_positionSampler, GetPositionTexture(), 0);
         const bgfx_texture_handle_t bloom = GetBloomTexture();
         if (bgfxIsValid(bloom))

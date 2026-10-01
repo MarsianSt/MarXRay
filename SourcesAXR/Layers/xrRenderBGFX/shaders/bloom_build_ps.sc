@@ -14,9 +14,10 @@ $input v_texcoord0
 //   a_1 = half + (one.x, 0)          one  = { 1/width, 1/height } * { w/2/256, h/2/256 }
 //   a_2 = half + (0, one.y)                             = { .5f/256, .5f/256 }
 //   a_3 = half + one
-// u_bloomSetup = (half.xy, one.xy). The RT is not cleared (phase_bloom:77) and the element
-// blends SRCALPHA/INVSRCALPHA (blender_bloom_build.cpp:16), so this pass accumulates onto the
-// previous rt_Bloom_1; the vertical gaussian then overwrites it.
+// u_bloomSetup = (half.xy, one.xy). The RT is not cleared (phase_bloom:77) and this pass
+// OVERWRITES rt_Bloom_1, it does not blend: r_Pass' 4th bool is bABlend and it is FALSE, so
+// Blender_Recorder.cpp:236-239 sets ALPHABLENDENABLE=FALSE, SRCBLEND=ONE, DESTBLEND=ZERO and
+// the trailing SRCALPHA/INVSRCALPHA arguments are dead (blender_bloom_build.cpp:16).
 SAMPLER2D(s_image, 0);
 uniform vec4 u_bloomParams;
 uniform vec4 u_bloomSetup;
