@@ -15,7 +15,7 @@ void main()
     uv.y /= screen_res.x / screen_res.y;
 
     float xy_len = length(uv);
-    float k = 2.0 * atan(xy_len, 1.0 / Fisheye_Tan) / (xy_len * Fisheye_FOV);
+    float k = 2.0 * atan2(xy_len, 1.0 / Fisheye_Tan) / (xy_len * Fisheye_FOV);
     vec2 Fisheye_UV = (uv.xy / k + 1.0) / 2.0;
 
     vec2 base = Fisheye_UV - 0.5;
