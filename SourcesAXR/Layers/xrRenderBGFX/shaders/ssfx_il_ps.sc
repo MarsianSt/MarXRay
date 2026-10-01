@@ -219,7 +219,7 @@ void main()
             il_intensity *= max(0.0, dot(gbuf_unpack_normal(texture2D(s_gbuf, occ_pos_uv).xy), normalize(diff)) + 0.25);
 
             // ssfx_il.ps:103-104 - flora at the tap fades the contribution.
-            bool IsFlora = (abs(gbuf_unpack_mtl(sample_pos.w) - MAT_FLORA) <= MAT_FLORA_ELIPSON) || mat_flora;
+            bool IsFlora = (abs(gbuf_unpack_mtl(texture2D(s_gbuf, occ_pos_uv).w) - MAT_FLORA) <= MAT_FLORA_ELIPSON) || mat_flora;
             il_intensity *= 1.0 - saturate(IsFlora - u_ssfx_il_setup2.z);
 
             // ssfx_il.ps:108 (the non-MSAA arm), the light accumulator tap.

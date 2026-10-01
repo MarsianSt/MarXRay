@@ -70,10 +70,13 @@ SAMPLER2D(s_rimage, 4);
 // blue_noise, shaders\blue_noise (blender_blur.cpp:103), the per-pixel ray
 // jitter (screenspace_reflections.h:48-50).
 SAMPLER2D(blue_noise, 5);
-// env_s0 / env_s1, r2_T_envs0 / r2_T_envs1 (blender_blur.cpp:106-107), the
-// skybox base of the reflection (screenspace_reflections.h:259-265).
-SAMPLER2D(env_s0, 6);
-SAMPLER2D(env_s1, 7);
+// sky_s0 / sky_s1, tex_sky0 / tex_sky1 (effects_water.s:21-22), the skybox
+// base of the reflection. R4 declares them TextureCube
+// (screenspace_common.h:41-42) and this is the arm that reads them
+// (screenspace_common.h:253-254); stages 6/7 are the slots blender_blur.cpp
+// reserved for the skybox pair.
+SAMPLERCUBE(sky_s0, 6);
+SAMPLERCUBE(sky_s1, 7);
 
 // ssr_setup, screenspace_reflections.h:16 - Res | Blur | Temporal | Noise.
 // The reference binds the ps_ssfx_ssr console vector
@@ -107,9 +110,13 @@ uniform vec4 u_m_previous3;
 // blue-noise coordinate. The port spells it u_timer.
 uniform vec4 u_timer;
 
-// env_color, common.h - the tint and the cube blend factor
-// screenspace_reflections.h:264 reads.
-uniform vec4 u_env_color;
+// sky_color, shared/common.h:58 - .rgb the sky colour, .w the sky rotation
+// (screenspace_common.h:248/:256).
+uniform vec4 u_sky_color;
+// L_ambient, shared/common.h:39 - .w the skybox lerp factor
+// screenspace_common.h:256 reads. hmodel_ps.sc binds the same value as
+// u_ambient.
+uniform vec4 u_ambient;
 // screen_res, common.h - screenspace_reflections.h:49 scales the blue-noise
 // coordinate by the aspect ratio. The port binds it under the same name
 // ssfx_bloom_combine_ps.sc / ssfx_bloom_flares_ps.sc use.
@@ -177,14 +184,38 @@ vec3 SSFX_ray_intersect(RayTrace Ray)
     return vec3(depth_ray.x - depth_scene, depth_scene, len);
 }
 
-// screenspace_reflections.h:259-265, SSFX_calc_env, verbatim (m_inv_V is not
-// involved on this side; the direction is already world space).
-vec3 SSFX_calc_env(vec3 dir)
+// screenspace_common.h:79-92, SSFX_yaw_vector, verbatim. HLSL sincos has no
+// single GLSL/SPIR-V spelling, so the pair is written out; s = sin(Rot),
+// c = cos(Rot), and m_V is not involved.
+vec3 SSFX_yaw_vector(vec3 Vec, float Rot)
 {
-    vec3 env0 = texture2D(env_s0, dir).xyz;
-    vec3 env1 = texture2D(env_s1, dir).xyz;
+    float s = sin(Rot);
+    float c = cos(Rot);
 
-    return u_env_color.xyz * lerp(env0, env1, u_env_color.w);
+    // y-axis rotation matrix
+    mat3 rot_mat = mat3(
+        c, 0.0, s,
+        0.0, 1.0, 0.0,
+        -s, 0.0, c
+    );
+    return mul(rot_mat, Vec);
+}
+
+// screenspace_common.h:246-257, SSFX_calc_sky, verbatim. This is the arm that
+// actually compiles: screenspace_reflections.h:188-192 guards the env variant
+// with `#ifdef G_SSR_CHEAP_SKYBOX`, and settings_screenspace_SSR.h:12 has that
+// define commented out, so the `#else` arm - this one - is the live path.
+vec3 SSFX_calc_sky(vec3 dir)
+{
+    dir = SSFX_yaw_vector(dir, -u_sky_color.w); // Sky rotation
+
+    dir.y = (dir.y - max(cos(dir.x) * 0.65, cos(dir.z) * 0.65)) * 2.1; // Fix perspective
+    dir.y -= -0.35; // Altitude
+
+    vec3 sky0 = textureCube(sky_s0, dir).xyz;
+    vec3 sky1 = textureCube(sky_s1, dir).xyz;
+
+    return saturate(u_sky_color.xyz * 3.0) * lerp(sky0, sky1, u_ambient.w);
 }
 
 // screenspace_reflections.h:42-139, SSFX_ssr_fast_ray, verbatim for the
@@ -306,8 +337,9 @@ void SSFX_ScreenSpaceReflections(vec2 tc, vec4 P, vec3 N, float gloss, inout vec
     vec2 uvcoor = vec2(0.0);
 
     // :188-192. G_SSR_CHEAP_SKYBOX is commented out in
-    // settings_screenspace_SSR.h, so the SSFX_calc_env arm is the one that runs.
-    reflection = SSFX_calc_env(v2reflect) * u_ssfx_ssr_2.y * float(u_ssfx_is_underground.x == 0.0);
+    // settings_screenspace_SSR.h:12, so the #else arm runs - SSFX_calc_sky
+    // (screenspace_common.h:246-257), not SSFX_calc_env.
+    reflection = SSFX_calc_sky(v2reflect) * u_ssfx_ssr_2.y * float(u_ssfx_is_underground.x == 0.0);
 
     // :195-211
     if (all(notEqual(hit_uv.xy, vec2(0.0))))
