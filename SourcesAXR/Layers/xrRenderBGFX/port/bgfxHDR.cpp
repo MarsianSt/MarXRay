@@ -4285,22 +4285,33 @@ namespace bgfxHDR
         if (bgfxIsValid(s_spotSmapSampler) && bgfxIsValid(s_spotSmap))
             bgfx_set_texture(7, s_spotSmapSampler, s_spotSmap, 0);
         bgfx_submit(kAccumView, s_accumBaseProgram, 0, BGFX_DISCARD_ALL);
-
-        // The reflected / indirect element, accum_indirect.ps through
-        // CBlender_accum_reflected (blender_light_reflected.cpp:15), the last of
-        // the four writes rt_Accumulator takes. The reference reaches it from
-        // render_indirect (r2_R_lights.cpp:277-311) inside the same spot/point walk
-        // as accum_point / accum_spot, i.e. after the volumes above, which is where
-        // this draw sits. It is conditional twice over and therefore normally absent:
-        // CollectIndirectLights returns 0 unless R2FLAG_GI is set, and the reference
-        // returns just as early (`if (!ps_r2_ls_flags.test(R2FLAG_GI)) return;`).
-        // Same G-buffer stages as the two draws above (accum_base_ps.sc's 1 and 2;
-        // accum_indirect reads nothing else), same additive state, same target.
-        u32 indirectCount = 0;
-        SetIndirectUniforms(indirectCount);
-        if (indirectCount > 0 && bgfxIsValid(s_accumIndirectProgram))
-            bgfx_submit(kAccumView, s_accumIndirectProgram, 0, BGFX_DISCARD_ALL);
         return true;
+    }
+
+    // The reflected / indirect element, accum_indirect.ps through
+    // CBlender_accum_reflected (blender_light_reflected.cpp:15), the fourth and
+    // last of the writes rt_Accumulator takes. Deliberately NOT submitted from
+    // AccumPass above. The shader and its uniforms exist and are created and
+    // destroyed, so the element is ported and bound; the draw is held back because
+    // its source data does not exist in this build:
+    //
+    //   - R2FLAG_GI (xrRender_console.h:204, = 1<<6) is not in the ps_r2_ls_flags
+    //     initialiser (bgfxRenderCompat.cpp:69-89, the xrRender_console.cpp:247-264
+    //     copy), so the r2_gi console var is 0 and no config in gamedata/configs
+    //     sets it. The reference's only caller, CRender::render_indirect, returns on
+    //     exactly that test (r2_R_lights.cpp:277) and is never reached.
+    //   - light::gi_generate() (light_GI.cpp:9), the only producer of
+    //     light::indirect, has no caller in this layer, so indirect is empty even
+    //     with the flag forced on - and r2_R_lights.cpp:281-282 returns on that too.
+    //
+    // Wiring the submit would therefore be dead code that runs once per frame to
+    // discover there is nothing to draw. When the GI path is ported, this is the
+    // submit that goes into AccumPass after the accum_base draw above, with
+    // SetIndirectUniforms() feeding u_indirect / u_indirectCount and the same
+    // G-buffer stages (1 and 2) and additive state - see CollectIndirectLights()
+    // for the reference's own per-photon construction.
+    void AccumIndirectPass()
+    {
     }
 
     // The ambient half: hdiffuse, i.e. what hmodel() produces (combine_1.ps:166) and
