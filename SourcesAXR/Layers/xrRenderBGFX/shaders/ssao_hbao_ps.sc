@@ -343,13 +343,16 @@ float calc_hbao(float z, vec3 N, vec2 tc0, vec2 pos2d)
     vec3 rand_Dir = texelFetch(jitter4, ivec2(int(pos2d.x) & 63, int(pos2d.y) & 63), 0).xyz;
 
     // ssao_hbao.ps:349-356 - the footprint clamp, jittered by the noise's own
-    // .z so the surviving step count differs per pixel. maxNumSteps is a float2
-    // in the reference and the two lines below use it as a scalar; HLSL's
-    // implicit vector-to-float truncation takes .x, so it is spelled .x here.
-    float maxNumSteps = g_MaxFootprintUV / step_size;
+    // .z so the surviving step count differs per pixel. The reference declares
+    // `float maxNumSteps = g_MaxFootprintUV / step_size`, which is a float2
+    // folded into a float: HLSL truncates it to .x, and both the comparison and
+    // the floor() below then act on that scalar. GLSL has no such implicit
+    // vector-to-scalar truncation, so the division is taken on .x directly -
+    // the same value HLSL produces.
+    float maxNumSteps = g_MaxFootprintUV / step_size.x;
     if (maxNumSteps < numSteps)
     {
-        numSteps = floor(maxNumSteps.x + rand_Dir.z);
+        numSteps = floor(maxNumSteps + rand_Dir.z);
         numSteps = max(numSteps, 1.0);
         step_size = g_MaxFootprintUV / numSteps;
     }
@@ -369,12 +372,19 @@ float calc_hbao(float z, vec3 N, vec2 tc0, vec2 pos2d)
 
     // ssao_hbao.ps:369-373 - g_NumDir directions over 2*PI, delta how many of
     // them the screen-space cap actually left, and iNumDir the count that
-    // survives truncation of the division.
+    // survives truncation of the division. The reference writes
+    // `int iNumDir = ceil( int( g_NumDir / delta ) )`, i.e. it truncates the
+    // ratio to an int first and only then ceils the result - and since ceil() of
+    // a value that is already an integer is that integer, the two steps cancel
+    // and the whole expression is the truncation of the ratio. GLSL does not
+    // implicitly convert float to int in a declaration, so the truncation is
+    // spelled out here rather than routed through a constructor that would
+    // change the value.
     float ao = 0.0;
     float alpha = 2.0 * M_PI / g_NumDir;
     float delta = g_NumDir / numDirs;
 
-    int iNumDir = ceil(int(g_NumDir / delta));
+    int iNumDir = int(g_NumDir / delta);
 
     // ssao_hbao.ps:376-387, the non-VECTORIZED_CODE arm. rand_Dir.xy rotates
     // each direction by a per-pixel angle, which is what turns a fixed fan into

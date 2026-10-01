@@ -19,16 +19,12 @@ $input v_texcoord0
 // (r4.cpp:294, r4_rendertarget.cpp:838-842) is the half-resolution instance of
 // that same mechanism, and it is the state this port runs: u_ao_setup.x = 2 and
 // the target is dwWidth/2 x dwHeight/2. Everything below keeps the reference
-// arithmetic verbatim, including the `* ao_setup.x` / `/ ao_setup.x` pairs that
-// convert between the AO buffer and the full-resolution space; because bgfx
-// hands the pass a tc already normalised over the AO target, the incoming
-// v_texcoord0 is the full-resolution coordinate and is scaled by
-// 1.0 / u_ao_setup.x to reach the AO target's space. At u_ao_setup.x == 1 - the
-// only value the reference's own Pos2D arithmetic
-// (r4_rendertarget_phase_ssao.cpp:182-183 vs :32 of the shader) is consistent
-// with - both scalings are the identity and the port is bit-for-bit the
-// reference. See the block on s_prev_pos below for the one attachment the
-// reference gets from a separate full-resolution copy.
+// arithmetic verbatim, INCLUDING the `* ao_setup.x` / `/ ao_setup.x` pairs: R4's
+// incoming I.tc0 comes from a fullscreen quad whose max UV is 1/ScaleFactor
+// (r4_rendertarget_phase_ssao.cpp:180-183), i.e. it is normalised over the AO
+// target exactly as bgfx's v_texcoord0 is, and the `* ao_setup.x` at :31 is what
+// turns that into the [0,1] texture coordinate. It is NOT an identity the port
+// may replace with `* 1/ao_setup.x` - the two agree only at ao_setup.x == 1.
 
 // s_position: r2_RT_P, the packed G-buffer - attachment 2 of the scene FB,
 // written by the deffer writers as gbuf_pack_gbuffer(norm, viewZ, hemi, mtl)
@@ -82,6 +78,13 @@ uniform mat4 u_mP;
 // timers, shared/common.h / Blender_Recorder_StandartBinding.cpp:306-310,309 -
 // (t, t*10, t/10, sin t) with t = Device.dwTime. Only .x is read (:51).
 uniform vec4 u_timer;
+// pos_decompression_params, r3/common.h:49 - .xy are the horizontal and vertical
+// tangent of half the FOV, i.e. the two terms gbuffer_stage.h:128 reconstructs a
+// view-space position from: `P = float3(z * (pos2d * pp.zw - pp.xy), z)`.
+// ssfx_ao.ps:42 builds P that way and ssfx_ao.ps:97 rebuilds the sample's position
+// the same way, so the reconstruction below needs it. R4 feeds it from
+// cl_pos_decompress_params (r4.cpp:78-85).
+uniform vec4 u_pos_decompression_params;
 
 // SSFX_AO_QUALITY, r4.cpp:1647-1652, the clamp of ps_ssfx_ao_quality to [2,8];
 // the shipped value is 4 (xr_ioc_cmd.cpp:516). The reference unrolls the outer
@@ -152,14 +155,19 @@ bool is_sky(float depth)
 
 void main()
 {
-    // ssfx_ao.ps:31-32. I.tc0 is the full-resolution coordinate; the AO target is
-    // 1 / u_ao_setup.x of that, and every coordinate the reference derives from
-    // it (the position fetch, the history reprojection, the offset test) is in the
-    // AO target's space, i.e. the reference's `I.tc0.xy * ao_setup.x` with the
-    // viewport's own width standing in for ao_setup.x.
-    float res = 1.0 / max(u_ao_setup.x, 1.0);
-    float2 tc = v_texcoord0 * res;
-    float2 Pos2D = gl_FragCoord.xy;
+    // ssfx_ao.ps:31-32, verbatim. R4's I.tc0 is NOT a full-resolution coordinate:
+    // this pass's fullscreen quad is filled with p1 = 1/ScaleFactor
+    // (r4_rendertarget_phase_ssao.cpp:180-183), so I.tc0 runs over
+    // [0, 1/ao_setup.x] and the `* ao_setup.x` there is what recovers the [0,1]
+    // texture coordinate every fetch below wants. bgfx hands the pass a
+    // v_texcoord0 normalised over the AO target - the same [0, 1/ao_setup.x]
+    // R4's VB wrote - so the multiplication is the reference's own; inverting it
+    // to `* 1/ao_setup.x` collapses the sampled region into one corner.
+    // Pos2D likewise: R4's I.hpos is in AO-target pixels and the reference scales
+    // it up to full-resolution pixels, the space pos_decompression_params (a
+    // full-resolution half-FOV tangent) is expressed in.
+    float2 tc = v_texcoord0 * u_ao_setup.x;
+    float2 Pos2D = gl_FragCoord.xy * u_ao_setup.x;
 
     // ssfx_ao.ps:35-39, the non-MSAA branch of the position fetch: smp_nofilter,
     // i.e. one texel, no filtering. The two attachments of the scene FB are
@@ -248,9 +256,15 @@ void main()
                 vec4 sample_pos = texture2D(s_position, occ_pos_uv);
 
                 // ssfx_ao.ps:97, the difference between the reconstructed sample
-                // position and the one the ray asked for.
-                vec3 sample_p = texture2D(s_viewpos, occ_pos_uv).xyz;
-                vec3 diff = sample_p - occ_pos;
+                // position and the one the ray asked for. The reference does NOT
+                // read the position buffer back here: it re-runs its own
+                // reconstruction, gbuffer_stage.h:128, out of the sampled texel's
+                // depth and the Pos2D of the CENTRAL pixel above. The previous
+                // port read s_viewpos at occ_pos_uv instead, which also picks up
+                // the def_virtualh/2 normal offset the G-buffer writers bake into
+                // attachment 1 (gbuf_pack.h:104-117) and which the reference's
+                // reconstruction has no term for.
+                vec3 diff = float3(sample_pos.z * (Pos2D * u_pos_decompression_params.zw - u_pos_decompression_params.xy), sample_pos.z) - occ_pos;
 
                 // ssfx_ao.ps:100
                 float Dist = length(diff);
@@ -261,10 +275,17 @@ void main()
                 float AO = max(0.0, dot(gbuf_unpack_normal(sample_pos.xy), normalize(diff)) - 0.1)
                     * (1.0 / (1.0 + Dist * 3.0));
 
-                // ssfx_ao.ps:106-107, the flora branch. WeaponFactor is 1.0, so
-                // the conditional operator always takes the second arm.
+                // ssfx_ao.ps:106-107, the flora branch, verbatim. The condition selects WHICH
+                // sample is called flora; the ternary inside it does not modify
+                // AO at all when WeaponFactor is above zero - it takes AO back
+                // unchanged. WeaponFactor is 1.0 in this build (ssfx_ao.ps:56),
+                // so the whole statement is a no-op and the flora modulation the
+                // `else` arm spells out never runs, exactly as in R4. The
+                // previous port had it the other way round and applied the
+                // flora curve unconditionally, which is not what the reference
+                // computes at WeaponFactor = 1.0.
                 if (abs(gbuf_unpack_mtl(sample_pos.w) - MAT_FLORA) <= MAT_FLORA_ELIPSON || mat_flora)
-                    AO = (1.0 - smoothstep(0.0, 0.6, Dist)) * u_ao_setup2.z;
+                    AO = WeaponFactor > 0.0 ? AO : (1.0 - smoothstep(0.0, 0.6, Dist)) * u_ao_setup2.z;
 
                 // ssfx_ao.ps:110, the sky contributes nothing.
                 AO *= !is_sky(sample_pos.z);
@@ -307,20 +328,28 @@ void main()
     // ssfx_ao.ps:150, the magnitude of the reprojection.
     float vel = distance(current, previous);
 
-    // ssfx_ao.ps:153, the history, fetched in its own space: the reference
-    // divides the AO-space coordinate by ao_setup.x because its history target
-    // is the full-resolution r2_RT_ssfx_ao. Here the history is this pass's own
-    // target at the same reduced resolution, so the coordinate is the AO-space
-    // one and the reference's division is the same 1 / ao_setup.x that got the
-    // incoming tc there.
-    vec2 hist_tc = (v_texcoord0 - uv_rp * res);
-    vec4 prev = texture2D(ssfx_ao, hist_tc);
+    // ssfx_ao.ps:153 and :156-159. The two history attachments are addressed with
+    // DIFFERENT scalings in the reference and the difference is real:
+    //   ssfx_ao    .Sample(smp_linear, (tc - uv_rp) / ao_setup.x)   <- divided
+    //   s_prev_pos .Sample(smp_linear, (tc - uv_rp))                 <- not divided
+    //   outoffsrc  any((tc - uv_rp) < 0) + any((tc - uv_rp) > 1)     <- not divided
+    // `tc` is already the AO-target [0,1] coordinate (see :31 above), so the
+    // undivided form is used verbatim for s_prev_pos and for the bounds test, and
+    // the accumulated r2_RT_ssfx_ao history - which r4_rendertarget_phase_ssao.cpp
+    // :213-214 copies at FULL resolution - is addressed with the reference's
+    // `/ ao_setup.x`. The previous port applied the 1/ao_setup.x factor to all
+    // three and inverted the sense of the incoming tc, which cancels only when
+    // ao_setup.x == 1 and silently reads the wrong texel otherwise.
+    vec2 prev_tc = tc - uv_rp;
 
-    // ssfx_ao.ps:156, the previous frame's position, in the AO target's space.
-    vec4 prev_P = texture2D(s_prev_pos, hist_tc);
+    // ssfx_ao.ps:153
+    vec4 prev = texture2D(ssfx_ao, prev_tc / u_ao_setup.x);
+
+    // ssfx_ao.ps:156, the previous frame's position.
+    vec4 prev_P = texture2D(s_prev_pos, prev_tc);
 
     // ssfx_ao.ps:159, off-screen in either axis.
-    int outoffsrc = int(any(hist_tc < 0.0)) + int(any(hist_tc > 1.0));
+    int outoffsrc = int(any(prev_tc < 0.0)) + int(any(prev_tc > 1.0));
 
     // ssfx_ao.ps:162, the disocclusion: how far the depth moved between frames.
     float docc = abs(1.0 - P.z / prev_P.z);

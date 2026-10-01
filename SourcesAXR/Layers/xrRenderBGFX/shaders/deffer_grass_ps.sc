@@ -40,34 +40,101 @@ SAMPLER2D(u_texture, 0);
 // it.
 const float GBUF_MTL = 0.25;
 
+// deffer_grass.ps:15-21, DITHER_THRESHOLDS, the 4x4 ordered dither matrix,
+// verbatim - the sixteen fractions are kept in the reference's own order because
+// the index below addresses them by Bayer position.
+const float DITHER_THRESHOLDS[16] =
+{
+    1.0 / 17.0,  9.0 / 17.0,  3.0 / 17.0, 11.0 / 17.0,
+    13.0 / 17.0,  5.0 / 17.0, 15.0 / 17.0,  7.0 / 17.0,
+    4.0 / 17.0, 12.0 / 17.0,  2.0 / 17.0, 10.0 / 17.0,
+    16.0 / 17.0,  8.0 / 17.0, 14.0 / 17.0,  6.0 / 17.0
+};
+
 void main()
 {
     vec4 base = texture2D(u_texture, v_texcoord0);
     if (u_grassAlpha.y > 0.5 && base.w < u_grassAlpha.x)
         discard;
-    // Forward fog removed: single fog layer in combine (Anomaly).
+
+    // deffer_grass.ps:90-97, the ordered-dither clip.
+    //
+    //   float4 Postc   = mul(m_P, float4(I.position.xyz, 1));
+    //   float2 tc      = (Postc.xy / Postc.w) * float2(0.5f, -0.5f) + 0.5f;
+    //   float2 dither_uv = tc * screen_res.xy;
+    //   uint  dither_idx = (uint(dither_uv.x) % 4) * 4 + uint(dither_uv.y) % 4;
+    //   clip(I.M1.x - DITHER_THRESHOLDS[dither_idx]);
+    //
+    // `tc * screen_res` is the projection of the fragment through m_P back into
+    // framebuffer pixels, i.e. the fragment's own pixel coordinate - which is
+    // exactly what gl_FragCoord carries, so no m_P / screen_res uniform is needed
+    // to reproduce it (the R4 pair cancels; they are not two independent inputs).
+    vec2 dither_uv = gl_FragCoord.xy;
+    int dither_idx = int(dither_uv.x) % 4 * 4 + int(dither_uv.y) % 4;
+
+    // I.M1.x is xform[0].x = data.w (deffer_grass.vs:107), the per-blade grass
+    // alpha. The reference takes it through the xform matrix, but the port's
+    // vertex stage folds xform's three rows into a single eye-space normal
+    // varying (v_viewNormal) and has no varying left to carry the .x component.
+    // It also cannot be a uniform: bgfxDetails.cpp:643 fills the whole c_exdata
+    // row with a LITERAL 1.f for .w, so every blade's grass alpha is 1.0 here.
+    // With I.M1.x == 1.0 the reference's own clip is `1.0 - DITHER_THRESHOLDS[..]`
+    // and the largest entry of the matrix is 16.0/17.0 < 1.0, so the test can
+    // never fire on this binding - the gate is provably a no-op and is spelled
+    // with the value the binder supplies rather than left out silently. Giving
+    // it a real per-blade alpha needs c_exdata[].w populated AND a new varying in
+    // varying.def.sc, both of which are outside this task's file set.
+    float grass_alpha = 1.0;
+
+    // clip() has no fixed-function counterpart, so it is the discard the rest of
+    // the port's writers use (deffer_base_flat_ps.sc:37).
+    if (grass_alpha < DITHER_THRESHOLDS[dither_idx])
+        discard;
+
     // deffer_grass.ps:135  float4(S.base.rgb, S.gloss). S.gloss comes out of
     // the s_bump sample (sload.h: S.gloss = Nu.x), which has no port binding
     // yet (PORT: grass bump) - meanwhile the albedo alpha carries def_gloss
     // (common_defines.h:6), the value the resolve spends as alb_gloss.w, so a
     // texture alpha never leaks into the gloss channel.
     gl_FragData[0] = vec4(base.rgb, 2.0 / 255.0);
+
     // Position G-buffer (Anomaly gbuf position): view-space position.
+    //
+    // deffer_grass.ps:127 writes `I.position.xyz + Ne*S.height*def_virtualh` here,
+    // not the view-space position bare as the port had it. def_virtualh is
+    // 0.05f (common_defines.h:9) and S.height is the bump map's height
+    // (sload.h:155, s_bumpX.Sample(...).w), so the offset is the surface height
+    // along the normal - the same normal-offset intent the flat writers spell as
+    // the literal `Ne.xyz*def_virtualh/2.h` (deffer_base_flat_ps.sc:47). It is
+    // NOT reproduced here: S.height comes out of s_bumpX, which the port does not
+    // bind, and a constant stand-in would be a guess rather than the reference.
+    // See the report: this needs an s_bumpX sampler plus its C++ binding.
     gl_FragData[1] = vec4(v_viewPos, 1.0);
     // Packed G-buffer, AXR f_deffer::position (gbuffer_stage.h:7), with the hemi
     // the vertex stage produced (deffer_grass.vs:115 -> I.position.w, read back
     // at deffer_grass.ps:118 `float h = I.position.w;`).
     //
-    // The reference adds one more term to the normal here, deffer_grass.ps:70-79
-    //   S.normal.xy *= max(5.0f * rain_params.y, 3.0f);
-    //   float3 fN = mul(m_WV, float3(S.normal.x, 1.0f, S.normal.y));
-    //   fN = normalize(fN);
-    //   float3 Ne = float3(I.M1.z, I.M2.z, I.M3.z) + fN;   // I.M*.z = the eye-space
-    //   Ne = normalize(Ne);                              // terrain normal of :97
-    // i.e. it tilts the terrain normal by the *_bump map the shader binds
-    // (details_blend.s:14  s_bump = "levels\\<lvl>\\" .. t_base .. "_bump"). That
-    // map does not exist in this level's data (the jupiter archive holds only
-    // levels/jupiter/build_details.dds, no build_details_bump), so the term has
-    // no source here and is NOT replaced by a guessed constant.
+    // The reference adds two more terms to the normal here, and both are absent
+    // here for the same single reason - no bump sampler:
+    //
+    // (b) deffer_grass.ps:70-79, the rain tilt. `S.normal.xy *= max(5*rain,3)`
+    //     then `fN = mul(m_WV, float3(S.normal.x, 1, S.normal.y))`, normalized.
+    //     S.normal is the *_bump map's normal (sload.h:189, unpack_normal(Nu.wzy)),
+    //     so this needs s_bump AND rain_params.y. Neither exists in the port:
+    //     deffer_grass_ps.sc has no s_bump sampler, and no uniform carries the
+    //     rain amount to this program (bgfxDetails.cpp binds only u_grassParams /
+    //     u_grassInt / u_grassAlign / benders_*). The tilt is therefore NOT
+    //     applied rather than faked with a constant normal.
+    //
+    // (d) deffer_grass.ps:88, `S.gloss = def_gloss;` — overwritten below.
+    //     Actually :88 ASSIGNS def_gloss, so it is the same 2/255 the port
+    //     already writes and needs no bump; only the SSFX_FLORAFIX arm at :104
+    //     would have replaced it with a lerp of ssfx_florafixes_1, and that arm
+    //     is dead (see the ms/MAT_FLORA note above).
+    //
+    // With fN absent, `Ne = normalize(I.M1.z, I.M2.z, I.M3.z) + fN` reduces to the
+    // eye-space terrain normal the vertex stage already produced - which is what
+    // v_viewNormal carries, so the port's normal is the reference's normal with
+    // the bump term dropped, not a different normal.
     gl_FragData[2] = gbuf_pack_gbuffer(normalize(v_viewNormal), v_viewPos.z, v_hemi, GBUF_MTL);
 }
