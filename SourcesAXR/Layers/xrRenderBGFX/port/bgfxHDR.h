@@ -118,6 +118,14 @@ namespace bgfxHDR
     // reason SSAO has none. order[] in bgfxRenderDeviceRender::Begin places both
     // between kSsaoView and kResolveView, which is the reference's position.
     const bgfx_view_id_t kAccumView = 36;
+    // r2_RT_smap_depth_minmax (r4_rendertarget.cpp:640), written by
+    // CRenderTarget::create_minmax_SM (r4_rendertarget_create_minmaxSM.cpp:3-28)
+    // and read only by SE_SUN_NEAR_MINMAX
+    // (blender_light_direct.cpp:110/:121). The reference submits it between the
+    // caster pass and accum_direct (r2_R_sun.cpp:980-984), so order[] puts it
+    // right after the two shadow maps and before the scene. Id 38 is free - 20 and
+    // 35 are not in this table either, but they belong to the passes that own them.
+    const bgfx_view_id_t kSunMinmaxView = 38;
     // The ambient half, hdiffuse: what hmodel() produces (combine_1.ps:166) and what
     // the SSAO factor scales (combine_1.ps:183). In the reference this is code inside
     // combine_1, not a target; it is a target here so the ambient is a finished value

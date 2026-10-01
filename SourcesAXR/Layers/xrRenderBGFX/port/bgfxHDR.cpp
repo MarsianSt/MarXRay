@@ -1246,6 +1246,8 @@ s_hdrSampler = BGFX_INVALID_HANDLE;
             bgfx_destroy_program(s_resolveProgram);
         if (bgfxIsValid(s_accumSunProgram))
             bgfx_destroy_program(s_accumSunProgram);
+        if (bgfxIsValid(s_accumSunMinmaxProgram))
+            bgfx_destroy_program(s_accumSunMinmaxProgram);
         if (bgfxIsValid(s_accumBaseProgram))
             bgfx_destroy_program(s_accumBaseProgram);
         if (bgfxIsValid(s_accumIndirectProgram))
@@ -1289,7 +1291,8 @@ s_hdrSampler = BGFX_INVALID_HANDLE;
         if (bgfxIsValid(s_indirect))
             bgfx_destroy_uniform(s_indirect);
         s_resolveProgram = BGFX_INVALID_HANDLE;
-        s_accumSunProgram = BGFX_INVALID_HANDLE;
+s_accumSunProgram = BGFX_INVALID_HANDLE;
+        s_accumSunMinmaxProgram = BGFX_INVALID_HANDLE;
         s_accumBaseProgram = BGFX_INVALID_HANDLE;
         s_accumIndirectProgram = BGFX_INVALID_HANDLE;
         s_ambientProgram = BGFX_INVALID_HANDLE;
@@ -2380,6 +2383,7 @@ s_hdrSampler = BGFX_INVALID_HANDLE;
             bgfxIsValid(s_envCube0) && bgfxIsValid(s_envCube1) && bgfxIsValid(s_cubeValid) &&
             bgfxIsValid(s_lightCount) && bgfxIsValid(s_lights) && bgfxIsValid(s_lightParams) &&
             bgfxIsValid(s_accumSunProgram) && bgfxIsValid(s_accumBaseProgram) &&
+            (!UseSunMinmax() || bgfxIsValid(s_accumSunMinmaxProgram)) &&
             bgfxIsValid(s_ambientProgram) && bgfxIsValid(s_accumSampler) &&
             bgfxIsValid(s_ambientSampler))
             return true;
@@ -3069,6 +3073,128 @@ s_hdrSampler = BGFX_INVALID_HANDLE;
                 sqrtf(1.f / s_lightData[3]) / 0.95f,
                 atanf(s_lightParamData[1]) * 2.f);
         }
+    }
+
+    // Feeds accum_indirect_ps.sc with this frame's per-photon area lights. This is
+    // CRender::render_indirect (r2_R_lights.cpp:274-313) and CRenderTarget::
+    // accum_reflected (r4_rendertarget_accum_reflected.cpp) collapsed into one
+    // loop, the same way CollectDynamicLights above collapsed accum_point/accum_spot:
+    // the reference synthesises a whole `light LIGEN` per photon, draws a volume for
+    // it and rebinds the cbuffer, and only three vectors of that object ever reach
+    // the shader. Everything else (cone = PI, no shadow, xform_calc, the scissor, the
+    // stencil, the per-draw blend state) is draw plumbing this port has no use for,
+    // because accum_indirect_ps.sc evaluates the same term per pixel.
+    //
+    // Every value is the reference's own expression:
+    //   LI.E       photon energy, sorted and normalised by light::gi_generate
+    //              (light_GI.cpp:52-65) to sum to ps_r2_GI_refl
+    //   LIE        = L->color.intensity() * LI.E - the energy clip test at
+    //              ps_r2_GI_clip, and the Emax of the range solve
+    //   colour     = L->color.rgb * LI.E (render_indirect's `T.set(...).mul(LI.E)`;
+    //              note LI.E and not LIE - the intensity() weighting is in the range)
+    //   range     = (Emax - Emin)/Emin with Emin = 1/255, the comment's own
+    //              "approximate energy by linear falloff Emax/(1+x) = Emin" solve,
+    //              rejected below x < 0.1
+    //   position  = LI.P, the photon hit point
+    //   direction = LI.D, normalized by set_rotation (light.cpp:161-166) and then
+    //              transformed as a direction into view space and re-normalized
+    //              (r4_rendertarget_accum_reflected.cpp:41-43). That vector is the
+    //              shader's `hemi` factor - which way the photon bounced.
+    u32 CollectIndirectLights(float* _indirect, u32 _capacity)
+    {
+        // r2_R_lights.cpp:277, the guard the whole element hangs off. R2FLAG_GI is
+        // not in the ps_r2_ls_flags initialiser (bgfxRenderCompat.cpp:69-89, the
+        // xrRender_console.cpp:247-264 copy), so the r2_gi console var defaults to 0
+        // and this returns zero in the shipped configuration - as the reference does.
+        if (!ps_r2_ls_flags.test(R2FLAG_GI))
+            return 0;
+        if (!g_pGameLevel || !g_SpatialSpace)
+            return 0;
+
+        // The same 100 m box the point/spot walk uses (ps_r__opt_dist): the photons
+        // were generated from lights inside it and their radius is the light's own,
+        // so nothing else can be visible.
+        const float kOptDist = 100.f;
+        const Fvector bb_size = { kOptDist, kOptDist, kOptDist };
+        g_SpatialSpace->q_box(RImplementation.lstSpatial, 0, STYPE_LIGHTSOURCE, Device.vCameraPosition, bb_size);
+
+        u32 count = 0;
+        const float Emin = 1.f / 255.f;                     // r2_R_lights.cpp:305
+        for (u32 i = 0; i < (u32)RImplementation.lstSpatial.size(); ++i)
+        {
+            if (count >= _capacity)
+                break;
+            ISpatial* spatial = RImplementation.lstSpatial[i];
+            if (!spatial)
+                continue;
+            light* L = (light*)(spatial->dcast_Light());
+            if (!L)
+                continue;
+            // render_indirect's own gate, `if (Lvec.empty()) return;` (:281-282).
+            const xr_vector<light_indirect>& Lvec = L->indirect;
+            if (Lvec.empty())
+                continue;
+
+            const float LE = L->color.intensity();         // r2_R_lights.cpp:283
+            for (u32 it = 0; it < Lvec.size() && count < _capacity; ++it)
+            {
+                const light_indirect& LI = Lvec[it];
+
+                const float LIE = LE * LI.E;                // r2_R_lights.cpp:287
+                if (LIE < ps_r2_GI_clip)                   // :288
+                    continue;
+
+                // range, r2_R_lights.cpp:301-308. The reference computes this on the
+                // synthetic LIGEN and accum_reflected spends it as
+                // att_factor = 1/(att_R*att_R) with att_R = range (:87-88). No 0.95
+                // factor here, unlike the point/spot accumulators: the q-linear form
+                // of accum_indirect.ps:26 is the reference's own and :87-88 is the
+                // only place the factor is built.
+                const float x = (LIE - Emin) / Emin;
+                if (x < 0.1f)                              // :306
+                    continue;
+
+                Fvector L_pos, L_dir;
+                Device.mView.transform_tiny(L_pos, LI.P);  // accum_reflected:41
+                Device.mView.transform_dir(L_dir, LI.D);   // :42
+                L_dir.normalize_safe();                    // :43
+
+                float* p = _indirect + count * 12;
+                p[0] = L_pos.x;
+                p[1] = L_pos.y;
+                p[2] = L_pos.z;
+                p[3] = 1.f / (x * x);
+                // T.set(L->color.r, L->color.g, L->color.b).mul(LI.E) -> set_color,
+                // r2_R_lights.cpp:290-292. The reference also binds L_spec
+                // (accum_reflected:47); accum_indirect.ps has no specular term and
+                // never reads the .w, so it is carried as 0 rather than as
+                // u_diffuse2s(L_clr) - it cannot change the result.
+                p[4] = L->color.r * LI.E;
+                p[5] = L->color.g * LI.E;
+                p[6] = L->color.b * LI.E;
+                p[7] = 0.f;
+                // `direction`, the shader's own file-scope global (accum_indirect.ps:8),
+                // bound at accum_reflected:48 as the normalized view-space L_dir.
+                p[8] = L_dir.x;
+                p[9] = L_dir.y;
+                p[10] = L_dir.z;
+                p[11] = 0.f;
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    void SetIndirectUniforms(u32& _count)
+    {
+        _count = 0;
+        if (!bgfxIsValid(s_indirectCount) || !bgfxIsValid(s_indirect))
+            return;
+        s_indirectData.assign(4 * 3 * kMaxIndirectLights, 0.f);
+        _count = CollectIndirectLights(s_indirectData.data(), kMaxIndirectLights);
+        const float count4[4] = { (float)_count, 0.f, 0.f, 0.f };
+        bgfx_set_uniform(s_indirectCount, count4, 1);
+        bgfx_set_uniform(s_indirect, s_indirectData.data(), 3 * kMaxIndirectLights);
     }
 }
 
@@ -4004,11 +4130,66 @@ namespace bgfxHDR
     // D3DBLEND_ONE/D3DBLEND_ONE pair every one of those r_Pass calls declares with
     // blend = o.fp16_blend and dest = D3DBLEND_ONE - and the target is cleared to
     // {0,0,0,0} first, the r4_rendertarget_phase_accumulator.cpp:37-38 clear.
+    bool SunMinmaxPass()
+    {
+        if (!EnsureSunMinmax())
+            return false;
+        if (!bgfxIsValid(s_shadowMap))
+            return false;
+
+        const u32 size = kSunSmapSize / 4;
+        static const float s_minmaxIdentity[16] =
+        {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        bgfx_set_view_frame_buffer(kSunMinmaxView, s_smapMinmaxFb);
+        bgfx_set_view_rect(kSunMinmaxView, 0, 0, (int)size, (int)size);
+        // dx11MinMaxSMBlender.cpp:11-18 - the whole point of the target is that it
+        // holds the sentinel -maxz, so no clear may erase the "fully occluded"
+        // verdict the reduction writes, and the reference clears nothing either.
+        bgfx_set_view_clear(kSunMinmaxView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kSunMinmaxView, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(kSunMinmaxView, s_minmaxIdentity, s_minmaxIdentity);
+        bgfx_touch(kSunMinmaxView);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        if (!AllocResolveTriangle(tvb))
+            return false;
+
+        // smp_nofilter, no depth test, no blending (create_minmaxSM.cpp:3-28).
+        bgfx_set_state(BGFX_STATE_WRITE_RGB, 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+        // s_smap = r2_RT_smap_depth at stage 0, SMAP_size through u_shadowParams.x,
+        // exactly as every other consumer of the sun map sees it.
+        bgfx_set_texture(0, s_smapSampler, s_shadowMap, 0);
+        SetShadowUniforms();
+        bgfx_submit(kSunMinmaxView, s_minmaxProgram, 0, BGFX_DISCARD_ALL);
+        return true;
+    }
+
+    // rt_Accumulator, the AXR r2_RT_accum. Two draws, one target, additive -
+    // exactly the pair of accumulations the reference makes into it:
+    //   accum_sun_near_ps.sc  the sun lobe, blender_light_direct.cpp:24
+    //   accum_base_ps.sc      the point / spot volumes, blender_light_point.cpp:28
+    //                          and blender_light_spot.cpp:28
+    // Both are submitted with BLEND ADD - src ONE / dst ONE, which is the
+    // D3DBLEND_ONE/D3DBLEND_ONE pair every one of those r_Pass calls declares with
+    // blend = o.fp16_blend and dest = D3DBLEND_ONE - and the target is cleared to
+    // {0,0,0,0} first, the r4_rendertarget_phase_accumulator.cpp:37-38 clear.
     bool AccumPass()
     {
         if (!bgfxIsValid(s_hdrAccumFb) || !bgfxIsValid(s_accumSunProgram) ||
             !bgfxIsValid(s_accumBaseProgram))
             return false;
+
+        // r4_rendertarget_accum_direct.cpp:41-42 swaps the element whenever the
+        // min/max reduction is in play, so the reduction runs first and the swap
+        // decides which program the sun draw below uses. With SUN_QUALITY <= 2 both
+        // halves are off (UseSunMinmax) and the nominminmax element stands unchanged.
+        const bool sunMinmax = bgfxIsValid(s_accumSunMinmaxProgram) && SunMinmaxPass();
 
         const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         BindLightingView(kAccumView, s_hdrAccumFb, BGFX_CLEAR_COLOR);
@@ -4044,7 +4225,20 @@ namespace bgfxHDR
         // two arms are the reference's #ifdef USE_R2_STATIC_SUN pair and exactly one
         // of them runs, so this draw is skipped rather than zeroed.
         if (!::r2_sun_static)
-            bgfx_submit(kAccumView, s_accumSunProgram, 0, BGFX_DISCARD_ALL);
+        {
+            // SE_SUN_NEAR_MINMAX (blender_light_direct.cpp:110) instead of
+            // SE_SUN_NEAR (:24). Both read s_smap at stage 5; the min/max element
+            // additionally reads the reduction SunMinmaxPass() just wrote, at
+            // s_smap_minmax = r2_RT_smap_depth_minmax (blender_light_direct.cpp:121),
+            // stage 6 - the only stage this pass adds.
+            if (sunMinmax)
+            {
+                bgfx_set_texture(6, s_smapMinmaxSampler, s_smapMinmax, 0);
+                bgfx_submit(kAccumView, s_accumSunMinmaxProgram, 0, BGFX_DISCARD_ALL);
+            }
+            else
+                bgfx_submit(kAccumView, s_accumSunProgram, 0, BGFX_DISCARD_ALL);
+        }
 
         // The local sources, i.e. accum_omni_unshadowed.ps / accum_spot_unshadowed.ps
         // over the volumes accum_point / accum_spot would have drawn. Same target,
@@ -4056,6 +4250,21 @@ namespace bgfxHDR
         if (bgfxIsValid(s_spotSmapSampler) && bgfxIsValid(s_spotSmap))
             bgfx_set_texture(7, s_spotSmapSampler, s_spotSmap, 0);
         bgfx_submit(kAccumView, s_accumBaseProgram, 0, BGFX_DISCARD_ALL);
+
+        // The reflected / indirect element, accum_indirect.ps through
+        // CBlender_accum_reflected (blender_light_reflected.cpp:15), the last of
+        // the four writes rt_Accumulator takes. The reference reaches it from
+        // render_indirect (r2_R_lights.cpp:277-311) inside the same spot/point walk
+        // as accum_point / accum_spot, i.e. after the volumes above, which is where
+        // this draw sits. It is conditional twice over and therefore normally absent:
+        // CollectIndirectLights returns 0 unless R2FLAG_GI is set, and the reference
+        // returns just as early (`if (!ps_r2_ls_flags.test(R2FLAG_GI)) return;`).
+        // Same G-buffer stages as the two draws above (accum_base_ps.sc's 1 and 2;
+        // accum_indirect reads nothing else), same additive state, same target.
+        u32 indirectCount = 0;
+        SetIndirectUniforms(indirectCount);
+        if (indirectCount > 0 && bgfxIsValid(s_accumIndirectProgram))
+            bgfx_submit(kAccumView, s_accumIndirectProgram, 0, BGFX_DISCARD_ALL);
         return true;
     }
 

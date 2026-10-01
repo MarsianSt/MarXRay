@@ -741,7 +741,7 @@ void bgfxRenderDeviceRender::Begin()
     //     (r4_rendertarget_phase_ss_sunshafts.cpp:37, :59, :84, :109, :136), and
     //     bgfx binds per view, copied once per frame (bgfx.cpp:2951). They keep
     //     the reference draw order here.
-    const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSpotSmapView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
+    const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSpotSmapView, bgfxHDR::kSunMinmaxView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
         bgfxHDR::kWallmarkView, bgfxHDR::kSkyView,
         bgfxHDR::kSsaoView, bgfxHDR::kAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
         bgfxHDR::kCombineView,
