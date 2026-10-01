@@ -25,14 +25,27 @@ $input v_texcoord0
 // bloom_build.ps:46 writes in the HIGH domain; the x9 is therefore the
 // high -> pre-tonemap undo, and the result lands in the sRGB domain.
 //
-// KNOWN DEVIATION, kept as is (it predates the split-HDR work and is unchanged by
-// this rename): the reference feeds the four corners from the vertex buffer, built
-// by r4_rendertarget_phase_luminance.cpp:39-44 as
+// The reference feeds the four corners from the vertex buffer, built by
+// r4_rendertarget_phase_luminance.cpp:39-44 as
 //   one = 2/BLOOM_size, half = 1/BLOOM_size,
 //   a_0 = half, a_1 = half + one   (and the y halves likewise for a_2 / a_3),
-// i.e. taps at +/- 1.0 texel of the output centre, each bilinear filter covering
-// 2x2, for the reference's 4x4 = 16p area. This port uses a +/- 0.25 texel box.
-// Correcting the offset is a rendering change and is deliberately NOT made here.
+// with b_k = 1 + a_k, i.e. each tap's bilinear filter spans exactly one source
+// texel and the two taps in an axis sit 2 texels apart, a_0/a_2 landing one texel
+// before the output pixel's 4-texel block centre and a_1/a_3 one texel after it.
+// So the reference's grid is +/- 1.0 texel about the output centre, and the four
+// bilinear taps cover the reference's 4x4 = 16p area. u_texel is the SOURCE texel
+// (bgfxHDR.cpp:2556), so the grid here is u_texel * 1.0; the +/- 0.25 texel box this
+// pass used before was four times too tight and reduced pass 0 to a near point
+// sample. The port's screen-space triangle carries one uv, so the vertex-buffer
+// corners are reproduced as uv + offset exactly as below.
+//
+// The four taps go out UNWEIGHTED, one per channel: bloom_luminance_1.ps:38-41
+// writes final.x/y/z/w = luminance(I.Tex0..Tex3) and never averages them, and
+// bloom_luminance_2.ps:18-22 / bloom_luminance_3.ps:10-14 read them back with
+// dot(float4, 1/4). Averaging here (as the port did) and then taking .r downstream
+// happens to be numerically the same value, but it discards three quarters of the
+// data the reference keeps per texel; matching the reference keeps the pass
+// self-describing and makes the dot/4 in the next two passes mean what it says.
 SAMPLER2D(s_image, 0);
 uniform vec4 u_texel;
 
@@ -46,11 +59,12 @@ float luminance(vec2 _tc)
 
 void main()
 {
-    vec2 offset = u_texel.xy * 0.25;
+    // r4_rendertarget_phase_luminance.cpp:39-44, the +/- 1 texel grid.
+    vec2 offset = u_texel.xy;
     vec2 uv = v_texcoord0;
-    float a = luminance(uv + vec2(-offset.x, -offset.y));
-    float b = luminance(uv + vec2( offset.x, -offset.y));
-    float c = luminance(uv + vec2(-offset.x,  offset.y));
-    float d = luminance(uv + vec2( offset.x,  offset.y));
-    gl_FragColor = vec4((a + b + c + d) * 0.25, 0.0, 0.0, 1.0);
+    float a = luminance(uv + vec2(-offset.x, -offset.y)); // bloom_luminance_1.ps:38, I.Tex0
+    float b = luminance(uv + vec2( offset.x, -offset.y)); // :39, I.Tex1
+    float c = luminance(uv + vec2(-offset.x,  offset.y)); // :40, I.Tex2
+    float d = luminance(uv + vec2( offset.x,  offset.y)); // :41, I.Tex3
+    gl_FragColor = vec4(a, b, c, d); // :38-41, four taps into RGBA, no averaging
 }

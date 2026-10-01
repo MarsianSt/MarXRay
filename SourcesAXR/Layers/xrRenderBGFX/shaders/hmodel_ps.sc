@@ -163,6 +163,8 @@ const float MAT_FLORA_ELIPSON = 0.04;
 // is 0.5). METALNESS_SOFTNESS is absent on purpose: the reference only uses it in
 // commented-out lines (pbr_brdf.h:31, :38).
 const float ALBEDO_BOOST = 0.5;
+// pbr_settings.h:19
+const float ALBEDO_AMOUNT = 1.00;
 const float ROUGHNESS_LOW = 0.5;
 const float ROUGHNESS_HIGH = 1.0;
 const float ROUGHNESS_POW = 1.0;
@@ -205,9 +207,33 @@ vec3 calc_albedo_boost(vec3 albedo)
     return Soft_Light(albedo, blend);
 }
 
-// pbr_brdf.h:78-108 calc_specular, complete. calc_albedo (pbr_brdf.h:56-76) is
-// deliberately not ported: it feeds the ambient *diffuse* lobe, which is taken from
-// SRGBToLinearC(D.rgb) directly instead, as lmodel.h:119 does for the sun.
+// pbr_brdf.h:56-76 calc_albedo, the albedo hmodel.h:33 hands to the ambient
+// diffuse arm. It is NOT SRGBToLinear(alb_gloss.rgb): the raw rgb goes through
+// calc_albedo_boost (Soft_Light against a luminance-weighted blend), the metal arm
+// uses a screen-blend variant that strips highlights, and only then is the pair
+// linearised and lerped by metalness, with ALBEDO_AMOUNT (pbr_settings.h:19, 1.00)
+// as the final multiplier - a plain multiplier, not a substitute for the chain.
+// The screen_contrib term is componentwise against a scalar lerp, so it is spelled
+// mix(vec3(lum), screen_contrib, 0.5) here.
+vec3 calc_albedo(vec4 alb_gloss, float material_ID)
+{
+    float metalness = calc_metalness(alb_gloss, material_ID);
+
+    vec3 albedo = calc_albedo_boost(alb_gloss.rgb);
+
+    vec3 screen_contrib = albedo;
+    screen_contrib = (1.0 - (1.0 - screen_contrib) * (1.0 - screen_contrib)) -
+                     mix(vec3(dot(screen_contrib, LUMINANCE)), screen_contrib, 0.5);
+
+    albedo = SRGBToLinearC(albedo);
+    screen_contrib = SRGBToLinearC(screen_contrib);
+
+    vec3 albedo_metal = screen_contrib;
+
+    return saturate(lerp(albedo, albedo_metal, metalness) * ALBEDO_AMOUNT);
+}
+
+// pbr_brdf.h:78-108 calc_specular, complete.
 vec3 calc_specular(vec4 alb_gloss, float material_ID)
 {
     float metalness = calc_metalness(alb_gloss, material_ID);
@@ -360,20 +386,40 @@ void main()
     // defines (r4.cpp:1365-1371, ps_r_ssao = 3).
     vec3 occ = compute_colored_ao(texture2D(s_occ, tc).x, D.rgb);
 
-    // lmodel.h:118-120 - the resolve linearises the G-buffer albedo before it
-    // modulates anything.
-    vec3 albedo = SRGBToLinearC(D.rgb);
-
     // The G-buffer diffuse the reference hands to hmodel as alb_gloss: combine_1.ps:
     // 88 D = float4(gbd.C, gbd.gloss), i.e. rgb + the gloss channel the writers pack
     // (def_gloss for solid/particle/skin, G for terrain, S.gloss for grass).
+    // combine_1.ps:95-103, the distance gloss fix for flora. The branch is LIVE:
+    // the only definition of SSFX_NEWGLOSS in the reference tree is
+    // r3/check_screenspace_NEWGLOSS.h (a standalone header), and the header
+    // combine_1.ps:8 actually pulls in is check_screenspace.h, which defines
+    // SSFX_SSR alone. Nothing in the R4 sources defines SSFX_NEWGLOSS, so
+    // `#ifndef SSFX_NEWGLOSS` is true and the fix runs.
+    //
+    // In the reference it sits in combine_1.ps, ahead of hmodel() at :164, and it
+    // scales the same D.a this pass samples - so folding it in here reproduces it
+    // for the ambient half this pass owns. The reference's own test is
+    // `abs(P.w - MAT_FLORA) <= 0.05` - 0.05, not MAT_FLORA_ELIPSON - and it runs on
+    // the RAW gbd.mtl (combine_1.ps:87, :106 re-reads it), so no terrain remap.
+    // P.z is the view-space depth both are taken from (combine_1.ps:88/:194).
     vec4 alb_gloss = D;
+    if (abs(mtl - MAT_FLORA) <= 0.05)
+    {
+        float fAtten = 1.0 - smoothstep(0.0, 50.0, P.z); // combine_1.ps:100
+        alb_gloss.a *= fAtten * fAtten; // combine_1.ps:101
+    }
 
-    // hmodel.h:33-35 first overwrite the material: `m_terrain = abs(m - 0.95) <=
-    // 0.04; if (m_terrain) m = 0;` - the whole of hmodel's albedo / specular / rough
-    // then runs at the terrain's 0 id, not 0.95.
+    // hmodel.h:27-33 - the material id is first clobbered for terrain and only then
+    // does calc_albedo see it, so the ambient albedo runs at the terrain's 0 id.
     float lobeMtl = (u_sunStatic.x > 0.5) ? XMATERIAL : mtl;
     float mAmbient = (abs(lobeMtl - 0.95) <= 0.04) ? 0.0 : lobeMtl;
+
+    // hmodel.h:33 - `float3 albedo = calc_albedo(alb_gloss, m);`, the value
+    // hmodel.h:147 adds as `env_d*(albedo*1.0f)`. NOT SRGBToLinear(D.rgb): the
+    // reference applies calc_albedo_boost and the metal-lerp from
+    // pbr_brdf.h:56-76 first, so the plain linearisation the port used to take
+    // here deviated from the reference ambient diffuse everywhere.
+    vec3 albedo = calc_albedo(alb_gloss, mAmbient);
 
     // hmodel.h:47-48 - nw = normalize(mul(m_inv_V, normal)), world space, the space
     // the ambient cube is oriented in.

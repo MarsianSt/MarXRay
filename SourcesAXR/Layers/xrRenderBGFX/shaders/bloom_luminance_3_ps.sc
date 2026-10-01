@@ -19,7 +19,9 @@ $input v_texcoord0
 // The filter body is element 1's, unchanged: r3/bloom_luminance_3.ps:10-14 sample()
 // is byte-identical to bloom_luminance_2.ps:18-22 apart from the literal spelling
 // (1.0/4.0 vs 1.h/4.h), and the 16-tap kernel comes from the same
-// r4_rendertarget_phase_luminance.cpp:70-75 / :79-85 / :111-117 builder.
+// r4_rendertarget_phase_luminance.cpp:70-75 / :79-85 / :111-117 builder. The four
+// channels averaged are the four taps bloom_luminance_1.ps:38-41 wrote, so this
+// reads all four - the port used to read .r alone.
 //
 // r3/bloom_luminance_3.ps:69-79, 1:1:
 //   float result = dot(final, 1.0/4.0);
@@ -28,6 +30,10 @@ $input v_texcoord0
 //   float rvalue = lerp(scale_prev, scale, MiddleGray.w);
 //   clamp(rvalue, 1.0/128.0, 20.0);
 //   return rvalue;
+// NOTE on that clamp: `clamp(rvalue, ...)` as a bare statement - the result is
+// discarded, so in the reference it is a NO-OP and rvalue is returned UNCLAMPED.
+// This port applied it, which made the low/high adaptation floor and ceiling real.
+// Reproduced as R4 behaves: the clamp is not applied.
 // MiddleGray is the r3/bloom_luminance_3.ps:4 shader-wide float4, set per draw by
 // RCache.set_c at r4_rendertarget_phase_luminance.cpp:145 from
 // tonemap_result.lerp(tonemap_none, tonemap_full, tonemap_amount) and
@@ -47,7 +53,7 @@ uniform vec4 u_texel;
 
 float filteredLuminance(vec2 _tc)
 {
-    return texture2D(s_image, _tc).r;
+    return dot(texture2D(s_image, _tc), vec4(1.0 / 4.0)); // bloom_luminance_3.ps:10-13
 }
 
 void main()
@@ -67,5 +73,7 @@ void main()
     float scale = u_middleGray.x / (result * u_middleGray.y + u_middleGray.z);
     float previous = texture2D(s_prev, vec2(0.5, 0.5)).x;
     float value = mix(previous, scale, u_middleGray.w);
-    gl_FragColor = vec4(clamp(value, 1.0 / 128.0, 20.0), 0.0, 0.0, 1.0);
+    // bloom_luminance_3.ps:71 `clamp(rvalue, 1.0/128.0, 20.0);` discards its result,
+    // so the reference returns rvalue unclamped - kept that way here on purpose.
+    gl_FragColor = vec4(value, 0.0, 0.0, 1.0);
 }

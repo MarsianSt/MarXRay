@@ -22,6 +22,15 @@ SAMPLER2D(s_position, 2);
 uniform vec4 u_fogParams;
 uniform vec4 u_fogColor;
 uniform vec4 u_lowlandFogParams;
+// pp_img_corrections = (ps_r2_img_exposure, ps_r2_img_gamma, ps_r2_img_saturation)
+// and pp_img_cg = ps_r2_img_cg (xrRender_console.cpp:411-414 defaults 1,1,1 / 0.5^3).
+// ACES_settings.h:26-28 is the only wiring for these in the reference, and it is
+// reached from Color_Grading (ACES_Color_Grading.h:25-56) i.e. from ACES_LMT, i.e.
+// from tonemap_srgb.h:16 - the pass this shader replaces. Without them the color
+// grading half of ACES_LMT was simply dropped. Bound in
+// bgfxHDR.cpp:5919-5922 (same handles the combine_2 pass sets).
+uniform vec4 u_ppImg;
+uniform vec4 u_ppCg;
 
 // u_invView is the bgfx predefined per-view inverse-view uniform (declared by
 // <bgfx_shader.sh>, derived from the bgfx_set_view_transform on kCombineView),
@@ -59,21 +68,59 @@ float compute_height_fog(vec3 P_view)
     return saturate(fog);
 }
 
+// game_unpacked/shaders/r3/ACES.H:134-174 lin_to_ACEScc / ACEScc_to_lin. ACES_settings.h:12
+// defines USE_LOG_GRADING, so Color_Grading really does make the log round trip.
+float lin_to_ACESccF(float x) { return (x < 0.00003051757) ? (log2(0.00001525878 + x * 0.5) + 9.72) / 17.52 : (log2(x) + 9.72) / 17.52; }
+vec3 lin_to_ACEScc(vec3 x)
+{
+    x = clamp(x, vec3(0.0), vec3(65504.0)); // HALF_MAX, ACES.H:7
+    return vec3(lin_to_ACESccF(x.r), lin_to_ACESccF(x.g), lin_to_ACESccF(x.b));
+}
+float ACEScc_to_linF(float x) { return (x < -0.3013698630) ? (exp2(x * 17.52 - 9.72) - 0.00001525878) * 2.0 : exp2(x * 17.52 - 9.72); }
+vec3 ACEScc_to_lin(vec3 x) { return vec3(ACEScc_to_linF(x.r), ACEScc_to_linF(x.g), ACEScc_to_linF(x.b)); }
+
+// ACES_Color_Grading.h:7-23 ASC_CDL, :25-56 Color_Grading, with Slope/Offset/Power/
+// Saturation from ACES_settings.h:26-28. Offset is 0 and x = 0 maps to 0 either way,
+// so sign() stands in for the IsNeg branch (same reduction as combine_2_naa_ps.sc:68-82).
+vec3 color_grading(vec3 aces)
+{
+    vec3 Slope = u_ppImg.xxx; // ACES_settings.h: brightness
+    vec3 Power = 2.0 * (vec3(1.0) - u_ppCg.rgb); // ACES_settings.h: color grading
+    float Saturation = u_ppImg.z; // ACES_settings.h: saturation
+    vec3 x = lin_to_ACEScc(aces);
+    x *= Slope;
+    vec3 s = sign(x);
+    x = pow(abs(x), Power) * s;
+    float luma = dot(x, vec3(0.2125, 0.7154, 0.0721)); // LUMINANCE_VECTOR, anomaly_shaders.h:9
+    x = luma + Saturation * (x - luma);
+    return ACEScc_to_lin(x);
+}
+
 // game_unpacked/shaders/r3/tonemap_srgb.h:6-40 tonemap_sRGB (non-USE_ACES branch) fused with
 // game_unpacked/shaders/r3/common_functions.h:23-33 tonemap().
 //
-// Reference chain: SRGBToLinear -> *scale -> LinearTosRGB -> SRGBToLinear -> ACES_LMT ->
-// max(0) -> contrast boost -> Reinhard -> / (w/(w+1)) -> LinearTosRGB -> saturate, with
-// w = fWhiteIntensity = 11.2. The LinearTosRGB/SRGBToLinear pair in the middle is a pure
-// round trip (both are pow(x, 1/2.2) / pow(x, 2.2), and both clamp at 0), so it is
-// elided here exactly as the AXR pair gamma-corrects the lighting at combine_1.ps:188 and
-// undoes it at the head of tonemap(). Everything else is 1:1; the CDL in ACES_LMT is the
-// identity (Slope 1 / Offset 0 / Power 1 / Saturation 1) because the anomaly build feeds it
-// from pp_img_corrections / pp_img_cg, which the bgfx port does not bind.
+// Reference chain: SRGBToLinear -> *scale -> LinearTosRGB -> SRGBToLinear -> ACES_LMT
+// (Color_Grading, then Contrast_Reduction) -> max(0) -> contrast boost -> Reinhard ->
+// / (w/(w+1)) -> LinearTosRGB -> saturate, with w = fWhiteIntensity = 11.2. The
+// LinearTosRGB/SRGBToLinear pair in the middle is a pure round trip (both are
+// pow(x, 1/2.2) / pow(x, 2.2), and both clamp at 0), so it is elided here exactly as
+// the AXR pair gamma-corrects the lighting at combine_1.ps:188 and undoes it at the head
+// of tonemap(). Everything else is 1:1.
+//
+// ACES_LMT (ACES_LMT.h:11-32) without USE_ACES is exactly Color_Grading
+// (ACES_Color_Grading.h:25-56) followed by Contrast_Reduction
+// (ACES_LMTs/LMT_Contrast_Reduction.h:6-11) - the ACEScg round trip and Blue_Fix in
+// between are inside USE_ACES only (ACES_LMT.h:14-16, :25-30). Both members are applied
+// here; the grading was previously missing, which dropped pp_img_corrections /
+// pp_img_cg from this pass entirely. Wired 1:1, same reduction combine_2_naa_ps.sc:68-82
+// already uses for the bloom arm.
 vec3 tonemap(vec3 rgb, float scale)
 {
     rgb = SRGBToLinearC(rgb);
     rgb = rgb * scale;
+
+    //ACES_LMT: color grading first (ACES_LMT.h:18)
+    rgb = color_grading(rgb);
 
     //ACES_LMT -> Contrast_Reduction (ACES_LMTs/LMT_Contrast_Reduction.h:6-11)
     float Contrast_Amount = 0.7;

@@ -17,10 +17,51 @@ vec3 SRGBToLinearC(vec3 x) { return vec3(SRGBToLinearF(x.r), SRGBToLinearF(x.g),
 float LinearTosRGBF(float x) { return pow(max(0.0, x), 0.45454545); }
 vec3 LinearTosRGB(vec3 x) { return vec3(LinearTosRGBF(x.r), LinearTosRGBF(x.g), LinearTosRGBF(x.b)); }
 
+// pp_img_corrections / pp_img_cg, the only wiring for the CDL in the reference
+// (ACES_settings.h:26-28), reached from ACES_LMT.h:18. Defaults from
+// xrRender_console.cpp:411-414, the same values bgfxHDR.cpp:5919-5922 feeds
+// combine_2_naa_ps.sc.
+uniform vec4 u_ppImg;
+uniform vec4 u_ppCg;
+
+// ACES.H:134-174 lin_to_ACEScc / ACEScc_to_lin; USE_LOG_GRADING is on
+// (ACES_settings.h:12), so the log round trip is real.
+float lin_to_ACESccF(float x) { return (x < 0.00003051757) ? (log2(0.00001525878 + x * 0.5) + 9.72) / 17.52 : (log2(x) + 9.72) / 17.52; }
+vec3 lin_to_ACEScc(vec3 x)
+{
+    x = clamp(x, vec3(0.0), vec3(65504.0)); // HALF_MAX, ACES.H:7
+    return vec3(lin_to_ACESccF(x.r), lin_to_ACESccF(x.g), lin_to_ACESccF(x.b));
+}
+float ACEScc_to_linF(float x) { return (x < -0.3013698630) ? (exp2(x * 17.52 - 9.72) - 0.00001525878) * 2.0 : exp2(x * 17.52 - 9.72); }
+vec3 ACEScc_to_lin(vec3 x) { return vec3(ACEScc_to_linF(x.r), ACEScc_to_linF(x.g), ACEScc_to_linF(x.b)); }
+
+// ACES_Color_Grading.h:7-23 ASC_CDL, :25-56 Color_Grading with
+// ACES_settings.h:26-28. Offset is 0 and x = 0 maps to 0 either way, so sign()
+// stands in for the IsNeg branch.
+vec3 color_grading(vec3 aces)
+{
+    vec3 Slope = u_ppImg.xxx;
+    vec3 Power = 2.0 * (vec3(1.0) - u_ppCg.rgb);
+    float Saturation = u_ppImg.z;
+    vec3 x = lin_to_ACEScc(aces);
+    x *= Slope;
+    vec3 s = sign(x);
+    x = pow(abs(x), Power) * s;
+    float luma = dot(x, vec3(0.2125, 0.7154, 0.0721)); // LUMINANCE_VECTOR, anomaly_shaders.h:9
+    x = luma + Saturation * (x - luma);
+    return ACEScc_to_lin(x);
+}
+
+// tonemap_srgb.h:6-40 tonemap_sRGB (non-USE_ACES branch) fused with
+// common_functions.h:23-33 tonemap(). ACES_LMT without USE_ACES is
+// Color_Grading then Contrast_Reduction (ACES_LMT.h:14-30 guards the rest off);
+// the grading was missing here and is now applied.
 vec3 tonemap_low(vec3 rgb, float scale)
 {
     rgb = SRGBToLinearC(rgb);
     rgb = rgb * scale;
+
+    rgb = color_grading(rgb);
 
     float Contrast_Amount = 0.7;
     const float mid = 0.18;
