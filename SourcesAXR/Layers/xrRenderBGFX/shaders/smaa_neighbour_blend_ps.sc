@@ -10,16 +10,14 @@ $input v_texcoord0
 
 uniform vec4 u_smaaMetrics;
 
-SAMPLER2D(s_smaaEdges, 0);
-SAMPLER2D(s_smaaArea, 1);
-SAMPLER2D(s_smaaSearch, 2);
+SAMPLER2D(s_smaaImage, 0);
+SAMPLER2D(s_smaaBlend, 1);
 
 #include <smaa_axr.h>
 
 void main()
 {
-    float2 pixcoord = v_texcoord0 * u_smaaMetrics.zw;
-    float4 offset[3];
-    SMAABlendingWeightCalculationVS(v_texcoord0, pixcoord, offset);
-    gl_FragColor = SMAABlendingWeightCalculationPS(v_texcoord0, pixcoord, offset, s_smaaEdges, s_smaaArea, s_smaaSearch, vec4(0.0));
+    float4 offset;
+    SMAANeighborhoodBlendingVS(v_texcoord0, offset);
+    gl_FragColor = SMAANeighborhoodBlendingPS(v_texcoord0, offset, s_smaaImage, s_smaaBlend);
 }

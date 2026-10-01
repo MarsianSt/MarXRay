@@ -76,10 +76,12 @@ void main()
     // is the view-space z the silhouette test compares.
     float Depth = texture2D(s_position, tc2D).z;
 
-    // ssfx_ao_blur.ps:38, the initial offset: one pixel, scaled by how occluded
-    // the centre is (floored at ao_setup.z) and by this step's strength
-    // (blur_setup.y, 0.25 .. 1.0 over the four steps).
-    vec2 offset = vec2(radius, radius) * clamp(base_image.w, u_ao_setup.z, 1.0) * u_blur_setup.y;
+    // ssfx_ao_blur.ps:38, the initial offset: one pixel, scaled by the .r the
+    // occlusion step wrote - docc, the disocclusion mask (ssfx_ao.ps:179
+    // returns float4(docc, 1, 1, occ), so .r is docc and .w is occ) - floored at
+    // ao_setup.z, and by this step's strength (blur_setup.y, 0.25 .. 1.0 over
+    // the four steps). The reference clamps base_image.r, not base_image.w.
+    vec2 offset = vec2(radius, radius) * clamp(base_image.r, u_ao_setup.z, 1.0) * u_blur_setup.y;
 
     // ssfx_ao_blur.ps:42, the spiral's growth.
     float r = 2.0;
