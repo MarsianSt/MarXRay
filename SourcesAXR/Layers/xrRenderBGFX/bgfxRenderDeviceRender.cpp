@@ -649,6 +649,40 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kRainDropsView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kRainDropsView);
 
+    // Flagged post block (AXR r4_rendertarget_phase_combine.cpp:478-541): the
+    // vignette, film grain, Anomaly LUT and chromatic aberration passes. One view
+    // per effect, always in the order so the pass order stays stable;
+    // bgfxHDR::FlaggedPostPass rebinds each to its own ping-pong target and
+    // submits only the passes whose R4 flag is set. The order matches the
+    // reference chain exactly: vignette -> film grain -> LUT -> chromatic, all
+    // reading and rewriting rt_Generic_0, and the block sits after the rain drops
+    // and ahead of SMAA (the reference runs it at :478-541 vs SMAA :470-475 and
+    // rain drops :548 - the port's rain drops already sits ahead of SMAA, see the
+    // ORDER NOTE on RainDropsPass in port/bgfxHDR.h).
+    bgfx_set_view_frame_buffer(bgfxHDR::kVignetteView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kVignetteView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kVignetteView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kVignetteView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kVignetteView);
+
+    bgfx_set_view_frame_buffer(bgfxHDR::kFilmGrainView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kFilmGrainView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kFilmGrainView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kFilmGrainView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kFilmGrainView);
+
+    bgfx_set_view_frame_buffer(bgfxHDR::kLutView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kLutView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kLutView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kLutView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kLutView);
+
+    bgfx_set_view_frame_buffer(bgfxHDR::kChromaticView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kChromaticView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kChromaticView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kChromaticView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kChromaticView);
+
     // LDR post-process (AXR CRenderTarget::phase_pp). The view always exists
     // in the order so the pass order stays stable; bgfxHDR::PpPass rebinds it
     // to the backbuffer and submits the s_color quad always (PP_Complex is
@@ -755,6 +789,8 @@ void bgfxRenderDeviceRender::Begin()
         bgfxHDR::kSunshaftsView, bgfxHDR::kSunshaftsBlurAView, bgfxHDR::kSunshaftsBlurBView,
         bgfxHDR::kSunshaftsFinalView,
         bgfxHDR::kReservedDofView, bgfxHDR::kRainDropsView,
+        bgfxHDR::kVignetteView, bgfxHDR::kFilmGrainView,
+        bgfxHDR::kLutView, bgfxHDR::kChromaticView,
         bgfxHDR::kSmaaEdgeView, bgfxHDR::kSmaaBlendView,
         bgfxHDR::kSmaaResolveView, bgfxHDR::kPpView,
         bgfxHDR::kIntroView, bgfxHDR::kHudView, bgfxHDR::kUiView, bgfxHDR::kImguiView };

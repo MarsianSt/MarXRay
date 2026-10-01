@@ -463,6 +463,39 @@ namespace bgfxHDR
     // Rain-drops view: after the sunshafts slot, before the SMAA edge view -
     // the drops refract the finished combine LDR ahead of SMAA (see above).
     const bgfx_view_id_t kRainDropsView = 29;
+    // Flagged post block (AXR r4_rendertarget_phase_combine.cpp:478-541): the
+    // vignette, film grain, Anomaly LUT and chromatic aberration passes. All four
+    // read and rewrite the SAME combine low channel (rt_Generic_0, blender_vignette.cpp:15
+    // / blender_film_grain.cpp:17 / blender_lut.cpp:16 / blender_chromatic_aberration.cpp:16)
+    // as a chain, so their relative order is load-bearing and is the reference one:
+    //
+    //   vignette  :479-483   (R_FLAG_VIGNETTE)
+    //   film grain:486-487   (R_FLAG_FILM_GRAIN)
+    //   [blur :493 -> ssfx bloom :496-502 -> LUT :505-506 -> DOF :508-509]  R4FLAG_SSS_ADDON
+    //   chromatic :527-528   (R_FLAG_CHROMATIC_ABERRATION, after the SSS block)
+    //   nightvision :537-538
+    //
+    // In the port the two implemented ones keep the reference slots and each pass
+    // ping-pongs through its own target, so the film grain consumes the vignetted
+    // image exactly as it does in R4 (the reference does it in place via
+    // CopyResource back into rt_Generic_0, RenderTargetPhaseVignette.cpp:57).
+    // Four ids, one per effect, so no two passes share a view - bgfx copies the
+    // view->framebuffer binding once per frame (bgfx.cpp:2951) and a shared id
+    // would send the second draw to the first one's target.
+    const bgfx_view_id_t kVignetteView = 35;
+    const bgfx_view_id_t kFilmGrainView = 38;
+    const bgfx_view_id_t kLutView = 39;
+    const bgfx_view_id_t kChromaticView = 40;
+    // Runs the flag-gated post block above over the combine LDR, in reference
+    // order, and reports the resulting texture for the pass that follows (SMAA).
+    // Reads GetPostCombineSource(), writes its own ping-pong targets, so the
+    // SMAA edge pass has to read GetFlaggedPostOutput() instead. Each pass is
+    // gated on the same R4 flag the reference gates it on and draws nothing when
+    // the flag is off, which is what keeps the frame intact for the rest.
+    bool FlaggedPostPass(uint16_t _width, uint16_t _height);
+    // The combine-chain output for the SMAA edge pass, after the flagged post
+    // block: the last pass that actually ran, else the pre-block source.
+    bgfx_texture_handle_t GetFlaggedPostOutput();
     // LDR post-process (AXR CRenderTarget::phase_pp,
     // r4_rendertarget_phase_PP.cpp:106-160, driven by postprocess.s): s_color
     // (rt_Color) to the backbuffer - gamma/brightness/contrast, noise and the

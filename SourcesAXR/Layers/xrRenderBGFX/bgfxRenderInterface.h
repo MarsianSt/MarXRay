@@ -409,6 +409,13 @@ public:
         // otherwise, and the SMAA edge pass then reads the plain sunshafts
         // output as before.
         bgfxHDR::RainDropsPass((u16)Device.dwWidth, (u16)Device.dwHeight);
+        // Flagged post block (AXR r4_rendertarget_phase_combine.cpp:478-541): the
+        // vignette (R_FLAG_VIGNETTE), the film grain (R_FLAG_FILM_GRAIN), the Anomaly
+        // LUT (R4FLAG_SS_LUT, nested in R4FLAG_SSS_ADDON) and the chromatic aberration
+        // (R_FLAG_CHROMATIC_ABERRATION), in that order, all reading and rewriting the
+        // combine low channel rt_Generic_0. Draws nothing unless a flag is set; the
+        // SMAA edge pass then reads the plain combine output as before.
+        bgfxHDR::FlaggedPostPass((u16)Device.dwWidth, (u16)Device.dwHeight);
         // r2_RT_luminance_cur / _dest swap (r4_rendertarget_phase_combine.cpp:678): the
         // value the sky and combine_1 just used stays current for the
         // whole frame, the result of this frame's chain becomes it for the next one.

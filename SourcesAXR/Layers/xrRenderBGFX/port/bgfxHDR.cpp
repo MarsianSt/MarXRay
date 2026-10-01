@@ -403,6 +403,35 @@ namespace
     // r4_rendertarget_phase_combine.cpp:378-380. Built on demand by
     // GetForwardFrameBuffer().
     bgfx_frame_buffer_handle_t s_forwardFb = BGFX_INVALID_HANDLE;
+    // Flagged post block (AXR r4_rendertarget_phase_combine.cpp:478-541): the
+    // vignette / film grain / Anomaly LUT / chromatic aberration chain. The
+    // reference rewrites rt_Generic_0 in place (one target, four passes), which
+    // bgfx cannot do - a texture bound as a render target is not sampleable in
+    // the same draw - so the port ping-pongs: pass k reads s_flaggedSrc and
+    // writes s_flaggedDst[0] or s_flaggedDst[1], and the passes swap the two.
+    // With one pass enabled that is one extra copy's worth of bandwidth, not a
+    // different image: each pass reads exactly what the previous one wrote, which
+    // is what the in-place CopyResource chain produced
+    // (RenderTargetPhaseVignette.cpp:57).
+    bgfx_frame_buffer_handle_t s_flaggedFb[2] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_texture_handle_t s_flaggedDst[2] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_texture_handle_t s_flaggedSrc = BGFX_INVALID_HANDLE;
+    bgfx_shader_handle_t s_vignetteProgram = BGFX_INVALID_HANDLE;
+    bgfx_shader_handle_t s_filmGrainProgram = BGFX_INVALID_HANDLE;
+    bgfx_shader_handle_t s_lutProgram = BGFX_INVALID_HANDLE;
+    bgfx_shader_handle_t s_chromaticProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_flaggedImage = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_lutAtlas = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxLut = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_chromaticParams = BGFX_INVALID_HANDLE;
+    // pp_lut.ps:38 reads tnmp_onoff, not the combine postscreen factor s_ppFlags -
+    // a distinct uniform so the LUT pass cannot clobber the value combine_2 set.
+    bgfx_uniform_handle_t s_tnmpOnOff = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_lutAtlasTex = BGFX_INVALID_HANDLE;
+    unsigned int s_flaggedWidth = 0;
+    unsigned int s_flaggedHeight = 0;
+    bool s_flaggedRan = false;
+    bool s_flaggedProgramsReady = false;
     bgfx_frame_buffer_handle_t s_smaaEdgesFb = BGFX_INVALID_HANDLE;
     bgfx_frame_buffer_handle_t s_smaaBlendFb = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_smaaInput = BGFX_INVALID_HANDLE;
@@ -3211,6 +3240,10 @@ namespace bgfxHDR
     // Rain drops helpers live next to GetSunshaftsOutput below; the destroyer
     // runs from DestroyHDRTarget above.
     void DestroyRainDrops();
+    // Flagged post block helpers live next to GetPostCombineSource below; their
+    // destroyers run from DestroyHDRTarget above.
+    void DestroyFlaggedPost();
+    void DestroyFlaggedPostPrograms();
     // Post-process (phase_pp) helpers live next to GetPostCombineSource below.
     void DestroyPp();
 
@@ -3506,6 +3539,8 @@ namespace bgfxHDR
         DestroySunshaftsJitter();
         DestroySunshaftsPrograms();
         DestroyRainDrops();
+        DestroyFlaggedPost();
+        DestroyFlaggedPostPrograms();
         DestroyPp();
         DestroyShadow();
         DestroySsao();
@@ -4965,6 +5000,348 @@ namespace bgfxHDR
         return GetSunshaftsOutput();
     }
 
+    // ---- Flagged post block (AXR r4_rendertarget_phase_combine.cpp:478-541) ----
+    //
+    // The reference runs, in this exact order and all on rt_Generic_0:
+    //   :479-483  PhaseVignette             R_FLAG_VIGNETTE
+    //   :486-487  phase_film_grain           R_FLAG_FILM_GRAIN
+    //   :489-510  the R4FLAG_SSS_ADDON block: phase_blur :493, phase_ssfx_bloom
+    //             :496-502, phase_lut :505-506, phase_dof :508-509
+    //   :527-528  phase_chrom_aberration     R_FLAG_CHROMATIC_ABERRATION
+    //   :537-538  phase_nightvision          ps_r__ShaderNVG == 1
+    //
+    // What this port implements is the vignette, the film grain, the LUT and the
+    // chromatic aberration - each on its own view, in that order, ping-ponging
+    // through two targets. The two R4FLAG_SSS_ADDON entries the port does not
+    // have (phase_blur's blur pyramid and phase_ssfx_bloom) are skipped without
+    // disturbing the order of the ones it does: the LUT reads the same image the
+    // film grain wrote in the reference too, because phase_blur/phase_ssfx_bloom
+    // in the reference write their own rt_blur_* / rt_ssfx_bloom* targets and
+    // leave rt_Generic_0 untouched (rendertarget_phase_blur.cpp:18-120,
+    // r4_rendertarget_phase_sunshafts-style blur targets) - only their E[2]/E[3]
+    // blend back later. So dropping them does not move a single read.
+    //
+    // The chromatic aberration is nested in the reference inside the HUD block
+    // (:519-529, after R_FLAG_HUD_DYN_EFFECTS and the actor-alive check); that
+    // gate is on by default (xrRender_console.cpp:364-366) and the port carries no
+    // actor-alive state, so only the R_FLAG_CHROMATIC_ABERRATION gate is honoured.
+
+    void DestroyFlaggedPost()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            if (bgfxIsValid(s_flaggedFb[i]))
+                bgfx_destroy_frame_buffer(s_flaggedFb[i]);
+            s_flaggedFb[i] = BGFX_INVALID_HANDLE;
+            if (bgfxIsValid(s_flaggedDst[i]))
+                bgfx_destroy_texture(s_flaggedDst[i]);
+            s_flaggedDst[i] = BGFX_INVALID_HANDLE;
+        }
+        s_flaggedSrc = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_lutAtlasTex))
+            bgfx_destroy_texture(s_lutAtlasTex);
+        s_lutAtlasTex = BGFX_INVALID_HANDLE;
+        s_flaggedWidth = 0;
+        s_flaggedHeight = 0;
+        s_flaggedRan = false;
+    }
+
+    void DestroyFlaggedPostPrograms()
+    {
+        if (bgfxIsValid(s_vignetteProgram))
+            bgfx_destroy_program(s_vignetteProgram);
+        if (bgfxIsValid(s_filmGrainProgram))
+            bgfx_destroy_program(s_filmGrainProgram);
+        if (bgfxIsValid(s_lutProgram))
+            bgfx_destroy_program(s_lutProgram);
+        if (bgfxIsValid(s_chromaticProgram))
+            bgfx_destroy_program(s_chromaticProgram);
+        s_vignetteProgram = BGFX_INVALID_HANDLE;
+        s_filmGrainProgram = BGFX_INVALID_HANDLE;
+        s_lutProgram = BGFX_INVALID_HANDLE;
+        s_chromaticProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_flaggedImage))
+            bgfx_destroy_uniform(s_flaggedImage);
+        if (bgfxIsValid(s_lutAtlas))
+            bgfx_destroy_uniform(s_lutAtlas);
+        if (bgfxIsValid(s_ssfxLut))
+            bgfx_destroy_uniform(s_ssfxLut);
+        if (bgfxIsValid(s_chromaticParams))
+            bgfx_destroy_uniform(s_chromaticParams);
+        if (bgfxIsValid(s_tnmpOnOff))
+            bgfx_destroy_uniform(s_tnmpOnOff);
+        s_flaggedImage = BGFX_INVALID_HANDLE;
+        s_lutAtlas = BGFX_INVALID_HANDLE;
+        s_ssfxLut = BGFX_INVALID_HANDLE;
+        s_chromaticParams = BGFX_INVALID_HANDLE;
+        s_tnmpOnOff = BGFX_INVALID_HANDLE;
+        s_flaggedProgramsReady = false;
+    }
+
+    bool EnsureFlaggedPostTargets(uint16_t _width, uint16_t _height)
+    {
+        if (bgfxIsValid(s_flaggedFb[0]) && s_flaggedWidth == _width && s_flaggedHeight == _height)
+            return true;
+        DestroyFlaggedPost();
+        if (_width == 0 || _height == 0)
+            return false;
+        const uint64_t flags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        for (int i = 0; i < 2; i++)
+        {
+            s_flaggedDst[i] = bgfx_create_texture_2d(_width, _height, false, 1,
+                BGFX_TEXTURE_FORMAT_RGBA8, flags, nullptr, 0);
+            if (!bgfxIsValid(s_flaggedDst[i]))
+            {
+                LogError("[BGFX] Flagged post target %d create failed (%ux%u)", i, _width, _height);
+                DestroyFlaggedPost();
+                return false;
+            }
+            bgfx_texture_handle_t a[] = { s_flaggedDst[i] };
+            s_flaggedFb[i] = bgfx_create_frame_buffer_from_handles(1, a, true);
+            if (!bgfxIsValid(s_flaggedFb[i]))
+            {
+                LogError("[BGFX] Flagged post framebuffer %d create failed", i);
+                DestroyFlaggedPost();
+                return false;
+            }
+        }
+        s_flaggedWidth = _width;
+        s_flaggedHeight = _height;
+        return true;
+    }
+
+    bool EnsureFlaggedPostPrograms()
+    {
+        if (s_flaggedProgramsReady)
+            return true;
+        struct Spec
+        {
+            const char* _file;
+            bgfx_shader_handle_t* _out;
+        };
+        // stub_screen_space is the vertex pass every one of these blenders uses
+        // (blender_vignette.cpp:15, blender_film_grain.cpp:16, blender_lut.cpp:15,
+        // blender_chromatic_aberration.cpp:16), and the reference fills g_combine
+        // for all of them, so one VS blob serves the four programs.
+        std::vector<uint8_t> vsBlob;
+        if (!bgfxShaderCompileFile("stub_screen_space_vs.sc", 'v', vsBlob) || vsBlob.empty())
+        {
+            LogError("[BGFX] Flagged post VS build failed");
+            return false;
+        }
+        const Spec specs[] =
+        {
+            { "vignette_ps.sc", &s_vignetteProgram },
+            { "film_grain_ps.sc", &s_filmGrainProgram },
+            { "pp_lut_ps.sc", &s_lutProgram },
+            { "chromatic_aberration_ps.sc", &s_chromaticProgram },
+        };
+        for (const Spec& spec : specs)
+        {
+            std::vector<uint8_t> psBlob;
+            if (!bgfxShaderCompileFile(spec._file, 'f', psBlob) || psBlob.empty())
+            {
+                LogError("[BGFX] Flagged post PS build failed: %s", spec._file);
+                DestroyFlaggedPostPrograms();
+                return false;
+            }
+            bgfx_shader_handle_t vsh = bgfx_create_shader(bgfx_copy(vsBlob.data(), (uint32_t)vsBlob.size()));
+            bgfx_shader_handle_t fsh = bgfx_create_shader(bgfx_copy(psBlob.data(), (uint32_t)psBlob.size()));
+            if (!bgfxIsValid(vsh) || !bgfxIsValid(fsh))
+            {
+                if (bgfxIsValid(vsh))
+                    bgfx_destroy_shader(vsh);
+                if (bgfxIsValid(fsh))
+                    bgfx_destroy_shader(fsh);
+                LogError("[BGFX] Flagged post shader create failed: %s", spec._file);
+                DestroyFlaggedPostPrograms();
+                return false;
+            }
+            *spec._out = bgfx_create_program(vsh, fsh, true);
+            if (!bgfxIsValid(*spec._out))
+            {
+                bgfx_destroy_shader(vsh);
+                bgfx_destroy_shader(fsh);
+                LogError("[BGFX] Flagged post program create failed: %s", spec._file);
+                DestroyFlaggedPostPrograms();
+                return false;
+            }
+        }
+        s_flaggedImage = bgfx_create_uniform("s_image", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_lutAtlas = bgfx_create_uniform("s_lut_atlas", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxLut = bgfx_create_uniform("ssfx_lut", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_chromaticParams = bgfx_create_uniform("u_chromaticParams", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_tnmpOnOff = bgfx_create_uniform("tnmp_onoff", BGFX_UNIFORM_TYPE_VEC4, 1);
+        if (!bgfxIsValid(s_flaggedImage) || !bgfxIsValid(s_lutAtlas) ||
+            !bgfxIsValid(s_ssfxLut) || !bgfxIsValid(s_chromaticParams) || !bgfxIsValid(s_tnmpOnOff))
+        {
+            LogError("[BGFX] Flagged post uniforms create failed");
+            DestroyFlaggedPostPrograms();
+            return false;
+        }
+        s_flaggedProgramsReady = true;
+        LogInfo("[BGFX] Flagged post programs created: vignette=%u film_grain=%u lut=%u chromatic=%u",
+            s_vignetteProgram.idx, s_filmGrainProgram.idx, s_lutProgram.idx, s_chromaticProgram.idx);
+        return true;
+    }
+
+    // ps_r4_shaders_flags (xrRender_console.cpp:406) is declared in xrRender, which
+    // this layer does not link, so the port mirrors the reference default:
+    // R4FLAG_ES_ADDON only (xrRender_console.cpp:406) - R4FLAG_SS_LUT (1<<9) and
+    // R4FLAG_SSS_ADDON (1<<0) are OFF, exactly as in the reference build. The
+    // console commands that set them (xrRender_console.cpp:1365, :1374) live in the
+    // same unlinked module, so there is no way to turn them on at runtime here -
+    // the gate below therefore never fires, which matches the reference defaults
+    // and keeps the LUT out of the frame until a console path exists.
+    const u32 kPortR4ShaderFlags = 0; // R4FLAG_ES_ADDON; see above
+
+    bool FlaggedPostPass(uint16_t _width, uint16_t _height)
+    {
+        s_flaggedRan = false;
+        if (!IsReady() || _width == 0 || _height == 0)
+            return false;
+
+        // The four gates, verbatim from r4_rendertarget_phase_combine.cpp.
+        const bool bVignette = ps_r2_postscreen_flags.test(R_FLAG_VIGNETTE);
+        const bool bFilmGrain = ps_r2_postscreen_flags.test(R_FLAG_FILM_GRAIN);
+        const bool bSssAddon = (kPortR4ShaderFlags & R4FLAG_SSS_ADDON) != 0;
+        const bool bLut = bSssAddon && (kPortR4ShaderFlags & R4FLAG_SS_LUT) != 0;
+        const bool bChromatic = ps_r2_postscreen_flags.test(R_FLAG_CHROMATIC_ABERRATION);
+        if (!bVignette && !bFilmGrain && !bLut && !bChromatic)
+            return false;
+
+        if (!EnsureFlaggedPostTargets(_width, _height) || !EnsureFlaggedPostPrograms())
+            return false;
+
+        bgfx_texture_handle_t src = GetPostCombineSource();
+        if (!bgfxIsValid(src))
+            return false;
+
+        // The g_combine fullscreen triangle, i.e. the same three vertices
+        // CombinePass1 uses (r4_rendertarget_phase_combine.cpp:284-287 gives the
+        // four-corner form; the port's shared combine layout emits the equivalent
+        // covering triangle).
+        struct Vertex
+        {
+            float x, y, z, u, v;
+        };
+        const Vertex vertices[3] =
+        {
+            { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
+            {  3.0f, -1.0f, 0.0f, 2.0f, 1.0f },
+            { -1.0f,  3.0f, 0.0f, 0.0f, -1.0f },
+        };
+
+        int slot = 0;
+        // setup_view / submit are the per-pass bodies below. Every one of them:
+        // r_Pass(..., false, FALSE, FALSE) i.e. no z, no stencil, no colour write
+        // suppression (blender_vignette.cpp:15 etc.), CULL_NONE
+        // (RenderTargetPhaseVignette.cpp:30) and CULL_NONE again in every sibling
+        // phase - so BGFX_STATE_WRITE_RGB | WRITE_A with no blend and no depth,
+        // the same state SMAAPass submits with.
+        auto run_pass = [&](bgfx_view_id_t _view, bgfx_shader_handle_t _program) -> bool
+        {
+            bgfx_set_view_frame_buffer(_view, s_flaggedFb[slot]);
+            bgfx_set_view_rect(_view, 0, 0, _width, _height);
+            bgfx_set_view_clear(_view, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+            bgfx_set_view_mode(_view, BGFX_VIEW_MODE_SEQUENTIAL);
+            bgfx_set_view_transform(_view, s_identity, s_identity);
+            bgfx_touch(_view);
+
+            bgfx_transient_vertex_buffer_t tvb;
+            bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_combineLayout);
+            if (!tvb.data)
+                return false;
+            std::memcpy(tvb.data, vertices, sizeof(vertices));
+
+            bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+            bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+            // s_image = rt_Generic_0 (blender_vignette.cpp:15) - the running head of
+            // the chain.
+            bgfx_set_texture(0, s_flaggedImage, src, 0);
+            bgfx_submit(_view, _program, 0, BGFX_DISCARD_ALL);
+
+            src = s_flaggedDst[slot];
+            slot ^= 1;
+            return true;
+        };
+
+        // :479-483. Radial darkening, no uniforms.
+        if (bVignette && !run_pass(kVignetteView, s_vignetteProgram))
+            return false;
+        // :486-487. timers.x (film_grain.ps:12) - STATIC_FILM_GRAIN is not defined
+        // in the AXR build, so the animated branch is the only one.
+        if (bFilmGrain)
+        {
+            const float time[4] = { Device.fTimeGlobal, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_ppTime, time, 1);
+            if (!run_pass(kFilmGrainView, s_filmGrainProgram))
+                return false;
+        }
+        // :505-506, nested in the R4FLAG_SSS_ADDON block at :489. ssfx_lut is
+        // ps_ssfx_lut (blender_lut.cpp), which lives in the unlinked xrRender
+        // module; the reference reads it back from the SSS menu
+        // (xrRender_console.cpp), so the port supplies the same struct the default
+        // produces: x = table 0 amount, y = the selected group index. With x = 0
+        // pp_lut.ps:76 returns base_col unchanged, i.e. the pass is a faithful
+        // no-op - which is what an unset LUT table means in R4 too.
+        if (bLut)
+        {
+            if (!bgfxIsValid(s_lutAtlasTex))
+            {
+                unsigned int lw = 0, lh = 0;
+                // "shaders\lut_atlas" (blender_lut.cpp:18) = gamedata/textures/shaders/lut_atlas.dds.
+                if (!bgfxLoadWorldTexture("shaders\\lut_atlas", s_lutAtlasTex, lw, lh))
+                    s_lutAtlasTex = BGFX_INVALID_HANDLE;
+            }
+            if (!bgfxIsValid(s_lutAtlasTex))
+            {
+                LogError("[BGFX] Flagged post: lut_atlas missing, LUT pass skipped");
+                return false;
+            }
+            const float ssfx[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            // img_corrections defaults (xrRender_console.cpp:411-414): exposure 1,
+            // gamma 1, saturation 1 - the identity the reference default is.
+            const float corrections[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+            const float cg[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+            const float tonemap[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            // smp_linear (pp_lut.ps:61) - flags 0 is bgfx's linear filter.
+            bgfx_set_texture(1, s_lutAtlas, s_lutAtlasTex, 0);
+            bgfx_set_uniform(s_ssfxLut, ssfx, 1);
+            bgfx_set_uniform(s_ppImg, corrections, 1);
+            bgfx_set_uniform(s_ppCg, cg, 1);
+            bgfx_set_uniform(s_tnmpOnOff, tonemap, 1); // tnmp_onoff, pp_lut.ps:38
+            if (!run_pass(kLutView, s_lutProgram))
+                return false;
+        }
+        // :527-528. chromatic_aberration_params.x = g_pGamePersistent->GetActorIntoxication()
+        // clamped 0..1 (rendertarget_phase_chromatic_aberration.cpp:8-9).
+        if (bChromatic)
+        {
+            float intensity = 0.0f;
+            if (g_pGamePersistent)
+            {
+                intensity = g_pGamePersistent->GetActorIntoxication();
+                intensity = _min(_max(intensity, 0.0f), 1.0f);
+            }
+            const float params[4] = { intensity, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_chromaticParams, params, 1);
+            if (!run_pass(kChromaticView, s_chromaticProgram))
+                return false;
+        }
+
+        s_flaggedSrc = src;
+        s_flaggedRan = true;
+        return true;
+    }
+
+    bgfx_texture_handle_t GetFlaggedPostOutput()
+    {
+        if (s_flaggedRan && bgfxIsValid(s_flaggedSrc))
+            return s_flaggedSrc;
+        return GetPostCombineSource();
+    }
+
     // Post-process parameters (CRenderTarget::param_*, r4_rendertarget.cpp:311-329
     // defaults, r4_rendertarget.h:352-369). Written by the IRender_Target
     // set_* hooks (r4_rendertarget.h:482-498) the engine drives for hit blur,
@@ -5759,7 +6136,7 @@ namespace bgfxHDR
         SetupSmaaView(kSmaaEdgeView, s_smaaEdgesFb, _width, _height, true);
         if (!SetupSmaaDraw(_width, _height))
             return false;
-        bgfx_set_texture(0, s_smaaImage, GetPostCombineSource(), pointFlags);
+        bgfx_set_texture(0, s_smaaImage, GetFlaggedPostOutput(), pointFlags);
         bgfx_submit(kSmaaEdgeView, s_smaaEdgeProgram, 0, BGFX_DISCARD_ALL);
         // Pass 1 (:38-57): blend weights from edges + area (linear) + search (point).
         SetupSmaaView(kSmaaBlendView, s_smaaBlendFb, _width, _height, true);
@@ -5780,7 +6157,7 @@ namespace bgfxHDR
             SetupSmaaView(kSmaaResolveView, BGFX_INVALID_HANDLE, _width, _height, false);
         if (!SetupSmaaDraw(_width, _height))
             return false;
-        bgfx_set_texture(0, s_smaaImage, GetPostCombineSource(), 0);
+        bgfx_set_texture(0, s_smaaImage, GetFlaggedPostOutput(), 0);
         bgfx_set_texture(1, s_smaaBlendU, s_smaaBlend, 0);
         bgfx_submit(kSmaaResolveView, s_smaaResolveProgram, 0, BGFX_DISCARD_ALL);
         return true;
