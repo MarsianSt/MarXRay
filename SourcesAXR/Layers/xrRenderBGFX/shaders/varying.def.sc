@@ -44,3 +44,11 @@ float v_fog        : TEXCOORD7 = 0.0;
 // Post-process TC (r4_rendertarget_phase_PP.cpp:91-104 TL_2c3uv): the third UV
 // (noise) of the pp quad. Only pp_vs/pp_ps declare it.
 vec2 v_texcoord2 : TEXCOORD8 = vec2(0.0, 0.0);
+// Projected texture coordinate of r3/copy_p.ps:16,17 - the reference reads
+// TEXCOORD0 there as a float4 and divides it by its own w (`tc.xy /= tc.w;`).
+// The vertex stage is r3/accum_volume.vs, whose v2p_volume (common_iostructs.h,
+// the "Volume" struct) writes the whole float4 with .w = the clip w of the
+// projected light volume, so the .w has to survive interpolation and this is
+// the only varying in the set that carries one. TEXCOORD9 is the next free
+// semantic after v_texcoord2's TEXCOORD8. Only copy_p_ps.sc declares it.
+vec4 v_texcoordW : TEXCOORD9 = vec4(0.0, 0.0, 0.0, 1.0);
