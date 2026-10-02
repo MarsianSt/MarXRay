@@ -7,12 +7,24 @@ SAMPLER2D(s_diffuse, 0);
 SAMPLER2D(s_position, 1);
 SAMPLER2D(s_gbuf, 2);
 SAMPLER2D(s_smap, 5);
+// s_lmap, the texture shadow.h:316-322's sunmask() samples:
+//     return s_lmap.SampleLevel(smp_linear, tc, 0).w;   // Hemi map - AO
+// r3/common.h:15 defines USE_SUNMASK, so this is the real arm of shadow.h:316-322,
+// not the constant 1.0 of the #else at :324. Stage 8 is the first free one in the
+// accumulator pass: 0/1/2 are the G-buffer, 5 the sun smap, 6 the min/max
+// reduction, 7 the spot atlas (bgfxHDR.cpp AccumPass). NOT BOUND YET.
+SAMPLER2D(s_lmap, 8);
 
 uniform vec4 u_sunDir;
 uniform vec4 u_sunColor;
 uniform vec4 u_sunSpec;
 uniform mat4 u_shadowMat;
 uniform vec4 u_shadowParams;
+// m_sunmask, the float3x4 ortho projection of shadow.h:317. bgfx has no float3x4,
+// so it arrives as three vec4 rows; tc = mul(m_sunmask, P) is then the two dot
+// products that matrix product already is (row 0 and row 1 - the .z row is what
+// the third slot carries and sunmask() never reads it). NOT BOUND YET.
+uniform vec4 u_sunmask[3];
 
 const vec3 LUMINANCE = vec3(0.2125, 0.7154, 0.0721);
 
@@ -36,8 +48,12 @@ vec3 compute_lighting_lmodel(vec3 N, vec3 V, vec3 L, vec4 alb_gloss, float mat_i
 
     vec3 diffuse = pow(NdotL, exponent) * ((exponent + 1.0) * 0.5);
 
+    // lmodel.h:150-151. The reference spells the second factor (glossiness+2/8),
+    // but 2/8 is an int/int division in HLSL, so it is 0 and the factor is the
+    // bare exponent. Written as float division here it used to add 0.25 to every
+    // glossiness in the frame.
     float glossiness = exp2(pow(gloss, 1.5) * 14.0);
-    float specular = pow(NdotH, glossiness) * (glossiness + 2.0 / 8.0) * saturate(4.0 * NdotL);
+    float specular = pow(NdotH, glossiness) * glossiness * saturate(4.0 * NdotL);
 
     float f0 = lerp(0.04, 0.75, metalness);
     specular *= lerp(f0, 1.0, pow(1.0 - HdotL, 5.0));
@@ -89,12 +105,37 @@ float shadow_smap_pcss(vec3 tc)
     return s * 0.125;
 }
 
+// shadow.h:316-325, sunmask, the USE_SUNMASK arm:
+//     float3x4 m_sunmask;
+//     float sunmask(float4 P) { float2 tc = mul(m_sunmask, P);
+//                               return s_lmap.SampleLevel(smp_linear, tc, 0).w; }
+// accum_sun_far.ps:92 calls it "Clouds. Don't fade clouds."
+float sunmask(vec4 P)
+{
+    vec2 tc = vec2(dot(u_sunmask[0], P), dot(u_sunmask[1], P));
+    return texture2DLod(s_lmap, tc, 0.0).w;
+}
+
 void main()
 {
     vec2 tc = v_texcoord0;
     vec4 D = texture2D(s_diffuse, tc);
     vec3 P = texture2D(s_position, tc).xyz;
     vec4 G = texture2D(s_gbuf, tc);
+
+    // The reference accumulates the sun only where the stencil
+    // r4_rendertarget_phase_accumulator.cpp:53 sets to D3DCMP_LESSEQUAL 0x01
+    // admits it, i.e. only pixels some G-buffer writer covered; sky and clouds
+    // never write attachment 1 (bgfxHDR::BindScene), which leaves P at the clear
+    // value 0. Zero is the identity of the BLEND ADD this pass accumulates with,
+    // and the early out also keeps -normalize(P) inside plight_infinity from
+    // turning into a NaN that the additive blend would spread over the frame.
+    // The same guard, for the same reason, as accum_sun_near_ps.sc.
+    if (dot(P, P) < 1e-6)
+    {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
 
     vec3 N = gbuf_unpack_normal(G.xy);
     float mtl = gbuf_unpack_mtl(G.w);
@@ -117,7 +158,11 @@ void main()
     float f = fade.x * fade.y * fade.z * fade.w;
     s += (1.0 - s) * (1.0 - f);
 
-    float shadows = s;
+    // accum_sun_far.ps:88-97, in the reference own order: s = shadow(PS), then the
+    // far-edge fade widens it towards the map border, and only then
+    // shadows = sunmask(P4); shadows *= s. The order is the point - the fade must
+    // not reach the clouds, which is what the comment at accum_sun_far.ps:92 says.
+    float shadows = sunmask(P4) * s;
 
     gl_FragColor = vec4(u_sunColor.rgb * light.rgb * shadows, u_sunColor.w * light.w * shadows);
 }

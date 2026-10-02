@@ -15,12 +15,19 @@
 // that one body in R4: USE_SHADOW adds the shadow-map lookup (shadow.h's
 // shadow_hw / cheap_reject), USE_LMAP takes the hemi and the sun-occlusion terms
 // from the level lightmap instead of the G-buffer, USE_LMAPXFORM applies the
-// lightmap-space transform. They are folded into the one ported body here
-// because bgfx compiles one program per .sc file and the port has a single
-// sampled-light implementation; the differences are recorded in the body
-// (accum_base_ps.sc) and in the report.
+// lightmap-space transform. USE_LMAP and USE_LMAPXFORM are back as the real
+// compile-time permutations of that one body: the defines the reference wrapper
+// carries are reproduced verbatim below and each .sc keeps its own class set, so
+// accum_base.ps:63-83 is again the reference own #ifdef ladder. USE_SHADOW alone
+// stays a runtime test (u_lightParams.z, the element the reference picks per
+// light at r4_rendertarget_accum_spot.cpp:134-142), because one fused body has
+// to serve all six elements.
 //
 $input v_texcoord0
+
+// The wrapper own defines, reproduced verbatim (game_unpacked/shaders/r3).
+#define USE_LMAP
+#define USE_LMAPXFORM
 
 #include <bgfx_shader.sh>
 #include <gbuf_pack.h>
@@ -68,6 +75,19 @@ uniform vec4 u_lightCount;
 // m_Shadow per dynamic light (r4_rendertarget_accum_spot.cpp:89-101):
 //   m_Shadow = m_TexelAdjust * L->X.S.project * L->X.S.view * inverse(Device.mView)
 uniform mat4 u_spotShadow[MAX_DYN_LIGHTS];
+// SMAP_size. shadow.h:43 and :217 read it from a #define; the port carries it in
+// u_shadowParams.x - the same uniform and the same value the sun accumulators
+// read, and SetShadowUniforms() runs before this draw (bgfxHDR.cpp AccumPass),
+// so it is already bound.
+uniform vec4 u_shadowParams;
+// m_lmap per dynamic light, the lightmap-space transform of accum_base.ps:71-74:
+//     PS.x = dot(P4, m_lmap[0]);   PS.y = dot(P4, m_lmap[1]);
+// bgfx has no mat3x4, so the two rows are two vec4 slots per light, holding what
+// RCache.set_ca("m_lmap", 0/1, ...) puts there (r4_rendertarget_accum_spot.cpp:
+// 155-156: m_Lmap._11.._41 and _12.._42, i.e. row 0 and row 1 of the matrix). Only
+// PS.x / PS.y are overwritten - PS.z and PS.w stay the m_shadow ones, as in the
+// reference. NOT BOUND YET: see the report.
+uniform vec4 u_lmapXform[MAX_DYN_LIGHTS * 2];
 // u_sunStatic picks the lobe id, exactly as accum_base.ps:33-36 does for this
 // term; see the note in the report on lobeMtl.
 uniform vec4 u_sunStatic;
@@ -85,8 +105,56 @@ SAMPLER2D(s_gbuf, 2);
 // spots in a separate atlas (kSpotSmapView in port/bgfxHDR.h), so it needs its
 // own sampler stage - stage 7, the one the fused resolve used.
 SAMPLER2D(s_spotSmap, 7);
+// s_lmap, the level lightmap accum_base.ps:81 samples (common_samplers.h:68).
+// Stage 8 is the first free one in this pass: 0/1/2 are the G-buffer, 5 the sun
+// smap, 6 the min/max reduction, 7 the spot atlas (bgfxHDR.cpp AccumPass).
+// NOT BOUND YET: see the report.
+SAMPLER2D(s_lmap, 8);
 
 // game_unpacked/shaders/r3/srgb.h:7-53
+// shadow.h:121-154, poissonDisk[32] - the first PCSS_NUM_SAMPLES entries, which is
+// 8 at SUN_QUALITY == 1 (shadow.h:157-167).
+const vec2 POISSON_0 = vec2(0.0617981, 0.07294159);
+const vec2 POISSON_1 = vec2(0.6470215, 0.7474022);
+const vec2 POISSON_2 = vec2(-0.5987766, -0.7512833);
+const vec2 POISSON_3 = vec2(-0.693034, 0.6913887);
+const vec2 POISSON_4 = vec2(0.6987045, -0.6843052);
+const vec2 POISSON_5 = vec2(-0.9402866, 0.04474335);
+const vec2 POISSON_6 = vec2(0.8934509, 0.07369385);
+const vec2 POISSON_7 = vec2(0.1592735, -0.9686295);
+
+// shadow.h:41-48, the single point compare sample_hw_pcf ends in -
+// s_smap.SampleCmpLevelZero(smp_smap, tc.xy, tc.z).x - over the spot atlas. Same
+// spelling the sun accumulators use for their own map (accum_sun_far_ps.sc
+// shadow_smap_test); the reference reaches it through the comparison sampler,
+// which this port has no equivalent of.
+float shadow_spot_test(vec2 tc, float ref)
+{
+    return step(ref, texture2D(s_spotSmap, tc).r);
+}
+
+// shadow.h:169-231, shadow_pcss, its SUN_QUALITY <= 3 arm (shadow.h:215-229): no
+// blocker search, the fixed kernel radius fRatio = 4.0f / float(SMAP_size), and
+// PCSS_NUM_SAMPLES SampleCmpLevelZero taps over poissonDisk, averaged.
+// accum_base.ps:65 calls shadow(PS), and shadow.h:283-294 makes shadow() this
+// function verbatim whenever USE_ULTRA_SHADOWS is off - which it is here, because
+// accum_base.ps:4-11 turns it on only for SUN_QUALITY > 2 and the reference build
+// runs at SUN_QUALITY = 1 (ps_r_sun_quality; bgfxHDR.cpp kSunQuality).
+float shadow_spot_pcss(vec3 tc)
+{
+    float fRatio = 4.0 / u_shadowParams.x;
+    float s = 0.0;
+    s += shadow_spot_test(tc.xy + POISSON_0 * fRatio, tc.z);
+    s += shadow_spot_test(tc.xy + POISSON_1 * fRatio, tc.z);
+    s += shadow_spot_test(tc.xy + POISSON_2 * fRatio, tc.z);
+    s += shadow_spot_test(tc.xy + POISSON_3 * fRatio, tc.z);
+    s += shadow_spot_test(tc.xy + POISSON_4 * fRatio, tc.z);
+    s += shadow_spot_test(tc.xy + POISSON_5 * fRatio, tc.z);
+    s += shadow_spot_test(tc.xy + POISSON_6 * fRatio, tc.z);
+    s += shadow_spot_test(tc.xy + POISSON_7 * fRatio, tc.z);
+    return s * 0.125;
+}
+
 float SRGBToLinearF(float x) { return pow(max(0.0, x), 2.2); }
 vec3 SRGBToLinearC(vec3 x) { return vec3(SRGBToLinearF(x.r), SRGBToLinearF(x.g), SRGBToLinearF(x.b)); }
 
@@ -118,8 +186,12 @@ vec3 compute_lighting_lmodel(vec3 N, vec3 V, vec3 L, vec4 alb_gloss, float mat_i
 
     vec3 diffuse = pow(NdotL, exponent) * ((exponent + 1.0) * 0.5);
 
+    // lmodel.h:150-151. The reference spells the second factor (glossiness+2/8),
+    // but 2/8 is an int/int division in HLSL, so it is 0 and the factor is the
+    // bare exponent. Written as float division here it used to add 0.25 to every
+    // glossiness in the frame.
     float glossiness = exp2(pow(gloss, 1.5) * 14.0);
-    float specular = pow(NdotH, glossiness) * (glossiness + 2.0 / 8.0) * saturate(4.0 * NdotL);
+    float specular = pow(NdotH, glossiness) * glossiness * saturate(4.0 * NdotL);
 
     float f0 = lerp(0.04, 0.75, metalness);
     specular *= lerp(f0, 1.0, pow(1.0 - HdotL, 5.0));
@@ -192,6 +264,14 @@ void main()
         vec4 LdynDir = u_lights[i * 3 + 2];
         vec4 lparam = u_lightParams[i];
         float spotS = 1.0;
+        // accum_base.ps:61-62. P4 and PS = mul(m_shadow, P4) sit outside both
+        // #ifdef arms in the reference, because the shadow factor reads PS.z and
+        // the lightmap PS.xy. P is the view-space G-buffer position, the same
+        // space P4 is (accum_base.ps:44 builds P4 out of the unpacked P), so
+        // u_spotShadow - m_Shadow of r4_rendertarget_accum_spot.cpp:89-101 -
+        // applies directly.
+        vec4 P4 = vec4(P, 1.0);
+        vec4 PS = mul(u_spotShadow[i], P4);
 
         if (lparam.x > 0.5)
         {
@@ -219,26 +299,50 @@ void main()
             float tanHalf = lparam.y;
             if (lateralSq > z * z * tanHalf * tanHalf)
                 continue;
-            // SE_L_NORMAL / SE_L_FULLSIZE (accum_spot.cpp:134-138):
-            // accum_base.ps:62-66, PS = mul(m_shadow, P4) then s = shadow(PS).
-            // P here is the view-space G-buffer position, the same space P4 is
-            // (accum_base.ps:44 builds P4 out of the unpacked view-space P), so
-            // the matrix applies directly. One hand-rolled tap instead of the
-            // reference's PCSS - the atlas texel budget is per-spot, not per-sun.
+            // accum_base.ps:63-66, the USE_SHADOW arm: s = shadow(PS). At
+            // SUN_QUALITY = 1 with USE_ULTRA_SHADOWS off that is shadow_pcss -
+            // eight poissonDisk taps and no blocker search - not the single tap
+            // this port used to take. SMAP_size is u_shadowParams.x, and the spot
+            // atlas is created at that size (bgfxHDR.cpp EnsureSpotSmapTargets),
+            // so the kernel radius is the reference one.
             if (lparam.z > 0.5)
-            {
-                vec4 spotPS = mul(u_spotShadow[i], vec4(P, 1.0));
-                vec3 spotTc = spotPS.xyz / spotPS.w;
-                spotS = step(spotTc.z, texture2D(s_spotSmap, spotTc.xy).r);
-            }
+                spotS = shadow_spot_pcss(PS.xyz / PS.w);
         }
         // POINT needs no test: du_sphere (accum_point_geom.cpp) scaled by range
         // (light.cpp:270-276) is the ball of radius range, which is exactly the
         // region where att is non-zero, so the geometry and the attenuation
         // describe the same solid and the shader is free of it.
 
-        dynamic += plight_local(P, N, alb_gloss, LdynPos, LdynColor, lobeMtl) * spotS;
+        // accum_base.ps:68-83, the USE_LMAP arm. lightmap starts as the constant 1
+        // (accum_base.ps:69) and becomes the s_lmap tap at PS.xy / PS.w - the
+        // projection built at :62, which USE_LMAPXFORM rewrites first. It is a
+        // float4 and multiplies the whole Ldynamic_color * light * s product
+        // (accum_base.ps:88); rgb is all that survives here, because plight_local
+        // folds Ldynamic_color in and returns the rgb half.
+        vec4 lightmap = vec4(1.0);
+        // The reference has no degenerate case: m_Shadow is a real projection and
+        // for SE_L_UNSHADOWED it is set to m_Lmap (r4_rendertarget_accum_spot.cpp:
+        // 141), so PS.w is valid and the tap lands inside the lightmap. This port
+        // parks a zero matrix in u_spotShadow for every light with no atlas slot
+        // (bgfxHDR.cpp SetDynamicLightUniforms), which would make PS.w zero and
+        // the tap NaN - and a NaN the additive blend spreads over the frame.
+        if (abs(PS.w) > 1e-6)
+        {
+#ifdef USE_LMAPXFORM
+            PS.x = dot(P4, u_lmapXform[i * 2 + 0]);
+            PS.y = dot(P4, u_lmapXform[i * 2 + 1]);
+#endif
+            lightmap = texture2D(s_lmap, PS.xy / PS.w);
+        }
+
+        dynamic += plight_local(P, N, alb_gloss, LdynPos, LdynColor, lobeMtl) * spotS * lightmap.rgb;
     }
 
-    gl_FragColor = vec4(dynamic, 1.0);
+    // accum_base.ps:88 returns Ldynamic_color * light * s * lightmap, and light.w
+    // is 0 - compute_lighting ends with float4(light.rgb, 0) (lmodel.h:171) and
+    // plight_local only scales it by the attenuation - so the accumulator alpha is
+    // 0, not 1. rt_Accumulator is D3DFMT_A16B16G16R16F (r4_rendertarget.cpp:456):
+    // the channel is real, and the additive blend of
+    // r4_rendertarget_phase_accumulator.cpp carries it.
+    gl_FragColor = vec4(dynamic, 0.0);
 }

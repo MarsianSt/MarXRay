@@ -30,12 +30,24 @@ SAMPLER2D(s_diffuse, 0);
 SAMPLER2D(s_position, 1);
 SAMPLER2D(s_gbuf, 2);
 SAMPLER2D(s_smap, 5);
+// s_lmap, the texture shadow.h:316-322's sunmask() samples:
+//     return s_lmap.SampleLevel(smp_linear, tc, 0).w;   // Hemi map - AO
+// r3/common.h:15 defines USE_SUNMASK, so this is the real arm of shadow.h:316-322,
+// not the constant 1.0 of the #else at :324. Stage 8 is the first free one in the
+// accumulator pass: 0/1/2 are the G-buffer, 5 the sun smap, 6 the min/max
+// reduction, 7 the spot atlas (bgfxHDR.cpp AccumPass). NOT BOUND YET.
+SAMPLER2D(s_lmap, 8);
 
 uniform vec4 u_sunDir;
 uniform vec4 u_sunColor;
 uniform vec4 u_sunSpec;
 uniform mat4 u_shadowMat;
 uniform vec4 u_shadowParams;
+// m_sunmask, the float3x4 ortho projection of shadow.h:317. bgfx has no float3x4,
+// so it arrives as three vec4 rows; tc = mul(m_sunmask, P) is then the two dot
+// products that matrix product already is (row 0 and row 1 - the .z row is what
+// the third slot carries and sunmask() never reads it). NOT BOUND YET.
+uniform vec4 u_sunmask[3];
 
 const vec3 LUMINANCE = vec3(0.2125, 0.7154, 0.0721);
 
@@ -59,8 +71,12 @@ vec3 compute_lighting_lmodel(vec3 N, vec3 V, vec3 L, vec4 alb_gloss, float mat_i
 
     vec3 diffuse = pow(NdotL, exponent) * ((exponent + 1.0) * 0.5);
 
+    // lmodel.h:150-151. The reference spells the second factor (glossiness+2/8),
+    // but 2/8 is an int/int division in HLSL, so it is 0 and the factor is the
+    // bare exponent. Written as float division here it used to add 0.25 to every
+    // glossiness in the frame.
     float glossiness = exp2(pow(gloss, 1.5) * 14.0);
-    float specular = pow(NdotH, glossiness) * (glossiness + 2.0 / 8.0) * saturate(4.0 * NdotL);
+    float specular = pow(NdotH, glossiness) * glossiness * saturate(4.0 * NdotL);
 
     float f0 = lerp(0.04, 0.75, metalness);
     specular *= lerp(f0, 1.0, pow(1.0 - HdotL, 5.0));
@@ -97,7 +113,12 @@ float shadow_smap_test(vec2 tc, float ref)
     return step(ref, texture2D(s_smap, tc).r);
 }
 
-float shadow_smap_pcss(vec3 tc)
+// shadow.h:169-231, shadow_pcss, its SUN_QUALITY <= 3 arm (shadow.h:215-229): no
+// blocker search, the fixed kernel radius fRatio = 4.0f / float(SMAP_size), and
+// PCSS_NUM_SAMPLES SampleCmpLevelZero taps over poissonDisk, averaged. At
+// SUN_QUALITY = 1 that is 8 taps. This is the whole of what shadow() is at the
+// reference build settings - see the note on s below.
+float shadow_pcss(vec3 tc)
 {
     float fRatio = 4.0 / u_shadowParams.x;
     float s = 0.0;
@@ -110,6 +131,16 @@ float shadow_smap_pcss(vec3 tc)
     s += shadow_smap_test(tc.xy + POISSON_6 * fRatio, tc.z);
     s += shadow_smap_test(tc.xy + POISSON_7 * fRatio, tc.z);
     return s * 0.125;
+}
+
+// shadow.h:316-325, sunmask, the USE_SUNMASK arm:
+//     float3x4 m_sunmask;
+//     float sunmask(float4 P) { float2 tc = mul(m_sunmask, P);
+//                               return s_lmap.SampleLevel(smp_linear, tc, 0).w; }
+float sunmask(vec4 P)
+{
+    vec2 tc = vec2(dot(u_sunmask[0], P), dot(u_sunmask[1], P));
+    return texture2DLod(s_lmap, tc, 0.0).w;
 }
 
 void main()
@@ -149,7 +180,24 @@ void main()
     vec4 PS = mul(u_shadowMat, P4);
 
     vec3 shadowTc = PS.xyz / PS.w;
-    float s = (u_shadowParams.y > 0.5) ? shadow_smap_pcss(shadowTc) : 1.0;
+    // accum_sun_near.ps:78-80, verbatim:
+    //     float s = sunmask( P4 );  s *= shadow( PS );
+    // Which of shadow()'s two arms this is, at the reference build settings:
+    // accum_sun_near.ps:7-13 defines USE_ULTRA_SHADOWS only for SUN_QUALITY > 2,
+    // so with SUN_QUALITY = 1 (ps_r_sun_quality; bgfxHDR.cpp kSunQuality) it is
+    // off, and shadow.h:283-294 then returns shadow_pcss(tc) directly - the plain
+    // 8-tap kernel below. The USE_ULTRA_SHADOWS arm (shadow_hw_hq + modify_light,
+    // shadow.h:286-290) is unreachable here and stays out.
+    // USE_MINMAX_SM, the whole difference between this element and the nominminmax
+    // one (accum_sun_near_msaa_minmax.ps:1-2 defines it, accum_sun_near.ps:3-5
+    // turns it into SM_MINMAX), only selects cheap_reject() inside shadow_hw_hq -
+    // shadow.h:263-277 - which shadow() never reaches while USE_ULTRA_SHADOWS is
+    // off. So at SUN_QUALITY = 1 the two elements compile to the same function,
+    // which is what the reference's own UseSunMinmax() switch concludes (the C++
+    // port records the same at bgfxHDR.cpp:2449). cheap_reject is therefore
+    // ported in the nomsaa element only, where shadow_hw_hq is spelled out.
+    float s = sunmask(P4);
+    s *= shadow_pcss(shadowTc);
 
     gl_FragColor = vec4(u_sunColor.rgb * light.rgb * s, u_sunColor.w * light.w * s);
 }
