@@ -61,7 +61,7 @@ vec3 compute_lighting_lmodel(vec3 N, vec3 V, vec3 L, vec4 alb_gloss, float mat_i
     vec3 diffuse = pow(NdotL, exponent) * ((exponent + 1.0) * 0.5);
 
     float glossiness = exp2(pow(gloss, 1.5) * 14.0);
-    float specular = pow(NdotH, glossiness) * (glossiness + 2.0 / 8.0) * saturate(4.0 * NdotL);
+    float specular = pow(NdotH, glossiness) * glossiness * saturate(4.0 * NdotL);
 
     float f0 = lerp(0.04, 0.75, metalness);
     specular *= lerp(f0, 1.0, pow(1.0 - HdotL, 5.0));
