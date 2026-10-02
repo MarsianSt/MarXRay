@@ -19,10 +19,18 @@ $input v_texcoord0
 // The filter body is element 1's, unchanged: r3/bloom_luminance_3.ps:10-14 sample()
 // is byte-identical to bloom_luminance_2.ps:18-22 apart from the literal spelling
 // (1.0/4.0 vs 1.h/4.h), and the 16-tap kernel comes from the same
-// r4_rendertarget_phase_luminance.cpp:70-75 / :79-85 / :111-117 builder. The four
-// channels averaged are the four taps bloom_luminance_1.ps:38-41 wrote, so this
-// reads all four - the port used to read .r alone.
+// r4_rendertarget_phase_luminance.cpp:70-75 / :79-85 / :111-117 builder, so the grid
+// is the same {-3,-1,+1,+3} source-texel grid (bloom_luminance_2_ps.sc). The four
+// channels averaged are the four taps bloom_luminance_1.ps:38-41 wrote, so this reads
+// all four. Element 1 used to collapse its grid to one scalar and write
+// vec4(avg, 0.0, 0.0, 1.0), which made the dot(data, 1.0/4.0) below return avg/4 + 0.25
+// instead of avg; element 1 now returns the four grid-row averages and the dot here
+// reproduces the reference's value.
 //
+// r3/bloom_luminance_3.ps:42-69, 1:1:
+//   float4 accum0..accum3 = 16 taps, one row each (see bloom_luminance_2.ps:50-68)
+//   float4 final; final.x = dot(accum0,1.0/4.0); ... final.w = dot(accum3,1.0/4.0)
+//   float result = dot(final, 1.0/4.0);
 // r3/bloom_luminance_3.ps:69-79, 1:1:
 //   float result = dot(final, 1.0/4.0);
 //   float scale  = MiddleGray.x / (result*MiddleGray.y + MiddleGray.z);   // final
@@ -59,21 +67,58 @@ float filteredLuminance(vec2 _tc)
 void main()
 {
     vec2 uv = v_texcoord0;
-    float sum = 0.0;
-    for (int y = 0; y < 4; ++y)
-    {
-        for (int x = 0; x < 4; ++x)
-        {
-            vec2 offset = vec2((float(x) - 1.5) * u_texel.x, (float(y) - 1.5) * u_texel.y);
-            sum += filteredLuminance(uv + offset);
-        }
-    }
-    float result = sum * 0.0625;
+    vec2 ts = u_texel.xy;
 
-    float scale = u_middleGray.x / (result * u_middleGray.y + u_middleGray.z);
-    float previous = texture2D(s_prev, vec2(0.5, 0.5)).x;
-    float value = mix(previous, scale, u_middleGray.w);
-    // bloom_luminance_3.ps:71 `clamp(rvalue, 1.0/128.0, 20.0);` discards its result,
+    vec2 p0  = vec2(-3.0, -3.0) * ts; // a[0]  I.Tex0.xy
+    vec2 p1  = vec2(-1.0, -3.0) * ts; // a[1]  I.Tex1.xy
+    vec2 p2  = vec2( 1.0, -3.0) * ts; // a[2]  I.Tex2.xy
+    vec2 p3  = vec2( 3.0, -3.0) * ts; // a[3]  I.Tex3.xy
+    vec2 p4  = vec2(-3.0, -1.0) * ts; // a[4]  I.Tex4.xy
+    vec2 p5  = vec2(-1.0, -1.0) * ts; // a[5]  I.Tex5.xy
+    vec2 p6  = vec2( 1.0, -1.0) * ts; // a[6]  I.Tex6.xy
+    vec2 p7  = vec2( 3.0, -1.0) * ts; // a[7]  I.Tex7.xy
+    vec2 p8  = vec2(-3.0,  1.0) * ts; // a[8]  I.Tex0.wz
+    vec2 p9  = vec2(-1.0,  1.0) * ts; // a[9]  I.Tex1.wz
+    vec2 pa  = vec2( 1.0,  1.0) * ts; // a[10] I.Tex2.wz
+    vec2 pb  = vec2( 3.0,  1.0) * ts; // a[11] I.Tex3.wz
+    vec2 pc  = vec2(-3.0,  3.0) * ts; // a[12] I.Tex4.wz
+    vec2 pd  = vec2(-1.0,  3.0) * ts; // a[13] I.Tex5.wz
+    vec2 pe  = vec2( 1.0,  3.0) * ts; // a[14] I.Tex6.wz
+    vec2 pf  = vec2( 3.0,  3.0) * ts; // a[15] I.Tex7.wz
+
+    vec4 accum0; // bloom_luminance_3.ps:43-46
+    accum0.x = filteredLuminance(uv + p0);
+    accum0.y = filteredLuminance(uv + p1);
+    accum0.z = filteredLuminance(uv + p2);
+    accum0.w = filteredLuminance(uv + p3);
+    vec4 accum1; // :47-50
+    accum1.x = filteredLuminance(uv + p4);
+    accum1.y = filteredLuminance(uv + p5);
+    accum1.z = filteredLuminance(uv + p6);
+    accum1.w = filteredLuminance(uv + p7);
+    vec4 accum2; // :52-55
+    accum2.x = filteredLuminance(uv + p8);
+    accum2.y = filteredLuminance(uv + p9);
+    accum2.z = filteredLuminance(uv + pa);
+    accum2.w = filteredLuminance(uv + pb);
+    vec4 accum3; // :57-60
+    accum3.x = filteredLuminance(uv + pc);
+    accum3.y = filteredLuminance(uv + pd);
+    accum3.z = filteredLuminance(uv + pe);
+    accum3.w = filteredLuminance(uv + pf);
+
+    vec4 final4; // :64-68
+    final4.x = dot(accum0, vec4(1.0 / 4.0));
+    final4.y = dot(accum1, vec4(1.0 / 4.0));
+    final4.z = dot(accum2, vec4(1.0 / 4.0));
+    final4.w = dot(accum3, vec4(1.0 / 4.0));
+
+    float result = dot(final4, vec4(1.0 / 4.0)); // :69, all four of element 1's rows
+
+    float scale = u_middleGray.x / (result * u_middleGray.y + u_middleGray.z); // :72
+    float previous = texture2D(s_prev, vec2(0.5, 0.5)).x;                     // :74
+    float value = mix(previous, scale, u_middleGray.w);                        // :75
+    // bloom_luminance_3.ps:77 `clamp(rvalue, 1.0/128.0, 20.0);` discards its result,
     // so the reference returns rvalue unclamped - kept that way here on purpose.
     gl_FragColor = vec4(value, 0.0, 0.0, 1.0);
 }

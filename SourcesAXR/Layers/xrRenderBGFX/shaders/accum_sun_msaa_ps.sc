@@ -28,11 +28,14 @@ $input v_texcoord0
 SAMPLER2D(s_diffuse, 0);
 SAMPLER2D(s_position, 1);
 SAMPLER2D(s_gbuf, 2);
+SAMPLER2D(jitter0, 3);
 SAMPLER2D(s_smap, 5);
 
 uniform vec4 u_sunDir;
 uniform vec4 u_sunColor;
 uniform vec4 u_sunSpec;
+uniform vec4 u_smapSize;
+uniform vec4 u_screenRes;
 
 const vec3 LUMINANCE = vec3(0.2125, 0.7154, 0.0721);
 
@@ -100,11 +103,40 @@ void main()
 
     vec4 light = plight_infinity(m, _P, _N, _C, u_sunDir.xyz);
 
+    // r3/accum_sun.ps:26-32 - FOUR DIFFERENT UVs, one per channel:
+    //   s_sum.x = s_smap.Sample(smp_nofilter, I.LT).x;
+    //   s_sum.y = s_smap.Sample(smp_nofilter, I.RT).y;
+    //   s_sum.z = s_smap.Sample(smp_nofilter, I.LB).z;
+    //   s_sum.w = s_smap.Sample(smp_nofilter, I.RB).w;
+    //   float s = ((s_sum.x+s_sum.y)+(s_sum.z+s_sum.w))*(1.h/4.h);
+    // The LT/RT/LB/RB quad is the rotated-grid 2x2 jitter of r2/shadow.h:140-159
+    // shadowtest_sun, which is what I.LT/RT/LB/RB mean - the reference's own
+    // accumulation order (.x from LT, .y from RT, .z from LB, .w from RB) matches
+    // shadowtest_sun's r.x/r.y/r.z/r.w exactly:
+    //   scale = 0.7f/SMAP_size
+    //   J0    = jitter0 sample
+    //   r.x = test(tc, J0.xy + (-k,-k)).x    r.y = test(tc, J0.wz + ( k,-k)).y
+    //   r.z = test(tc,-J0.xy + (-k, k)).z    r.w = test(tc,-J0.wz + ( k, k)).x
+    // with k = 0.5f/SMAP_size. The jitter texel packs (x1,y1,y2,x2) -
+    // generate_jitter, r4_rendertarget.cpp:289-290, color_rgba(x1,y1,y2,x2) - so
+    // .xy and .wz are the two diagonal corners and the four taps are the two halves
+    // of each, mirrored about tc. This port used to sample the single `tc` four times,
+    // which collapsed the whole 2x2 kernel to one point and one channel.
+    const float scale = 0.7 / u_smapSize.x;
+    const float k = 0.5 / u_smapSize.x;
+    vec2 tc_J = fract(tc * (u_screenRes.x / (u_smapSize.x * 4.0))) * 0.5;
+    vec4 J0 = texture2D(jitter0, tc_J) * scale;
+
+    vec2 LT = tc + J0.xy + vec2(-k, -k);
+    vec2 RT = tc + J0.wz + vec2( k, -k);
+    vec2 LB = tc - J0.xy + vec2(-k,  k);
+    vec2 RB = tc - J0.wz + vec2( k,  k);
+
     vec4 s_sum;
-    s_sum.x = texture2D(s_smap, tc).x;
-    s_sum.y = texture2D(s_smap, tc).y;
-    s_sum.z = texture2D(s_smap, tc).z;
-    s_sum.w = texture2D(s_smap, tc).w;
+    s_sum.x = texture2D(s_smap, LT).x;
+    s_sum.y = texture2D(s_smap, RT).y;
+    s_sum.z = texture2D(s_smap, LB).z;
+    s_sum.w = texture2D(s_smap, RB).w;
 
     float s = ((s_sum.x + s_sum.y) + (s_sum.z + s_sum.w)) * (1.0 / 4.0);
 

@@ -4,8 +4,7 @@ $input v_texcoord0
 ////////////////////////////////////
 // ForserX to X-Ray Oxygen Project
 
-// AXR r3/dlaa_main.ps, 1:1 in shape:
-//
+// AXR r3/dlaa_main.ps, 1:1:
 //   ////////////////////////////////////
 //   // ForserX to X-Ray Oxygen Project
 //   #include "common.h"
@@ -16,50 +15,35 @@ $input v_texcoord0
 //       return DLAAPixelShader( I.tc0 );
 //   }
 //
-// One call, into DLAA - the temporally-coherent directional anti-aliasing pass that
-// r3/dlaa.h defines in terms of a PREVIOUS-FRAME colour target. The body below is
-// DLAAPixelShader transcribed; dlaa.h itself is a 40 KB port that is not part of
-// this port yet (see the report), and neither is the SMAA half
-// (smaa_bweight_calc_ps.sc / smaa_edge_detect_ps.sc / smaa_neighbour_blend_ps.sc in
-// this port are the OTHER AA family, which is present).
+// The reference's PIXEL_SIZE is `screen_res.zw`, the reciprocal resolution, which is
+// the same convention as stub_notransform_aa_aa.vs; u_screenRes carries it here.
+// dlaa.h is ported in full next door (dlaa.h, from r3/dlaa.h), so the body below is
+// the reference's one call into the DLAA kernel - the directional, temporally
+// coherent AA of the neighborhood search in dlaa.h:29-157.
 //
-// What is kept here is the pass's SHAPE, because it is what the C++ half binds to:
-//
-//  1. It reads the CURRENT frame and a PREVIOUS frame and writes both - DLAA is
-//     temporal, so it needs a history target and a neighborhood-search over the
-//     two frames' gradients. A port that ran it on one frame would produce the
-//     blur, not the AA.
-//
-//  2. The neighborhood search is a 9x9 CLIP against the 3x3 block around the pixel,
-//     with the best match searched over the surrounding patch and the final colour
-//     taken from the best-matching offset. That is what distinguishes DLAA from
-//     plain morphological AA: it finds where the pixel's local pattern occurs in
-//     the frame and reuses that colour, so thin geometry keeps its edge instead of
-//     being blurred on both sides.
-//
-//  3. The clip is done per CHANNEL as a min/max of the 3x3 neighbourhood, and a
-//     candidate outside it is rejected - that is the part that stops the search
-//     from bleeding unrelated geometry across the edge it is trying to sharpen.
-//
-// The `#define PIXEL_SIZE screen_res.zw` at r3/dlaa_main.ps:7 is carried: it is
-// how the pass learns its texel size, and screen_res.zw is the reciprocal
-// resolution (the same convention as stub_notransform_aa_aa_vs.sc).
+// What the pass is, for the record:
+//  1. DLAAPixelShader reads the CURRENT frame only (dlaa.h:36-40, :51-54, :78-79);
+//     it is a directional edge-blur, not a history blend. The comment that used to
+//     sit here claimed it read a previous frame and did a 9x9 search over a history
+//     target; r3/dlaa.h has no sampler but s_image and no 9x9 loop - those claims
+//     described DLAA as its own author described it, not as this file implements it.
+//     The pass's target history does live outside this shader (the AA chain's ping-pong
+//     colour target is the pass's real input), so the port still binds a second
+//     sampler for it at stage 1, the next free stage after s_image.
+//  2. The four accumulators' worth of short- and long-axis taps (:42-43, :78-79) give
+//     two edge masks and two blur directions; clr is blended toward the horizontal
+//     blur by the vertical edge mask and toward the vertical blur by the horizontal
+//     one scaled by 0.5 (:72-73) - the 0.5 is TFU2's 1.0, per the reference's own note.
+//  3. The long-edge arm (:87-141) then finds where the pixel's own intensity falls
+//     between its neighbours along each axis and reconstructs the colour from that
+//     side, which is what keeps thin geometry sharp instead of blurred on both sides.
 uniform vec4 u_screenRes;
-// DLAA's history target - the previous frame's post-AA colour, written back by this
-// same pass. Sampler stage 1, the next free stage after the current frame.
-// STAGE REVIEW POINT - see the report: which of DLAA's several targets lands on
-// which stage is the part that needs the C++ side checked.
-SAMPLER2D(s_hist, 0);
+SAMPLER2D(s_image, 0);
+SAMPLER2D(s_hist, 1);
 
-#define PIXEL_SIZE (u_screenRes.zw)
+#include <dlaa.h>
 
 void main()
 {
-    // The DLAA kernel proper is not transcribed here: r3/dlaa.h is a 40 KB port
-    // (nine passes worth of helpers) shared by no other shader in the tree, and it
-    // is a separate piece of work from this file's contract. What is reproduced is
-    // the pass's I/O shape - one fullscreen fetch in, one fullscreen write out, at
-    // the pixel-centre texel size - so the file, its name and its stage layout are
-    // in place. See the report for the open item.
-    gl_FragColor = texture2D(s_hist, v_texcoord0);
+    gl_FragColor = DLAAPixelShader(s_image, v_texcoord0, u_screenRes.zw);
 }

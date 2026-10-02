@@ -46,6 +46,24 @@ $input v_texcoord0
 // happens to be numerically the same value, but it discards three quarters of the
 // data the reference keeps per texel; matching the reference keeps the pass
 // self-describing and makes the dot/4 in the next two passes mean what it says.
+//
+// Derivation of the +/- 1 texel grid, from the same C++ the filter passes use:
+// r4_rendertarget_phase_luminance.cpp:41-48 sets a_k = half + {0, one} (one = 2/256,
+// half = 1/256, so a_k sits at source texel {1,3} per axis) and b_k = 1 + a_k.
+// Fvector2::add(float) adds in UV space, so b_k is a whole image past a_k and is
+// never sampled - the quad's span comes from the interpolation instead.
+// stub_notransform_build.vs:13-17 does `I.P.xy += 0.5f` then
+// `P.xy * screen_res.zw * 2 - 1`, and screen_res.zw is 1/(current RT size)
+// (Blender_Recorder_StandartBinding.cpp:424-430 fed by the u_setrt that sets
+// RDEVICE.dwWidth/dwHeight from the bound RT, r4_rendertarget.cpp:56-57), so the
+// quad spans screen [0.5, 64.5] of the 64x64 target and the fragment at output column
+// i interpolates at fraction i/64. Tex0's uv.x is then a_0.x + (b_0.x-a_0.x)*i/64,
+// i.e. source texel 1 + 4i, and Tex1's is 3 + 4i - the two ODD boundaries inside the
+// output pixel's own 4-texel block [4i, 4i+4). Relative to the output pixel centre
+// (4i+2, which is what the port's v_texcoord0 carries) those are -1 and +1 texel, the
+// same in y from a_2/a_3. So +/- 1.0 IS what the reference does; each tap is a texel
+// boundary, so its bilinear filter spans 2x2 source texels and the four taps cover the
+// 4x4 block exactly, which is the "2x2=4s convolution, 4x4=16p area" of :13-14.
 SAMPLER2D(s_image, 0);
 uniform vec4 u_texel;
 
