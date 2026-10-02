@@ -4068,6 +4068,7 @@ namespace bgfxHDR
 
         bgfx_submit(kSsaoView, s_ssaoProgram, 0, BGFX_DISCARD_ALL);
         s_ssaoOk = true;
+
         return true;
     }
 
@@ -4346,6 +4347,15 @@ namespace bgfxHDR
         const bgfx_texture_handle_t occ = GetSsaoTexture();
         if (bgfxIsValid(occ))
             bgfx_set_texture(6, s_litOccSampler, occ, 0);
+        {
+            static bool s_occDbg = false;
+            if (!s_occDbg)
+            {
+                s_occDbg = true;
+                LogInfo("SSAO: occ=%d ssao=%d fallback=%d ok=%d",
+                        occ.idx, s_ssao.idx, s_ssaoFallback.idx, (int)s_ssaoOk);
+            }
+        }
         bgfx_submit(kAmbientView, s_ambientProgram, 0, BGFX_DISCARD_ALL);
         return true;
     }

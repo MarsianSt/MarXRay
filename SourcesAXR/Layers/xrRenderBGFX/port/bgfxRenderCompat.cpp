@@ -1,4 +1,4 @@
-#include "stdafx.h"
+﻿#include "stdafx.h"
 #pragma hdrstop
 
 #include "bgfxRenderCompat.h"
@@ -116,7 +116,7 @@ void bgfxEnsureModelPool()
 		RImplementation.pool = xr_new<CModelPool>();
 }
 
-// CRender::LoadLights — archive_sourse/Layers/xrRenderPC_R4/r4_loader.cpp:325-330, verbatim.
+// CRender::LoadLights вЂ” archive_sourse/Layers/xrRenderPC_R4/r4_loader.cpp:325-330, verbatim.
 void CRender::LoadLights(IReader* fs)
 {
 	// lights
@@ -124,7 +124,7 @@ void CRender::LoadLights(IReader* fs)
 	Lights.LoadHemi();
 }
 
-// light_Package::clear — SourcesAXR/Layers/xrRender/Light_Package.cpp:4-9, verbatim.
+// light_Package::clear вЂ” SourcesAXR/Layers/xrRender/Light_Package.cpp:4-9, verbatim.
 // Only clear() is defined here: sort/vis_prepare/vis_update need
 // light::vis_prepare/vis_update (light_vis.cpp, not ported), and nothing in
 // this layer calls them (CLight_DB::Update calls clear() only).
@@ -1781,7 +1781,8 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 			bgfx_set_uniform(g_worldSunStatic, sunStatic, 1);
 		}
 
-		uint64_t st = WORLD_STATE;
+		uint64_t st = 0;
+
 		if (isDistort)
 		{
 			// r3/models_xdistort.s l_special:
@@ -2374,8 +2375,9 @@ extern "C"
 		}
 		s_worldDecalPass = false;
 
-		static int s_logged = 0;
-		if (!s_logged)
+		static u32 s_worldFrames = 0;
+		++s_worldFrames;
+		if (g_worldDiag.drawn > 0 && (s_worldFrames == 1 || (s_worldFrames % 900) == 0))
 		{
 			char tb[512];
 			int tp = 0;
@@ -2387,7 +2389,10 @@ extern "C"
 				g_worldDiag.drawn, g_worldDiag.total, g_worldDiag.drawn,
 				g_worldDiag.skipType, g_worldDiag.skipVb, g_worldDiag.skipIb,
 				g_worldDiag.upSkipVb, g_worldDiag.upSkipIb, tb);
-			s_logged = 1;
+			LogInfo("VIEW: camPos=%.2f,%.2f,%.2f proj=%.2f,%.2f,%.2f,%.2f view=%.2f,%.2f,%.2f",
+				Device.vCameraPosition.x, Device.vCameraPosition.y, Device.vCameraPosition.z,
+				Device.mProject.m[0][0], Device.mProject.m[1][1], Device.mProject.m[2][2], Device.mProject.m[3][2],
+				Device.mView.m[3][0], Device.mView.m[3][1], Device.mView.m[3][2]);
 		}
 		bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_WRITE_Z, 0);
 	}
@@ -2769,7 +2774,7 @@ float	ps_r__Tree_SBC		= 1.5f;
 // Environment pass (sky wiring): called from bgfxRenderInterface::Render().
 // Order mirrors R2: RenderSky/RenderClouds before the world (combine :83/86),
 // RenderFlares over the scene (combine :398) + RenderLast after sorted
-// (forward :446). Guarded for menu (no level) — CEnvironment also guards
+// (forward :446). Guarded for menu (no level) вЂ” CEnvironment also guards
 // internally, but eff_* may be null before the first level load.
 // ============================================================================
 extern "C" void bgfxRenderEnvironmentSky()
