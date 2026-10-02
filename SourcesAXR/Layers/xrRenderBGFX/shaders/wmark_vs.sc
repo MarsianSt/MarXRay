@@ -1,5 +1,5 @@
 $input a_position, a_texcoord0
-$output v_texcoord0
+$output v_texcoord0, v_color0, v_fog
 #include <bgfx_shader.sh>
 
 // AXR r3/wmark.vs (30 lines), 1:1. This is the vertex stage of the reference
@@ -14,13 +14,20 @@ $output v_texcoord0
 // toward the camera in NDC instead of along the view ray in world space, so it
 // moved with the projection and scaled with gl_Position.w.
 //
-// NOT restored, and not restorable: o.fog and o.c0 (r3/wmark.vs:26-27). The
-// reference's own paired PS (r3/simple.ps) reads tc0 and nothing else, so both
-// outputs are dead in R4 too, and bgfx refuses to build a program whose vertex
-// outputs and fragment inputs differ (bgfx_p.h:6218 - the same reason
-// varying.def.sc:17-20 dropped v_fogDepth). simple_ps.sc is 1:1 with
-// r3/simple.ps and reads v_texcoord0 alone, so wmark_vs.sc must not add an
-// output it does not declare.
+// Restored as well, and both are live writes in the reference: o.c0 = 0 and
+// o.fog = saturate(calc_fogging(v.P)) (r3/wmark.vs:26-27). Nothing downstream
+// reads them - the reference's paired PS is r3/simple.ps, which reads tc0 and
+// nothing else, so they are dead in R4 too - but the reference WRITES them, and
+// a vertex stage that omits two of the reference's four outputs is not 1:1.
+//
+// bgfx does not tolerate the dead pair the way D3D does: bgfx_p.h:6218 rejects a
+// program whose vertex outputs and fragment inputs differ, which is the same
+// reason varying.def.sc dropped v_fogDepth. The fix is on the pixel side, not
+// here: wmark_ps.sc is r3/simple.ps verbatim with the two extra varyings
+// DECLARED (declaring an input a stage does not read is legal, omitting the
+// match is not). bgfxWallMarks.cpp:77-78 still pairs this file with simple_ps.sc,
+// so C++ has to switch that pair to wmark_ps.sc - reported, not done here
+// (shader-only task).
 
 // r3/common_functions.h:109, unpack_normal, verbatim. It is the D3DCOLOR
 // 2*v-1 form (NOT the azimuth/elevation gbuf_unpack_normal of gbuffer_stage.h:
@@ -76,11 +83,35 @@ vec4 wmark_shift(vec3 pos, vec3 norm)
     return vec4(P, 1.0);
 }
 
+// r2/common.h:72, calc_fogging - dot(w_pos, fog_plane) against the cl_fog_plane
+// binder (Blender_Recorder_StandartBinding.cpp:138-162). The same uniform name
+// the forward particle pair uses (particle_vs.sc:27).
+uniform vec4 u_fogPlane;
+
+float calc_fogging(vec4 w_pos)
+{
+    return dot(w_pos, u_fogPlane);
+}
+
 void main()
 {
     // r3/wmark.vs:16-17
     vec3 N = unpack_normal(vec3(0.0, 0.0, 0.0));
+    // r3/wmark.vs:17
     vec4 P = wmark_shift(a_position, N);
+
+    // r3/wmark.vs:26 - o.c0 = 0. r3/wmark.vs:22-25 computes L_final from the
+    // commented-out rgb / hemi / sun lines and the assignment to it is commented
+    // out with them, so the whole channel is the scalar 0 in R4. The reference
+    // member is float3 (COLOR0), so the alpha the bgfx varying carries has no
+    // counterpart; the scalar broadcast is written as vec4(0.0).
+    v_color0 = vec4(0.0);
+
+    // r3/wmark.vs:27 - o.fog = saturate(calc_fogging(v.P)), fog from the world
+    // coordinate. calc_fogging is r2/common.h:72, dot(w_pos, fog_plane) against
+    // the cl_fog_plane binder (Blender_Recorder_StandartBinding.cpp:138-162); the
+    // same uniform name the forward particle pair uses (particle_vs.sc:27).
+    v_fog = saturate(calc_fogging(vec4(a_position, 1.0)));
 
     // r3/wmark.vs:18 - xform, input in world coords.
     gl_Position = mul(u_modelViewProj, P);

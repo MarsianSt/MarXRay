@@ -1,6 +1,7 @@
 $input a_position, a_texcoord0
 $output v_texcoord0
 #include <bgfx_shader.sh>
+#include <screenspace_wind.h>
 
 // AXR r3/shadow_direct_tree_s_aref.vs - the alpha-tested TREEWAVE caster: the
 // `_s` (impostor) tree with USE_AREF on. The whole reference file is two lines:
@@ -36,22 +37,23 @@ $output v_texcoord0
 // Everything else is the shared body: the two-step transform, H = pos.y -
 // m_xform._24, and O.tc0 = tc. See shadow_direct_tree_vs.sc for the transform and
 // shadow_direct_tree_aref_vs.sc for the tc scaling.
+// screenspace_wind.h is included above because the reference's
+// shadow_direct_tree.vs includes it unconditionally, so all four casters share the
+// uniform block even though neither wind function is reached on this arm. The header
+// owns u_treeBase (= m_xform._24) plus wind_params, ssfx_wsetup_grass,
+// ssfx_wsetup_trees, ssfx_wind_anim and the s_waves sampler; redeclaring any of them
+// here would be a GLSL duplicate-uniform error.
 uniform mat4 u_treeXform;
-// The tree xform's fourth row - the tree's base Y, i.e. m_xform._24.
-uniform vec4 u_treeBase;
 // consts - r3/shadow_direct_tree.vs:14. `tc = (I.tc * consts).xy`, the
 // de-quantisation of the per-vertex branch parameter.
 uniform vec4 u_treeConsts;
-// ssfx_wind_setup() - screenspace_wind.h. UNUSED on this arm: the USE_TREEWAVE
-// branch sets wind_result = 0 without calling any wind function, so this uniform
-// has no reader here. Declared so the file's uniform set matches the reference's.
-uniform vec4 u_ssfxWindSetup;
 
 void main()
 {
     // Transform to world coords.
     vec3 pos = (u_treeXform * vec4(a_position, 1.0)).xyz;
-    // Height of vertex (scaled, rotated, etc.).
+    // Height of vertex (scaled, rotated, etc.). r3/shadow_direct_tree.vs:27 -
+    // `H = pos.y - m_xform._24`, and m_xform._24 is u_treeBase.x.
     float H = pos.y - u_treeBase.x;
     // USE_AREF arm still computes tc - it is what the alpha test consumes - but
     // USE_TREEWAVE takes precedence for the animation and no wind function is

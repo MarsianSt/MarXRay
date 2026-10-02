@@ -23,10 +23,36 @@ uniform vec4 ssfx_lut;
 uniform vec4 pp_img_corrections;
 // img_corrections.h:8 the color-grade CDL rgb.
 uniform vec4 pp_img_cg;
-// tonemapping.h:16 - Uncharted2ToneMapping's on/off. It is tested at pp_lut.ps:38,
-// but the body is commented out upstream and `return 0` is its only statement
-// (tonemapping.h:12-13), so the branch is a no-op either way.
+// tonemapping.h:16 - Uncharted2ToneMapping's on/off. It is tested at pp_lut.ps:38.
 uniform vec4 tnmp_onoff;
+
+// tonemapping.h:14-20, Uncharted2ToneMapping, 1:1 INCLUDING the live body.
+//
+// The reference does not implement the curve - the whole thing is commented out
+// between the `return 0` and the closing brace, under the reference's own note
+// "GET RID OF THIS / IT IS ADDED AFTER TONEMAPPING AND CLIPS EVERYTHING". The only
+// statement that compiles is `return 0`. So at tnmp_onoff == 1 the reference
+// REPLACES the sampled colour with a black float3 and the frame goes black from
+// this pass on - that is R4's behaviour and it is what the branch below does.
+//
+// An earlier revision of this file read the same `return 0` and spelled the call
+// site as `base_col = base_col`, i.e. a no-op. That was wrong: it dropped the
+// assignment's effect while keeping the flag test, so the flag meant nothing. The
+// no-op is not the reference's behaviour; the black frame is.
+vec3 Uncharted2ToneMapping(vec3 gammaPre)
+{
+    //GET RID OF THIS
+    //IT IS ADDED AFTER TONEMAPPING AND CLIPS EVERYTHING
+    return vec3(0.0);
+/*
+    gammaPre *= tnmp_exposure;
+    gammaPre = ((gammaPre * (tnmp_a * gammaPre + tnmp_c * tnmp_b) + tnmp_d * tnmp_e) / (gammaPre * (tnmp_a * gammaPre + tnmp_b) + tnmp_d * tnmp_f)) - tnmp_e / tnmp_f;
+    float white = ((tnmp_w * (tnmp_a * tnmp_w + tnmp_c * tnmp_b) + tnmp_d * tnmp_e) / (tnmp_w * (tnmp_a * tnmp_w + tnmp_b) + tnmp_d * tnmp_f)) - tnmp_e / tnmp_f;
+    gammaPre /= white;
+    gammaPre = pow(gammaPre, (1.f / tnmp_gamma));
+    return gammaPre;
+*/
+}
 
 // LUMINANCE_VECTOR (anomaly_shaders.h:9) - the 0.2125/0.7154/0.0721 weights
 // img_corrections.h uses in both dp3 calls (:12, :22).
@@ -63,14 +89,12 @@ void main()
     // pp_lut.ps:36
     vec3 base_col = texture2D(s_image, v_texcoord0).rgb;
 
-    // pp_lut.ps:38-43, Uncharted2ToneMapping - the reference body is commented
-    // out and the live body is `return 0` (tonemapping.h:12-13), so with the
-    // ENCHANTED_SHADERS_ENABLED guard off and tnmp_onoff the value this test is
-    // dead in R4 too. Kept as a spelled-out no-op rather than silently dropped
-    // so the flag contract stays visible.
+    // pp_lut.ps:38-42, Uncharted2ToneMapping. The call is real; its body is the
+    // reference's `return 0`, so at tnmp_onoff == 1 the LUT pass blackens the frame.
+    // See the function's header note - the earlier no-op reading was not R4's.
     if (tnmp_onoff.x == 1.0)
     {
-        base_col = base_col;
+        base_col = Uncharted2ToneMapping(base_col);
     }
 
     // pp_lut.ps:44 - Anomaly color grading (exposure, saturation, gamma).

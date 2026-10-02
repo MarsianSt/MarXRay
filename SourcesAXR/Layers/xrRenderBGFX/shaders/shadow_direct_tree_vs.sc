@@ -1,6 +1,7 @@
 $input a_position, a_texcoord0
 $output v_texcoord0
 #include <bgfx_shader.sh>
+#include <screenspace_wind.h>
 
 /**
  * @ Version: SCREEN SPACE SHADERS - UPDATE 19
@@ -93,54 +94,35 @@ $output v_texcoord0
 // reads - that is the whole difference between this and the aref pair.
 //
 // The wind functions themselves live in r3/screenspace_wind.h (ssfx_wind_setup(),
-// ssfx_wind_tree_branches, ssfx_wind_tree_trunk). They are NOT inlined here: that
-// header is shared by every animated writer in the r3 tree (deffer_tree_flat.vs:77,
-// deffer_tree_bump.vs:103, deffer_tree_s_flat.vs:69 and the same for the bump
-// twins) and is not part of this port yet - see the report. Until it exists the
-// two calls are spelled out with the inputs the header's own signature documents,
-// which is why the parameters below carry their full names.
+// ssfx_wind_tree_branches, ssfx_wind_tree_trunk), which IS now part of the port -
+// it is included above and its bodies are the reference's. That replaces the stub
+// pair that used to sit here returning vec3(0), which is what made the tree
+// shadows stand still while the canopies they belong to moved.
+//
+// screenspace_wind.h also OWNS the uniform block the reference declares around the
+// body: wind_params, ssfx_wsetup_grass, ssfx_wsetup_trees, ssfx_wind_anim,
+// u_treeBase (= m_xform._24) and the s_waves flow-map sampler. The two uniforms the
+// vertex stage itself owns stay below. Nothing named u_ssfxWindSetup or u_treeBase
+// may be redeclared here - it is a GLSL duplicate-uniform error, and the header's
+// own header note 3 explains where u_treeBase came from.
 uniform mat4 u_treeXform;
-// The tree xform's fourth row - the tree's base Y, i.e. m_xform._24. Read out of
-// the view matrix's translation row here because bgfx's instance transform is not
-// exposed to the shader as a separate float3x4.
-uniform vec4 u_treeBase;
 // consts - r3/shadow_direct_tree.vs:14, the comment "{1/quant, 1/quant, ???, ???}".
 // xy scale the raw vertex branch parameter I.tc out of its quantised integer form.
 // Only used on the USE_AREF arm (see below); declared so the file set matches.
 uniform vec4 u_treeConsts;
-// ssfx_wind_setup() - the four scalars the wind functions read (strength, direction,
-// frequency, gust). screenspace_wind.h.
-uniform vec4 u_ssfxWindSetup;
-
-// ssfx_wind_tree_trunk / ssfx_wind_tree_branches, declared here rather than
-// inlined: screenspace_wind.h is not part of this port yet (it is shared by ten
-// other r3 writers, so it belongs with them, not with this file). The bodies are
-// therefore NOT the reference's - the reference's own implementations read a
-// wind-noise texture and a per-frame wind vector, neither of which this port
-// binds - and the port returns the identity displacement. The CALL SITES, the
-// argument lists, the .xz-only restriction of the trunk arm and the tc.y branch
-// parameter are all the reference's and are preserved exactly.
-vec3 ssfx_wind_tree_trunk(vec3 pos, float H, vec4 setup)
-{
-    return vec3(0.0);
-}
-
-vec3 ssfx_wind_tree_branches(vec3 pos, float H, float tc_y, vec4 setup)
-{
-    return vec3(0.0);
-}
 
 void main()
 {
     // Transform to world coords.
     vec3 pos = (u_treeXform * vec4(a_position, 1.0)).xyz;
-    // Height of vertex (scaled, rotated, etc.).
+    // Height of vertex (scaled, rotated, etc.). r3/shadow_direct_tree.vs:27 -
+    // `H = pos.y - m_xform._24`, and m_xform._24 is u_treeBase.x (header note 3).
     float H = pos.y - u_treeBase.x;
     // USE_TREEWAVE is NOT defined in this file (it is the whole content of
     // shadow_direct_tree_s_vs.sc), and USE_AREF is not either, so the live arm is
     // the trunk one - which touches only .xz and leaves .y at 0.
     vec3 wind_result = vec3(0.0);
-    wind_result.xz = ssfx_wind_tree_trunk(pos, H, u_ssfxWindSetup).xy;
+    wind_result.xz = ssfx_wind_tree_trunk(pos, H, ssfx_wind_setup()).xy;
     vec4 f_pos = vec4(pos.xyz + wind_result.xyz, 1.0);
     // Two-step transform in the reference (m_xform then m_VP); in the port the
     // tree xform IS the instance transform, so it is applied first and the view/proj

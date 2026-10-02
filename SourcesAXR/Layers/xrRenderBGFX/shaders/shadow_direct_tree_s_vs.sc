@@ -1,6 +1,7 @@
 $input a_position, a_texcoord0
 $output v_texcoord0
 #include <bgfx_shader.sh>
+#include <screenspace_wind.h>
 
 // AXR r3/shadow_direct_tree_s.vs - the "_s" tree caster, the tree_wave variant.
 // The whole reference file is two lines:
@@ -47,20 +48,23 @@ $output v_texcoord0
 // USE_TREEWAVE one, i.e. wind_result = 0. Everything else - the two-step transform,
 // H = pos.y - m_xform._24, the unused v_texcoord0 carrier - is shared with that file
 // and documented there; only what this permutation changes is repeated here.
+// screenspace_wind.h is included above for the same reason r3 includes it: the
+// reference's shadow_direct_tree.vs includes it unconditionally, so all four
+// casters share the uniform block even though the USE_TREEWAVE arm calls neither
+// wind function. The header owns u_treeBase (= m_xform._24) plus wind_params,
+// ssfx_wsetup_grass, ssfx_wsetup_trees, ssfx_wind_anim and the s_waves sampler;
+// redeclaring any of them here would be a GLSL duplicate-uniform error. Only the
+// two uniforms this vertex stage owns follow.
 uniform mat4 u_treeXform;
-// The tree xform's fourth row - the tree's base Y, i.e. m_xform._24.
-uniform vec4 u_treeBase;
 // consts - r3/shadow_direct_tree.vs:14. Only used on the USE_AREF arm.
 uniform vec4 u_treeConsts;
-// ssfx_wind_setup() - screenspace_wind.h. Unused on this arm (wind_result = 0), and
-// declared so the file set matches the reference's uniform set.
-uniform vec4 u_ssfxWindSetup;
 
 void main()
 {
     // Transform to world coords.
     vec3 pos = (u_treeXform * vec4(a_position, 1.0)).xyz;
-    // Height of vertex (scaled, rotated, etc.).
+    // Height of vertex (scaled, rotated, etc.). r3/shadow_direct_tree.vs:27 -
+    // `H = pos.y - m_xform._24`, and m_xform._24 is u_treeBase.x.
     float H = pos.y - u_treeBase.x;
     // USE_TREEWAVE arm: wind_result = 0. No wind function is called - see the
     // header note for why the impostor variant is the un-animated one.

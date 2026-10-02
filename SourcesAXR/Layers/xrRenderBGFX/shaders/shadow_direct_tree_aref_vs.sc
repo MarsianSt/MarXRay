@@ -1,6 +1,7 @@
 $input a_position, a_texcoord0
 $output v_texcoord0
 #include <bgfx_shader.sh>
+#include <screenspace_wind.h>
 
 /**
  * @ Version: SCREEN SPACE SHADERS - UPDATE 19
@@ -51,41 +52,34 @@ $output v_texcoord0
 // The body below is shadow_direct_tree_vs.sc with the USE_AREF arms resolved; the
 // transform, H and the two-step multiply are shared and documented there.
 //
-// The wind function is NOT the reference's body: r3/screenspace_wind.h is not part
-// of this port yet (ten other r3 writers use it), so the branch sway returns the
-// identity displacement here. The CALL SITE, the tc.y argument and the tc scaling
-// are the reference's and are preserved exactly - see shadow_direct_tree_vs.sc for
-// the same caveat on the trunk function.
+// The wind function is now the reference's body: r3/screenspace_wind.h is part of
+// this port and is included above, so ssfx_wind_tree_branches really samples the
+// flow map instead of returning the identity displacement. The CALL SITE, the
+// ssfx_wind_setup() argument and the tc.y branch parameter are the reference's and
+// are preserved exactly; only the header's three HLSL->bgfx substitutions apply
+// (see its note 1-3).
+//
+// screenspace_wind.h OWNS u_treeBase (= m_xform._24) plus wind_params,
+// ssfx_wsetup_grass, ssfx_wsetup_trees, ssfx_wind_anim and the s_waves sampler, so
+// only the two uniforms the vertex stage owns are declared here. Redeclaring any
+// of the header's would be a GLSL duplicate-uniform error.
 uniform mat4 u_treeXform;
-// The tree xform's fourth row - the tree's base Y, i.e. m_xform._24. The wind
-// functions take H measured from here, so it decides how far up the tree a vertex
-// is.
-uniform vec4 u_treeBase;
 // consts - r3/shadow_direct_tree.vs:14, the comment "{1/quant, 1/quant, ???, ???}".
 // Used here and only here: `tc = (I.tc * consts).xy`, the de-quantisation of the
 // per-vertex branch parameter out of its integer form.
 uniform vec4 u_treeConsts;
-// ssfx_wind_setup() - screenspace_wind.h.
-uniform vec4 u_ssfxWindSetup;
-
-// ssfx_wind_tree_branches, declared rather than inlined: screenspace_wind.h is not
-// part of this port yet and is shared by ten other r3 writers. Returns the identity
-// displacement here; the signature is the reference's.
-vec3 ssfx_wind_tree_branches(vec3 pos, float H, float tc_y, vec4 setup)
-{
-    return vec3(0.0);
-}
 
 void main()
 {
     // Transform to world coords.
     vec3 pos = (u_treeXform * vec4(a_position, 1.0)).xyz;
-    // Height of vertex (scaled, rotated, etc.).
+    // Height of vertex (scaled, rotated, etc.). r3/shadow_direct_tree.vs:27 -
+    // `H = pos.y - m_xform._24`, and m_xform._24 is u_treeBase.x.
     float H = pos.y - u_treeBase.x;
     // USE_AREF arm: the branch parameter, de-quantised.
     vec2 tc = (a_texcoord0 * u_treeConsts.xy).xy;
     // The per-branch sway, keyed on tc.y - the branch the vertex belongs to.
-    vec3 wind_result = ssfx_wind_tree_branches(pos, H, tc.y, u_ssfxWindSetup);
+    vec3 wind_result = ssfx_wind_tree_branches(pos, H, tc.y, ssfx_wind_setup());
     vec4 f_pos = vec4(pos.xyz + wind_result.xyz, 1.0);
     gl_Position = mul(u_modelViewProj, f_pos);
     // The line the whole aref tree pass exists for: the tc0 the pixel stage's
