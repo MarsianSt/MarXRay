@@ -296,6 +296,11 @@ namespace
     bgfx_texture_format_t s_colorFormat = BGFX_TEXTURE_FORMAT_RGBA16F;
     bgfx_texture_format_t s_positionFormat = BGFX_TEXTURE_FORMAT_RGBA16F;
     bgfx_texture_format_t s_gbufFormat = BGFX_TEXTURE_FORMAT_RGBA16F;
+    // rt_Generic_0 / rt_Generic_1 (AXR D3DFMT_A8R8G8B8, r4_rendertarget.cpp:483
+    // and :490). Their own format, deliberately NOT s_colorFormat: the split-HDR
+    // pair is the one place where AXR stores 8-bit, and the /9 encoding exists
+    // for exactly that reason (common_functions.h:23-33). See CreateHDRTarget.
+    bgfx_texture_format_t s_genericFormat = BGFX_TEXTURE_FORMAT_RGBA8;
     bgfx_texture_format_t s_depthFormat = BGFX_TEXTURE_FORMAT_D24;
 
     bgfx_frame_buffer_handle_t s_lum64Fb = BGFX_INVALID_HANDLE;
@@ -3391,6 +3396,21 @@ namespace bgfxHDR
             }
         }
 
+        // rt_Generic_0 / rt_Generic_1, the split-HDR pair of
+        // r4_rendertarget.cpp:483 / :490. R4 stores BOTH halves 8-bit
+        // (D3DFMT_A8R8G8B8) and the reference leans on that: the high half is
+        // the pre-tonemap image divided by 9 (common_functions.h:32,
+        // combine_1.ps:213 writes it as its second MRT output) precisely so a
+        // second dynamic range fits in 8 bits, and the bright pass threshold
+        // (blender_bloom_build.cpp:18 s_image = r2_RT_generic1) is calibrated
+        // against that 8-bit quantisation. Reproducing R4 means 8-bit here.
+        s_genericFormat = BGFX_TEXTURE_FORMAT_RGBA8;
+        if (!IsTextureSupported(s_genericFormat))
+        {
+            LogInfo("[BGFX] Generic LDR: RGBA8 unavailable, using s_colorFormat");
+            s_genericFormat = s_colorFormat;
+        }
+
         // Position G-buffer: the AXR gbuf position pass (combine_1.ps:194-201 reads
         // P.xyz straight out of it), so the fog branch can be ported 1:1 instead of
         // being reconstructed from depth. RGBA16F with an RGBA32F fallback.
@@ -3459,19 +3479,20 @@ namespace bgfxHDR
         // r4_rendertarget.cpp:456.
         s_hdrAccum = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
         s_hdrAmbient = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
-        // Split-HDR high channel, the AXR rt_Generic_1 (r4_rendertarget.cpp:490).
-        // Same format policy as the other colour attachments: AXR stores it 8-bit
-        // (D3DFMT_A8R8G8B8) because there the /9 is a way to squeeze a second
-        // dynamic range into 8 bits, while in this port the pre-tonemap image it
-        // encodes is itself 16F, so the pair is 16F/16F and the encoding is the
-        // only thing that is ported 1:1. The bloom bright pass is its only reader,
-        // which is why the bright pass has to run before the luminance chain and
-        // before the high target is reused for anything else.
-        s_hdrHigh = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
-        // rt_Generic_0, the low half of the same pair. Its own texture for the reason
+        // Split-HDR high channel, the AXR rt_Generic_1 (r4_rendertarget.cpp:490,
+        // D3DFMT_A8R8G8B8): s_genericFormat, 8-bit, exactly as R4 stores it. The
+        // /9 encoding is what makes that work and it is already in the shader
+        // (combine_1_ps.sc:199 gl_FragData[1] = vec4(high, skyblend)), so nothing
+        // has to be rescaled on the C++ side. The bloom bright pass is its only
+        // reader, which is why the bright pass has to run before the luminance
+        // chain and before the high target is reused for anything else.
+        s_hdrHigh = bgfx_create_texture_2d(_width, _height, false, 1, s_genericFormat, colorFlags, nullptr, 0);
+        // rt_Generic_0 (r4_rendertarget.cpp:483, D3DFMT_A8R8G8B8), the low half of
+        // the same pair and the same 8-bit format. Its own texture for the reason
         // the lit target could not be reused: the combine reads the lit image and
-        // writes this one in the same pass.
-        s_hdrGeneric0 = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
+        // writes this one in the same pass. The whole flagged-post / SMAA / PP chain
+        // downstream reads it as an LDR image, which is what 8-bit is for.
+        s_hdrGeneric0 = bgfx_create_texture_2d(_width, _height, false, 1, s_genericFormat, colorFlags, nullptr, 0);
         // Distortion mask (AXR rt_Generic_1, r4_rendertarget.cpp:490): full-res
         // 8-bit, 1:1 with the reference D3DFMT_A8R8G8B8 - the offset encoding
         // (127 = zero, def_distort = 0.05) is defined against 8-bit steps, so
