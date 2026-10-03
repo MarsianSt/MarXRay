@@ -4012,12 +4012,17 @@ namespace bgfxHDR
         // r4_rendertarget_phase_ssao.cpp:52-55, set_viewport(_w, _h) with
         // _w / _h = dwWidth / 2, dwHeight / 2.
         bgfx_set_view_rect(kSsaoView, 0, 0, (uint16_t)(s_width / 2), (uint16_t)(s_height / 2));
-        // r4_rendertarget_phase_ssao.cpp:16-17 clears rt_ssao_temp to
-        // (0,0,0,0) and RCache.set_Stencil(FALSE) (:29) leaves the stencil off.
-        // Every pixel of the viewport is shaded, so the clear is only needed for
-        // the pixels the pass itself does not write - the shader reproduces the
-        // stencil gate of blender_ssao.cpp:17-18 and writes that clear value.
-        bgfx_set_view_clear(kSsaoView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        // r4_rendertarget_phase_ssao.cpp:16-17 clears rt_ssao_temp to (0,0,0,0)
+        // unconditionally, before the target is bound. It is unconditional because
+        // the stencil the element declares (blender_ssao.cpp:17-18, LESSEQUAL 0xFF
+        // with ref 0x01) is switched back off in code at
+        // r4_rendertarget_phase_ssao.cpp:29 (RCache.set_Stencil(FALSE)) - so on the
+        // reference no pixel of the viewport is ever skipped and the clear only sets
+        // the value for the pixels the shader itself declines to write. Reproduce the
+        // clear itself rather than rely on that: the pass bails out through
+        // EnsureSsaoTargets / EnsureSsaoProgram / EnsureSsaoJitter above and on a
+        // re-created target the untouched texels would otherwise read garbage.
+        bgfx_set_view_clear(kSsaoView, BGFX_CLEAR_COLOR, 0, 1.0f, 0);
         bgfx_set_view_mode(kSsaoView, BGFX_VIEW_MODE_SEQUENTIAL);
         // r4_rendertarget_phase_ssao.cpp:69 sets m_v2w = inverse(Device.mView)
         // and ssao.ps:151 multiplies the view-space position with it to tile the
