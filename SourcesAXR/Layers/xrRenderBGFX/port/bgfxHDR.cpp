@@ -5669,7 +5669,12 @@ namespace bgfxHDR
         s_rainDropsRan = false;
         if (!IsReady() || _width == 0 || _height == 0)
             return false;
-        if (!ps_r2_postscreen_flags.test(R2FLAG_RAIN_DROPS))
+        // r4_rendertarget_phase_combine.cpp:548-549
+        //   if (ps_r2_postscreen_flags.test(R2FLAG_RAIN_DROPS) && !bWinterMode)
+        //       PhaseRainDrops();
+        // The winter half of the gate was missing: the effect is the rain-on-glass
+        // pass, so in winter mode (the snow weather) it has no business running.
+        if (!ps_r2_postscreen_flags.test(R2FLAG_RAIN_DROPS) || bWinterMode)
             return false;
 
         static float rain_drops_factor = 0.f;

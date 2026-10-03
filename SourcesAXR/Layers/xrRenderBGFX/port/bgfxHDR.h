@@ -474,10 +474,14 @@ namespace bgfxHDR
     bgfx_texture_handle_t GetSunshaftsOutput();
     // Screen-space rain drops on the HUD glass (AXR CRenderTarget::PhaseRainDrops,
     // xrRender/rendertarget_raindrops.cpp:3-141, driven by the raindrops blender
-    // and r3/ogsr_rain_drops.ps). Runs only when R2FLAG_RAIN_DROPS is set (on by
-    // default, xrRender_console.cpp:363-367), the HUD glass is up and the clear-
-    // mask process is off, and the eased rain_drops_factor is above zero (the
-    // ~20 s step ramp with the 1 Hz shelter raycast, :28-89). Returns false
+    // and r3/ogsr_rain_drops.ps). Runs only under the full reference gate
+    // (r4_rendertarget_phase_combine.cpp:548-549:
+    //   if (ps_r2_postscreen_flags.test(R2FLAG_RAIN_DROPS) && !bWinterMode)
+    //       PhaseRainDrops();
+    // ) - R2FLAG_RAIN_DROPS is on by default (xrRender_console.cpp:363-367) and
+    // the drops are suppressed in winter mode - plus the HUD glass is up and the
+    // clear-mask process is off, and the eased rain_drops_factor is above zero
+    // (the ~20 s step ramp with the 1 Hz shelter raycast, :28-89). Returns false
     // (drawing nothing) otherwise; the SMAA edge pass then reads the sunshafts
     // output as before, so the frame stays intact. Reads the combine LDR and
     // writes the refracted LDR into its own target - the bgfx twin of reading
