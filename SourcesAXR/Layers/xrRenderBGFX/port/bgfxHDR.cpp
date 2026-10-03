@@ -115,15 +115,38 @@ namespace
     bool s_shadowMapValid = false;
     // Spot shadow-map atlas (kSpotSmapView): same 2048 R32F + depth layout as
     // the sun map above, own target so the sun map survives the spot clear.
-    bgfx_frame_buffer_handle_t s_spotSmapFb = BGFX_INVALID_HANDLE;
-    bgfx_texture_handle_t s_spotSmapDepth = BGFX_INVALID_HANDLE;
-    bgfx_texture_handle_t s_spotSmap = BGFX_INVALID_HANDLE;
+    //
+    // One atlas per smap_ID, not one per frame. The reference reuses the single
+    // rt_smap_depth but clears it once per group and accumulates that group before the
+    // next clear (r2_R_lights.cpp:125 phase_smap_spot_clear inside the
+    // `while (LP.v_shadowed.size())` loop, :185 phase_accumulator + :191-271 the
+    // accumulation of the very group that was just drawn). bgfx submits the whole frame
+    // before any view runs, so the interleaving is not available here: each group keeps
+    // its own atlas instead, which reproduces the reference's outcome (group N's maps
+    // are intact when group N is accumulated) without a stencil or a clear in the
+    // middle of a view.
+    // r2_R_lights.cpp:77 loops smap_ID until every light is placed, so the count is a
+    // function of the scene. kMaxSpotSmaps is this layer's capacity, not the
+    // reference's: SpotSmapCollect() logs when a light is left without a slot.
+    const u32 kMaxSpotSmaps = 4;
+    bgfx_frame_buffer_handle_t s_spotSmapFb[kMaxSpotSmaps] = {};
+    bgfx_texture_handle_t s_spotSmapDepth[kMaxSpotSmaps] = {};
+    bgfx_texture_handle_t s_spotSmap[kMaxSpotSmaps] = {};
+    // The smap_ID whose atlas kSpotSmapView is currently pointed at, i.e. the group
+    // SpotSmapSpot() is filling. Reset by SpotSmapBegin() to a value no smap_ID can
+    // take, so the first light of the walk opens its group's atlas.
+    u16 s_spotSmapGroup = 0xffff;
     // 1 between SpotSmapBegin() and SpotSmapEnd().
     bool s_spotSmapActive = false;
-    // This frame's packed shadowed spot/omnipart lights, in decreasing smap
-    // area (r2_R_lights.cpp:79). Valid between SpotSmapCollect() and the next
-    // frame's collect.
+    // This frame's packed shadowed spot/omnipart lights. r2_R_lights.cpp:70-100 packs
+    // them in decreasing smap area (pred_area, :3-8) one atlas at a time and reverses
+    // the result, so lights that share an smap_ID are contiguous - which is what lets
+    // SpotSmapSpot() open a new atlas on a group change and lets the accumulators bind
+    // one atlas per run. Valid between SpotSmapCollect() and the next frame's collect.
     xr_vector<light*> s_spotShadowed;
+    // smap_ID per entry of s_spotShadowed (light::vis.smap_ID), kept in step so the
+    // accumulators can bind the atlas of a run without walking the lights again.
+    xr_vector<u16> s_spotShadowedGroup;
 
     // Screen-space ambient occlusion, the AXR r2_RT_ssao_temp
     // (r4_rendertarget.cpp:861, D3DFMT_R16F) written by CRenderTarget::phase_ssao
@@ -185,10 +208,10 @@ namespace
     bgfx_program_handle_t s_accumSunProgram = BGFX_INVALID_HANDLE;
     // The min/max flavour of the same element, i.e. blender_light_direct.cpp:110
     // "accum_sun_near_nomsaa_minmax" - which r4_rendertarget_accum_direct.cpp:41-42
-    // selects for SE_SUN_NEAR whenever use_minmax_sm_this_frame() holds. Its
-    // producer / consumer pair only changes anything when USE_ULTRA_SHADOWS is on
-    // (shadow.h:283-294 routes both flavours to shadow_pcss() otherwise), which is
-    // SUN_QUALITY > 2 (accum_sun_near.ps:7-13). See UseSunMinmax().
+    // selects for SE_SUN_NEAR whenever use_minmax_sm_this_frame() holds, i.e. when
+    // ps_r3_minmax_sm is not MMSM_OFF (r4.cpp:1460, r4_rendertarget.cpp:1369-1393).
+    // At the shipped ps_r3_minmax_sm = 0 the reference never selects it; see
+    // UseSunMinmax().
     bgfx_program_handle_t s_accumSunMinmaxProgram = BGFX_INVALID_HANDLE;
     // r2_RT_smap_depth_minmax (r4_rendertarget.cpp:640, D3DFMT_R32F at
     // ps_r2_smapsize / 4) and its producer, create_minmax_sm_ps.sc =
@@ -1542,12 +1565,37 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
     const float kSunTsmBias           = -0.01f;    // ps_r2_sun_tsm_bias,        xrRender_console.cpp:302
     const float kSunDepthFarScale     = 1.0f;      // ps_r2_sun_depth_far_scale, xrRender_console.cpp:308
     const float kSunDepthFarBias      = -0.00002f; // ps_r2_sun_depth_far_bias,  xrRender_console.cpp:309
+    const float kSunDepthNearScale    = 1.0f;      // ps_r2_sun_depth_near_scale, xrRender_console.cpp:310
+    const float kSunDepthNearBias     = 0.00001f;  // ps_r2_sun_depth_near_bias,  xrRender_console.cpp:311
     // ps_r_sun_quality (xrRender_console.cpp:108) selects how many taps the PCSS
     // kernel takes, shadow.h:157-167. The reference build runs at 1, which is what
     // makes USE_ULTRA_SHADOWS off (accum_sun_near.ps:8-10) and shadow() call
     // shadow_pcss() directly (shadow.h:283-294); the shader reads the same value
     // through u_shadowParams, so the two cannot disagree.
     const u32   kSunQuality           = 1;
+    // ps_r3_minmax_sm (xrRender_console.cpp:137) and ps_r_sun_shafts (:78), the two
+    // values CRenderTarget::use_minmax_sm_this_frame() reads (r4_rendertarget.cpp:1369-1393).
+    // Both are the shipped defaults and neither is written by a console command in this
+    // layer. r4.h:47-50 numbers the modes MMSM_OFF = 0, MMSM_ON = 1, MMSM_AUTO = 2,
+    // MMSM_AUTODETECT = 3, so kMinmaxSmMode = 0 is MMSM_OFF - which is what makes the
+    // reduction dead code here, exactly as it is in the reference build:
+    //   r4.cpp:1460-1466   USE_MINMAX_SM is not defined (the test is on
+    //                      o.dx10_minmax_sm alone - NOT on ps_r_sun_quality)
+    //   r4_rendertarget.cpp:638-643   rt_smap_depth_minmax and s_create_minmax_sm
+    //                      are never created
+    //   r4_rendertarget.cpp:668-669   accum_volumetric_sun_nomsaa_minmax likewise
+    //   r4_rendertarget.cpp:1389-1390 use_minmax_sm_this_frame() falls to default and
+    //                      returns false, so r4_rendertarget_accum_direct.cpp:324-325
+    //                      never swaps SE_SUN_NEAR for SE_SUN_NEAR_MINMAX
+    // r4.cpp:374-401 narrows this further: it only ever leaves MMSM_OFF when the mode
+    // starts at MMSM_AUTODETECT and the vendor probe finds an AMD or NV board whose
+    // ps_r_sun_shafts is at least 2. At MMSM_OFF that block is not entered at all.
+    const u32   kMinmaxSmMode         = 0;        // ps_r3_minmax_sm,    xrRender_console.cpp:137
+    // ps_r_sun_shafts is read live (it is declared for this layer), so no copy here.
+    // The AUTODETECT screen-area threshold of r4.cpp:349; the per-vendor overrides of
+    // r4.cpp:387 / :398 need the D3D caps this layer does not have and are unreachable
+    // at MMSM_OFF.
+    const float kMinmaxSmScreenArea   = 1600.f * 1200.f;
     // Spot depth range/bias, ps_r2_ls_depth_scale / ps_r2_ls_depth_bias - the fRange /
     // fBias of r4_rendertarget_accum_spot.cpp:95 and :101, i.e. the _33 and _43 rows of
     // m_TexelAdjust (the light-space Z remap and the depth offset of the spot shadow
@@ -1664,18 +1712,53 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         return true;
     }
 
-    // r4_rendertarget.cpp:1369-1390, use_minmax_sm_this_frame(): the switch on
-    // ps_r2_minmax_sm (MMSM_ON / MMSM_AUTO -> need_to_render_sunshafts() /
-    // MMSM_AUTODETECT -> screen area). The port has no console of its own, so the
-    // three cases collapse to the one thing that decides whether the pair changes
-    // anything at all: shadow.h:283-294 sends BOTH flavours through shadow_pcss()
-    // unless USE_ULTRA_SHADOWS is defined, and accum_sun_near.ps:7-13 only defines
-    // it for SUN_QUALITY > 2. Below that the reference's min/max build and its
-    // nominminmax build compile to the same function, so producing and sampling the
-    // min/max map would be two extra passes per cascade for a bit-exact no-op.
+    // r4_rendertarget.cpp:1354-1367, need_to_render_sunshafts(): the predicate
+    // MMSM_AUTO and MMSM_AUTODETECT defer to.
+    //   o.advancedpp && ps_r_sun_shafts && E.m_fSunShaftsIntensity >= 0.0001
+    // o.advancedpp (r4.cpp:280, r2_advanced_pp) is an Engine-layer global this layer
+    // does not link, so the first term is left out rather than guessed at. The branch
+    // is dead at the shipped ps_r3_minmax_sm = 0 (see kMinmaxSmMode), so nothing here
+    // depends on the omission.
+    bool NeedRenderSunShafts()
+    {
+        if (!ps_r_sun_shafts)
+            return false;
+        CEnvDescriptorMixer* env = g_pGamePersistent
+            ? g_pGamePersistent->Environment().CurrentEnv
+            : nullptr;
+        if (!env)
+            return false;
+        return env->m_fSunShaftsIntensity >= 0.0001f;
+    }
+
+    // r4_rendertarget.cpp:1369-1393, use_minmax_sm_this_frame(), verbatim in its
+    // structure: the switch on o.dx10_minmax_sm (= ps_r3_minmax_sm), with MMSM_ON
+    // unconditional, MMSM_AUTO deferring to need_to_render_sunshafts() and
+    // MMSM_AUTODETECT adding the screen-area test. default is the reference's own
+    // `default: return false` (:1389-1390).
+    //
+    // The gate is NOT ps_r_sun_quality. r4.cpp:1460 reads o.dx10_minmax_sm and nothing
+    // else, and the sun_quality test at r4.cpp:381 belongs to the MMSM_AUTODETECT
+    // vendor probe, which only runs when the mode already is MMSM_AUTODETECT.
+    //
+    // At the shipped ps_r3_minmax_sm = 0 this returns false, and that is not a port
+    // shortcut: the reference does not create r2_RT_smap_depth_minmax, does not define
+    // USE_MINMAX_SM and never selects SE_SUN_NEAR_MINMAX either. The reduction below
+    // and the minmax accumulator element are therefore dead in both, and the port keeps
+    // them wired so that raising kMinmaxSmMode lights up exactly the reference's path.
     bool UseSunMinmax()
     {
-        return kSunQuality > 2;
+        switch (kMinmaxSmMode)
+        {
+        case 1:     // MMSM_ON
+            return true;
+        case 2:     // MMSM_AUTO
+            return NeedRenderSunShafts();
+        case 3:     // MMSM_AUTODETECT
+            return (s_width * (u32)s_height) >= kMinmaxSmScreenArea && NeedRenderSunShafts();
+        default:    // MMSM_OFF
+            return false;
+        }
     }
 
     // r2_RT_smap_depth_minmax (r4_rendertarget.cpp:640): D3DFMT_R32F at
@@ -2614,8 +2697,11 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         // r4_rendertarget_accum_direct.cpp:41-42 substitutes for SE_SUN_NEAR when
         // use_minmax_sm_this_frame() holds. Same VS, same base file; the only
         // difference is USE_MINMAX_SM, i.e. cheap_reject() in front of the PCSS
-        // kernel (shadow.h:263-277). A missing program is not fatal here: with
-        // SUN_QUALITY <= 2 the two elements are the same function (UseSunMinmax).
+        // kernel (shadow.h:263-277). The element exists only when
+        // use_minmax_sm_this_frame() holds, i.e. when ps_r3_minmax_sm asks for it -
+        // the sun quality is not the gate (r4.cpp:1460 reads o.dx10_minmax_sm alone).
+        // At the shipped ps_r3_minmax_sm = 0 neither the reference nor this port builds
+        // it, so the pair is wired and idle rather than missing.
         if (UseSunMinmax())
             s_accumSunMinmaxProgram = BuildProgram("combine_1_vs.sc", "accum_sun_near_nomsaa_minmax_ps.sc");
         s_accumBaseProgram = BuildProgram("combine_1_vs.sc", "accum_base_ps.sc");
@@ -3054,6 +3140,20 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         return false;
     }
 
+    // The atlas a light was packed into - light::vis.smap_ID, the index r2_R_lights.cpp:89
+    // assigns per full atlas. kNoSpotSmapGroup for a light with no slot, i.e. one that
+    // accumulates unshadowed and never samples s_spotSmap.
+    const u16 kNoSpotSmapGroup = 0xffff;
+    u16 SpotSmapGroupOf(light* L)
+    {
+        for (u32 i = 0; i < (u32)s_spotShadowed.size(); ++i)
+        {
+            if (s_spotShadowed[i] == L)
+                return s_spotShadowedGroup[i];
+        }
+        return kNoSpotSmapGroup;
+    }
+
     // m_Shadow of r4_rendertarget_accum_spot.cpp:82-101, as an abstract
     // matrix product (row/column storage is converted below):
     //   m_Shadow = m_TexelAdjust * X.S.project * X.S.view * inverse(mView)
@@ -3092,6 +3192,13 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         m[12] = mShadow._14; m[13] = mShadow._24; m[14] = mShadow._34; m[15] = mShadow._44;
     }
 
+    // The atlas each dynamic light was packed into, in uniform-array order -
+    // kNoSpotSmapGroup for the ones that accumulate unshadowed. SubmitDynamicLights()
+    // splits its batches on it so that every draw binds the atlas of the lights it
+    // carries, which is what r2_R_lights.cpp:118-180 gets for free from accumulating
+    // one smap_ID group at a time off the back of the vector.
+    xr_vector<u16> s_dynLightGroup;
+
     u32 CollectDynamicLights(float* _lights, float* _params, float* _shadow, u32 _capacity)
     {
         // ps_r__opt_dist, the reference's own cull distance (xrRender_console.cpp:472).
@@ -3102,6 +3209,8 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         const Fvector bb_size = { kOptDist, kOptDist, kOptDist };
         g_SpatialSpace->q_box(RImplementation.lstSpatial, 0, STYPE_LIGHTSOURCE, Device.vCameraPosition, bb_size);
         u32 count = 0;
+        s_dynLightGroup.clear();
+        s_dynLightGroup.resize(_capacity, kNoSpotSmapGroup);
         u32 n_static_skip = 0;
         u32 n_type_skip = 0;
         u32 n_dist_skip = 0;
@@ -3260,6 +3369,7 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
                     m[k] = 0.f;
             }
 
+            s_dynLightGroup[count] = spotShadowed ? SpotSmapGroupOf(L) : kNoSpotSmapGroup;
             ++count;
         }
         // The OMNIPART faces a shadowed POINT fanned out into (light.cpp:307-355).
@@ -3303,6 +3413,7 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
             q[3] = 0.f;
 
             SpotShadowMatrix(L, _shadow + count * 16);
+            s_dynLightGroup[count] = SpotSmapGroupOf(L);
             ++count;
             // r4_rendertarget_accum_spot.cpp:257-259 - the last thing accum_spot does
             // for a spot is render_flare(L), the camera-facing billboard with the
@@ -3367,6 +3478,15 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
     // draw would have produced for those 32 lights - the batching is a capacity
     // mechanism, not an approximation. The reference needs none of this: it draws
     // one volume per light, capped only by the stencil id range (accum_point.cpp:48).
+    //
+    // A batch is further split on the smap_ID, because the spot shadow map lives in one
+    // of kMaxSpotSmaps atlases (r2_R_lights.cpp:77-95 gives every full atlas the next
+    // id) and s_spotSmap is one binding. The reference never has to do this: it renders
+    // and accumulates one group at a time (:118-180 pops off the back while the smap_ID
+    // matches), so its accum_spot draw only ever sees lights of one atlas. Here the
+    // merged uniform array interleaves the groups, so a run of equal smap_ID inside the
+    // batch becomes a draw of its own - the same per-light split the reference gets from
+    // its loop, expressed on the batch.
     void SubmitDynamicLights()
     {
         if (!bgfxIsValid(s_accumBaseProgram) || !bgfxIsValid(s_lightCount))
@@ -3375,13 +3495,31 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         for (u32 base = 0; base < count; base += kLightBatch)
         {
             const u32 n = (count - base) < kLightBatch ? (count - base) : kLightBatch;
-            const float count4[4] = { (float)n, 0.f, 0.f, 0.f };
-            bgfx_set_uniform(s_lightCount, count4, 1);
-            bgfx_set_uniform(s_lights, &s_lightData[base * 12], 3 * kLightBatch);
-            bgfx_set_uniform(s_lightParams, &s_lightParamData[base * 4], kLightBatch);
-            if (bgfxIsValid(s_spotShadowMat))
-                bgfx_set_uniform(s_spotShadowMat, &s_spotShadowData[base * 16], kLightBatch);
-            bgfx_submit(bgfxHDR::kAccumView, s_accumBaseProgram, 0, BGFX_DISCARD_ALL);
+            const u32 end = base + n;
+            u32 run = base;
+            while (run < end)
+            {
+                const u16 group = run < (u32)s_dynLightGroup.size()
+                    ? s_dynLightGroup[run] : kNoSpotSmapGroup;
+                u32 run_end = run + 1;
+                while (run_end < end &&
+                    (run_end >= (u32)s_dynLightGroup.size() || s_dynLightGroup[run_end] == group))
+                    ++run_end;
+                const u32 m = run_end - run;
+                const float count4[4] = { (float)m, 0.f, 0.f, 0.f };
+                bgfx_set_uniform(s_lightCount, count4, 1);
+                bgfx_set_uniform(s_lights, &s_lightData[run * 12], 3 * m);
+                bgfx_set_uniform(s_lightParams, &s_lightParamData[run * 4], m);
+                if (bgfxIsValid(s_spotShadowMat))
+                    bgfx_set_uniform(s_spotShadowMat, &s_spotShadowData[run * 16], m);
+                // accum_base_ps.sc reads s_spotSmap only for the lights whose
+                // u_lightParams.z is 1 (accum_base.ps:63-66), i.e. exactly the ones whose
+                // group is a real atlas here.
+                if (group < kMaxSpotSmaps && bgfxIsValid(s_spotSmap[group]))
+                    bgfx_set_texture(7, s_spotSmapSampler, s_spotSmap[group], 0);
+                bgfx_submit(bgfxHDR::kAccumView, s_accumBaseProgram, 0, BGFX_DISCARD_ALL);
+                run = run_end;
+            }
         }
     }
 
@@ -4038,7 +4176,16 @@ namespace bgfxHDR
 
     bool EnsureSpotSmapTargets()
     {
-        if (bgfxIsValid(s_spotSmapFb) && bgfxIsValid(s_spotSmap) && bgfxIsValid(s_spotSmapDepth))
+        u32 first = kMaxSpotSmaps;
+        for (u32 i = 0; i < kMaxSpotSmaps; ++i)
+        {
+            if (!bgfxIsValid(s_spotSmapFb[i]) || !bgfxIsValid(s_spotSmap[i]) || !bgfxIsValid(s_spotSmapDepth[i]))
+            {
+                first = i;
+                break;
+            }
+        }
+        if (first == kMaxSpotSmaps)
             return true;
 
         const u32 size = kSunSmapSize;
@@ -4048,31 +4195,37 @@ namespace bgfxHDR
             return false;
         }
         const uint64_t colorFlags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
-        s_spotSmap = bgfx_create_texture_2d(size, size, false, 1, BGFX_TEXTURE_FORMAT_R32F, colorFlags, nullptr, 0);
-        s_spotSmapDepth = bgfx_create_texture_2d(size, size, false, 1, s_depthFormat, BGFX_TEXTURE_RT, nullptr, 0);
-        if (!bgfxIsValid(s_spotSmap) || !bgfxIsValid(s_spotSmapDepth))
+        for (u32 i = first; i < kMaxSpotSmaps; ++i)
         {
-            LogError("[BGFX] Spot smap atlas texture create failed (%ux%u)", size, size);
-            if (bgfxIsValid(s_spotSmap))
-                bgfx_destroy_texture(s_spotSmap);
-            s_spotSmap = BGFX_INVALID_HANDLE;
-            if (bgfxIsValid(s_spotSmapDepth))
-                bgfx_destroy_texture(s_spotSmapDepth);
-            s_spotSmapDepth = BGFX_INVALID_HANDLE;
-            return false;
+            s_spotSmap[i] = bgfx_create_texture_2d(size, size, false, 1, BGFX_TEXTURE_FORMAT_R32F, colorFlags, nullptr, 0);
+            s_spotSmapDepth[i] = bgfx_create_texture_2d(size, size, false, 1, s_depthFormat, BGFX_TEXTURE_RT, nullptr, 0);
+            if (!bgfxIsValid(s_spotSmap[i]) || !bgfxIsValid(s_spotSmapDepth[i]))
+            {
+                LogError("[BGFX] Spot smap atlas texture create failed (%ux%u, atlas %u of %u)",
+                    size, size, i + 1, kMaxSpotSmaps);
+                if (bgfxIsValid(s_spotSmap[i]))
+                    bgfx_destroy_texture(s_spotSmap[i]);
+                s_spotSmap[i] = BGFX_INVALID_HANDLE;
+                if (bgfxIsValid(s_spotSmapDepth[i]))
+                    bgfx_destroy_texture(s_spotSmapDepth[i]);
+                s_spotSmapDepth[i] = BGFX_INVALID_HANDLE;
+                return false;
+            }
+            bgfx_texture_handle_t attachments[2] = { s_spotSmap[i], s_spotSmapDepth[i] };
+            s_spotSmapFb[i] = bgfx_create_frame_buffer_from_handles(2, attachments, true);
+            if (!bgfxIsValid(s_spotSmapFb[i]))
+            {
+                LogError("[BGFX] Spot smap atlas framebuffer create failed (%ux%u, atlas %u of %u)",
+                    size, size, i + 1, kMaxSpotSmaps);
+                bgfx_destroy_texture(s_spotSmap[i]);
+                s_spotSmap[i] = BGFX_INVALID_HANDLE;
+                bgfx_destroy_texture(s_spotSmapDepth[i]);
+                s_spotSmapDepth[i] = BGFX_INVALID_HANDLE;
+                return false;
+            }
         }
-        bgfx_texture_handle_t attachments[2] = { s_spotSmap, s_spotSmapDepth };
-        s_spotSmapFb = bgfx_create_frame_buffer_from_handles(2, attachments, true);
-        if (!bgfxIsValid(s_spotSmapFb))
-        {
-            LogError("[BGFX] Spot smap atlas framebuffer create failed (%ux%u)", size, size);
-            bgfx_destroy_texture(s_spotSmap);
-            s_spotSmap = BGFX_INVALID_HANDLE;
-            bgfx_destroy_texture(s_spotSmapDepth);
-            s_spotSmapDepth = BGFX_INVALID_HANDLE;
-            return false;
-        }
-        LogInfo("[BGFX] Spot smap atlas created: %ux%u", size, size);
+        LogInfo("[BGFX] Spot smap atlases created: %u x %ux%u (one per smap_ID, r2_R_lights.cpp:77-95)",
+            kMaxSpotSmaps, size, size);
         return true;
     }
 
@@ -4128,34 +4281,64 @@ namespace bgfxHDR
             s_spotShadowed.push_back(L);
         }
 
-        std::sort(s_spotShadowed.begin(), s_spotShadowed.end(),
-            [](light* _1, light* _2) { return _1->X.S.size > _2->X.S.size; });
-
-        SMAP_Allocator pool;
-        pool.initialize(kSunSmapSize);
-        u32 packed = 0;
+        // r2_R_lights.cpp:70-100, the packing step. The reference walks atlases in turn
+        // (`for (u16 smap_ID=0; refactored.size()!=total; smap_ID++)`), re-sorting the
+        // remainder by descending slot size before each pass and taking every light the
+        // fresh LP_smap_pool still has room for; a light that does not fit stays in the
+        // source vector and is retried against the next atlas. smap_ID is the atlas
+        // index, which is what makes a group contiguous after the reverse.
+        // The reference's loop is bounded only by the light count; kMaxSpotSmaps is this
+        // layer's atlas budget, so the loop stops there and says so.
+        xr_vector<light*> refactored;
+        refactored.reserve(s_spotShadowed.size());
+        const u32 total = (u32)s_spotShadowed.size();
+        for (u16 smap_ID = 0; (u32)refactored.size() != total && smap_ID < kMaxSpotSmaps; ++smap_ID)
+        {
+            SMAP_Allocator pool;
+            pool.initialize(kSunSmapSize);
+            // pred_area, r2_R_lights.cpp:3-8 - descending X.S.size.
+            std::sort(s_spotShadowed.begin(), s_spotShadowed.end(),
+                [](light* _1, light* _2) { return _1->X.S.size > _2->X.S.size; });
+            for (u32 test = 0; test < s_spotShadowed.size(); ++test)
+            {
+                light* L = s_spotShadowed[test];
+                SMAP_Rect R{};
+                if (!pool.push(R, L->X.S.size))
+                    continue;
+                L->X.S.posX = (u32)R.min.x;
+                L->X.S.posY = (u32)R.min.y;
+                L->vis.smap_ID = smap_ID;
+                refactored.push_back(L);
+                s_spotShadowed.erase(s_spotShadowed.begin() + test);
+                --test;
+            }
+        }
+        const u32 dropped = total - (u32)refactored.size();
+        // "save (lights are popped from back)", r2_R_lights.cpp:97-99: the render loop
+        // takes them off the back, so the reverse makes the first packed light the first
+        // one drawn.
+        std::reverse(refactored.begin(), refactored.end());
+        s_spotShadowed = refactored;
+        s_spotShadowedGroup.resize(s_spotShadowed.size());
+        u32 atlases = 0;
         for (u32 i = 0; i < (u32)s_spotShadowed.size(); ++i)
         {
-            light* L = s_spotShadowed[i];
-            SMAP_Rect R{};
-            if (!pool.push(R, L->X.S.size))
-                continue;
-            L->X.S.posX = (u32)R.min.x;
-            L->X.S.posY = (u32)R.min.y;
-            L->vis.smap_ID = 0;
-            s_spotShadowed[packed++] = L;
+            s_spotShadowedGroup[i] = s_spotShadowed[i]->vis.smap_ID;
+            atlases = (u32)s_spotShadowedGroup[i] + 1;
         }
-        s_spotShadowed.resize(packed);
 
         static int s_spotdiag = 0;
         if (s_spotdiag < 5 && !s_spotShadowed.empty())
         {
             ++s_spotdiag;
             light* L0 = s_spotShadowed[0];
-            LogInfo("[BGFX][diag] spot smap: shadowed=%u packed=%u first size=%u at (%u,%u)",
-                (u32)s_spotShadowed.size(), packed, L0->X.S.size, L0->X.S.posX, L0->X.S.posY);
+            LogInfo("[BGFX][diag] spot smap: shadowed=%u packed=%u atlases=%u first size=%u at (%u,%u)",
+                total, (u32)s_spotShadowed.size(), atlases, L0->X.S.size, L0->X.S.posX, L0->X.S.posY);
         }
-        return packed;
+        if (dropped)
+            LogInfo("[BGFX][diag] spot smap: %u of %u shadowed lights fit in no atlas of the %u available",
+                dropped, total, kMaxSpotSmaps);
+        return (u32)s_spotShadowed.size();
     }
 
     struct light* SpotSmapLight(u32 _index)
@@ -4173,19 +4356,13 @@ namespace bgfxHDR
         if (s_spotShadowed.empty())
             return false;
 
-        bgfx_set_view_frame_buffer(kSpotSmapView, s_spotSmapFb);
-        bgfx_set_view_rect(kSpotSmapView, 0, 0, (int)kSunSmapSize, (int)kSunSmapSize);
-        bgfx_set_view_clear(kSpotSmapView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0xffffffff, 1.0f, 0);
-        bgfx_set_view_mode(kSpotSmapView, BGFX_VIEW_MODE_SEQUENTIAL);
-        static const float s_identity[16] =
-        {
-            1.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 1.0f,
-        };
-        bgfx_set_view_transform(kSpotSmapView, s_identity, s_identity);
-        bgfx_touch(kSpotSmapView);
+        // phase_smap_spot_clear, r2_R_lights.cpp:125 - the atlas clear that opens a
+        // group. No atlas is bound here: r2_R_lights.cpp:125-180 pops lights off the back
+        // while they share one smap_ID and clears once per group, so the framebuffer and
+        // the clear belong to the group and SpotSmapSpot() below opens the one the light
+        // belongs to. s_spotSmapGroup is seeded with a value no smap_ID can take so the
+        // first light always opens its own atlas.
+        s_spotSmapGroup = 0xffff;
 
         s_spotSmapActive = true;
         return true;
@@ -4195,9 +4372,9 @@ namespace bgfxHDR
     {
         if (!L)
             return;
-        bgfx_set_view_rect(kSpotSmapView,
-            (uint16_t)L->X.S.posX, (uint16_t)L->X.S.posY,
-            (uint16_t)L->X.S.size, (uint16_t)L->X.S.size);
+        const u32 group = L->vis.smap_ID;
+        if (group >= kMaxSpotSmaps)
+            return;
         static const float s_identity[16] =
         {
             1.0f, 0.0f, 0.0f, 0.0f,
@@ -4205,6 +4382,26 @@ namespace bgfxHDR
             0.0f, 0.0f, 1.0f, 0.0f,
             0.0f, 0.0f, 0.0f, 1.0f,
         };
+        // A new smap_ID means a new atlas, and a new atlas means the clear of
+        // phase_smap_spot_clear (r4_rendertarget_phase_smap_S.cpp:11,
+        // ClearDepthStencilView 1.0f) has to be re-declared against it. bgfx snapshots
+        // the view state on every touch and replays the touches in submission order, so
+        // rebinding the framebuffer and touching again is what makes the second group's
+        // clear land on the second atlas while the first group's draws stay on the
+        // first - the per-light rect/transform/touch below already relies on that.
+        if (group != s_spotSmapGroup)
+        {
+            s_spotSmapGroup = (u16)group;
+            bgfx_set_view_frame_buffer(kSpotSmapView, s_spotSmapFb[group]);
+            bgfx_set_view_rect(kSpotSmapView, 0, 0, (int)kSunSmapSize, (int)kSunSmapSize);
+            bgfx_set_view_clear(kSpotSmapView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0xffffffff, 1.0f, 0);
+            bgfx_set_view_mode(kSpotSmapView, BGFX_VIEW_MODE_SEQUENTIAL);
+            bgfx_set_view_transform(kSpotSmapView, s_identity, s_identity);
+            bgfx_touch(kSpotSmapView);
+        }
+        bgfx_set_view_rect(kSpotSmapView,
+            (uint16_t)L->X.S.posX, (uint16_t)L->X.S.posY,
+            (uint16_t)L->X.S.size, (uint16_t)L->X.S.size);
         bgfx_set_view_transform(kSpotSmapView, s_identity,
             reinterpret_cast<const float*>(&L->X.S.combine));
         bgfx_touch(kSpotSmapView);
@@ -4220,18 +4417,65 @@ namespace bgfxHDR
         return s_spotSmapActive;
     }
 
+    // CRender::init_cascades, r2_R_sun.cpp:1327-1356: three cascades with their own
+    // world-space map_size and their own bias, `size * fBias` with
+    // fBias = -0.0000025f (:1331). ps_ssfx_shadow_cascades only replaces the three sizes
+    // when R4FLAG_SSS_ADDON is set (ps_r4_shaders_flags, r4.cpp:352); the else arm at
+    // :1345-1356 hard-codes 20 / 40 / 160, which is what the table below carries.
+    //
+    // Which sub_phase each index is accumulated under, r2_R_sun.cpp:1313-1319:
+    //   0 -> SE_SUN_NEAR, 1 -> SE_SUN_MIDDLE, 2 (the last) -> SE_SUN_FAR.
+    // The default `SE_SUN_FAR = 2` is the one this port can reach: see the note on
+    // SetShadowUniforms() below.
+    const u32 kSunCascadeCount = 3;
+    const float kSunCascadeBiasBase = -0.0000025f;   // r2_R_sun.cpp:1331, fBias
+    const float kSunCascadeSize[kSunCascadeCount] = { 20.f, 40.f, 160.f };  // :1348/:1351/:1354
+    // The sub_phase indices themselves, r2_R_types.h SE_SUN_NEAR / SE_SUN_MIDDLE /
+    // SE_SUN_FAR as ordered at r2_R_sun.cpp:1313-1319.
+    const u32 kSunSubPhaseNear = 0;
+    const u32 kSunSubPhaseMiddle = 1;
+    const u32 kSunSubPhaseFar = 2;
+
     // Feeds accum_sun_near_ps.sc the m_shadow of r4_rendertarget_accum_direct.cpp:152-180:
     //   m_TexelAdjust * fuckingsun->X.D.combine * inverse(Device.mView)
     // where m_TexelAdjust is
     //   { 0.5, 0, 0, 0 / 0, -0.5, 0, 0 / 0, 0, fRange, 0 / 0.5, 0.5, fBias, 1 }
-    // The reference picks fRange / fBias per cascade: SE_SUN_NEAR uses
-    // ps_r2_sun_depth_near_scale with -ps_r2_sun_depth_near_bias, SE_SUN_FAR uses
-    // ps_r2_sun_depth_far_scale with ps_r2_sun_depth_far_bias. This port has the one
-    // map, i.e. the far cascade - the one whose fit covers the whole visible frustum -
-    // so the far pair is the one applied. The tsm bias translate of
-    // r4_rendertarget_accum_direct.cpp:174-179 is likewise a SE_SUN_FAR term and is
-    // applied: the map is translated along the view-space light direction by
-    // ps_r2_sun_tsm_bias, i.e. the caster depth is pushed away from the light.
+    // The reference picks fRange / fBias per sub_phase:
+    //   accum_direct_cascade, r4_rendertarget_accum_direct.cpp:435 / :439-445
+    //       fRange = (SE_SUN_NEAR==sub_phase) ? ps_r2_sun_depth_near_scale
+    //                                           : ps_r2_sun_depth_far_scale
+    //       fBias  = m_sun_cascades[cascade_ind].bias   (the per-cascade bias above)
+    //   accum_direct, r4_rendertarget_accum_direct.cpp:152-155 (the pre-cascade path)
+    //       fRange = (SE_SUN_NEAR==sub_phase) ? ps_r2_sun_depth_near_scale
+    //                                           : ps_r2_sun_depth_far_scale
+    //       fBias  = (SE_SUN_NEAR==sub_phase) ? -ps_r2_sun_depth_near_bias
+    //                                           :  ps_r2_sun_depth_far_bias
+    // and applies the tsm bias translate of :174-179 / :457 only for SE_SUN_FAR.
+    //
+    // SCOPE, and it is not the reference's default: r4_R_render.cpp:513 picks
+    // render_sun_cascades() - three cascades, each with its own caster fit from
+    // FixedConvexVolume::compute_caster_model_fixed (r2_R_sun.cpp:1175, the header is
+    // r4_R_sun_support.h) and its own world re-walk - unless R2FLAGEXT_SUN_OLD is set,
+    // and the shipped ps_r2_ls_flags_ext (xrRender_console.cpp:267-270) does NOT set it.
+    // What this port renders is the other arm, :517-518 render_sun_near() +
+    // render_sun(): one frustum-fitted SE_SUN_FAR map (BuildSunMatrix below, the fit of
+    // r2_R_sun.cpp:322-327 over _far_ = min(OLES_SUN_LIMIT_27_01_07, far_plane)), and
+    // for that map the pre-cascade bias pair is the reference's own value - which is the
+    // pair applied here.
+    //
+    // Two things are still missing for the cascade arm, and neither is a constant:
+    //   1. the caster fit. compute_caster_model_fixed needs FixedConvexVolume (the
+    //      468-line r4_R_sun_support.h), sun::ray and the per-cascade cull frustum, and
+    //      the port's world pass walks the frame's visuals once (bgfxRenderCompat.cpp
+    //      pass 0) instead of once per cascade.
+    //   2. the cascade split itself. r4_rendertarget_accum_direct.cpp:586-608 gives
+    //      NEAR and MIDDLE D3DCMP_GREATEREQUAL plus a stencil write of 0xFE, and lets FAR
+    //      through only where that stencil is still clear (:598-602 st_mask 0x00,
+    //      st_pass D3DSTENCILOP_KEEP). bgfx has no stencil plane here - R_Backend.h:171-187
+    //      declares set_Stencil inert for exactly that reason - so without it the far
+    //      pass would add over the pixels the near pass already lit.
+    // Both are left out rather than approximated: a three-map draw with neither would
+    // double-count the sun over the near field.
     void SetShadowUniforms()
     {
         if (!bgfxIsValid(s_shadowMat) || !bgfxIsValid(s_shadowParams) || !s_sunMatrixValid)
@@ -4240,8 +4484,13 @@ namespace bgfxHDR
         Fmatrix invView;
         invView.invert(Device.mView);
 
-        const float fRange = kSunDepthFarScale;
-        const float fBias  = kSunDepthFarBias;
+        // r4_rendertarget_accum_direct.cpp:152-155. The sub_phase is fixed at
+        // SE_SUN_FAR: it is the one the map this port renders is accumulated under, and
+        // the cascade arm's own per-cascade bias cannot be applied to a map that was not
+        // fitted for it.
+        const u32 sub_phase = kSunSubPhaseFar;
+        const float fRange = (sub_phase == kSunSubPhaseNear) ? kSunDepthNearScale : kSunDepthFarScale;
+        const float fBias  = (sub_phase == kSunSubPhaseNear) ? -kSunDepthNearBias : kSunDepthFarBias;
         // r4_rendertarget_accum_direct.cpp:156-162, m_TexelAdjust, column-major.
         const SunMatrix texelAdjust =
         {
@@ -4547,8 +4796,9 @@ namespace bgfxHDR
 
         // r4_rendertarget_accum_direct.cpp:41-42 swaps the element whenever the
         // min/max reduction is in play, so the reduction runs first and the swap
-        // decides which program the sun draw below uses. With SUN_QUALITY <= 2 both
-        // halves are off (UseSunMinmax) and the nominminmax element stands unchanged.
+        // decides which program the sun draw below uses. At the shipped
+        // ps_r3_minmax_sm = 0 both halves are off (UseSunMinmax) and the nominminmax
+        // element stands unchanged - as it does in the reference.
         const bool sunMinmax = bgfxIsValid(s_accumSunMinmaxProgram) && SunMinmaxPass();
 
         const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -4605,10 +4855,11 @@ namespace bgfxHDR
         // same additive state: the second accumulation lands on top of the sun the
         // way r4_R_lights.cpp:191-271 adds it after accum_direct_blend.
         SetDynamicLightUniforms();
-        // The spot atlas (s_spotSmap, stage 7). Unbound until the first packed spot
-        // renders into it - the shader only reads it for u_lightParams.z.
-        if (bgfxIsValid(s_spotSmapSampler) && bgfxIsValid(s_spotSmap))
-            bgfx_set_texture(7, s_spotSmapSampler, s_spotSmap, 0);
+        // The spot atlas (stage 7) is bound per draw by SubmitDynamicLights(), not here:
+        // there is one atlas per smap_ID (r2_R_lights.cpp:77-95), so a single binding
+        // cannot serve every light of the merged array. The shader reads s_spotSmap only
+        // for the lights whose u_lightParams.z is 1, i.e. the ones whose draw binds the
+        // atlas they were packed into.
         SubmitDynamicLights();
 
         // The reflected / indirect element, the last of the writes rt_Accumulator
