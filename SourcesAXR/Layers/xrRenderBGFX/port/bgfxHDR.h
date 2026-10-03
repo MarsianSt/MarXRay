@@ -126,6 +126,8 @@ namespace bgfxHDR
     // right after the two shadow maps and before the scene. Id 38 is free - 20 and
     // 35 are not in this table either, but they belong to the passes that own them.
     const bgfx_view_id_t kSunMinmaxView = 38;
+// Id 20 is the only free slot in the table; the film-grain pass used to take 38
+// as well, which sent its draw to the sun-minmax framebuffer once both were on.
     // The ambient half, hdiffuse: what hmodel() produces (combine_1.ps:166) and what
     // the SSAO factor scales (combine_1.ps:183). In the reference this is code inside
     // combine_1, not a target; it is a target here so the ambient is a finished value
@@ -483,7 +485,7 @@ namespace bgfxHDR
     // view->framebuffer binding once per frame (bgfx.cpp:2951) and a shared id
     // would send the second draw to the first one's target.
     const bgfx_view_id_t kVignetteView = 35;
-    const bgfx_view_id_t kFilmGrainView = 38;
+    const bgfx_view_id_t kFilmGrainView = 20;
     const bgfx_view_id_t kLutView = 39;
     const bgfx_view_id_t kChromaticView = 40;
     // Runs the flag-gated post block above over the combine LDR, in reference
