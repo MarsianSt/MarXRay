@@ -21,6 +21,7 @@
 #include "port\light.h"				// REAL light type (AXR R4 1:1)
 #include "port\bgfxWallMarks.h"
 #include "port\bgfxParticleRender.h"
+#include "port\SkeletonCustom.h"		// CKinematics::AddWallmark (skeleton wallmarks)
 
 // xr_ioc_cmd.cpp:478, the live engine flag CCC_r2 drives (xr_ioc_cmd.cpp:564). Imported
 // from AdvancedXRay.exe like every other engine global this layer reads.
@@ -251,8 +252,37 @@ public:
         add_StaticWallmark(S, P, s, T, V);
     }
     virtual void clear_static_wallmarks() override { bgfxWallMarks::Clear(); }
-    // Blood on animated meshes (skeleton wallmarks) is not implemented yet.
-    virtual void add_SkeletonWallmark(const Fmatrix* xf, IKinematics* obj, IWallMarkArray* pArray, const Fvector& start, const Fvector& dir, float size) override {}
+    // Blood on animated meshes (skeleton wallmarks).
+    //
+    // 1:1 with CRender::add_SkeletonWallmark (r4.cpp:695-700), which forwards to
+    // CWallmarksEngine::AddSkeletonWallmark (WallmarksEngine.cpp:288-298). The
+    // engine itself is ported in port/bgfxWallMarks.cpp; CKinematics::AddWallmark
+    // (SkeletonCustom.cpp:577) does the CPU work of picking the bone under the
+    // ray and building the bone-weighted faces.
+    virtual void add_SkeletonWallmark(const Fmatrix* xf, IKinematics* obj, IWallMarkArray* pArray, const Fvector& start, const Fvector& dir, float size) override
+    {
+        if (!xf || !obj || !pArray)
+            return;
+        // WallmarksEngine.cpp:290 - wallmarks are a PHASE_NORMAL-only pass.
+        if (::RImplementation.phase != CRender::PHASE_NORMAL)
+            return;
+        // optimization cheat: don't allow wallmarks more than 50 m from viewer/actor
+        if (xf->c.distance_to_sqr(Device.vCameraPosition) > _sqr(50.f))
+            return;
+        wm_shader& sh = pArray->GenerateWallmark();
+        if (!&*sh)
+            return;
+        // R4 hands CWallmarksEngine a ref_shader; here GenerateWallmark yields a
+        // wm_shader (FactoryPtr<IUIShader>) and CKinematics::AddWallmark still
+        // wants a ref_shader. Bridge by texture name - the one thing both carry -
+        // so the ref_shader identity (and with it CSkeletonWallmark::Similar and
+        // the wm_slot key) is per texture, as it is in R4.
+        bgfxUIShader* ui = (bgfxUIShader*)&*sh;
+        ref_shader rs = bgfxWallMarks::RefShaderForTexture(ui ? ui->GetTexName() : nullptr);
+        if (!&*rs)
+            return;
+        ((CKinematics*)obj)->AddWallmark(xf, start, dir, rs, size);
+    }
 
     // Object specific
     virtual IRender_ObjectSpecific* ros_create(IRenderable* parent) override { (void)parent; return xr_new<bgfxObjectSpecific>(); }

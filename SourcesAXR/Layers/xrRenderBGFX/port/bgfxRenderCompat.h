@@ -137,7 +137,11 @@ public:
 	struct D3DVERTEXELEMENT9* getVB_Format	(int ID, bool fast = false);
 	// ---- shader / misc ----
 	ref_shader	getShader	(int id);	// shader pipeline stubbed -> empty
-	void		add_SkeletonWallmark(const intrusive_ptr<CSkeletonWallmark,intrusive_base>& wm) {}
+	// CRender::add_SkeletonWallmark (r4.cpp:687-689) -> CWallmarksEngine::
+	// AddSkeletonWallmark (WallmarksEngine.cpp:300). Called once per frame per
+	// live mark from CKinematics::CalculateWallmarks (SkeletonCustom.cpp:687);
+	// the ported engine is port/bgfxWallMarks.cpp.
+	void		add_SkeletonWallmark(const intrusive_ptr<CSkeletonWallmark,intrusive_base>& wm);
 	bool		occ_visible			(void*) { return true; }
 	// ---- model pool bridge (implemented using CModelPool) ----
 	IRenderVisual*	model_Create	(LPCSTR name, IReader* data = 0);
