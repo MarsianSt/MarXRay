@@ -77,6 +77,7 @@ public:
 class ENGINE_API CEffect_Thunderbolt
 {
 	friend class dxThunderboltRender;
+	friend class bgfxThunderboltRender;
 public:
 	DEFINE_VECTOR(SThunderboltCollection*,CollectionVec,CollectionVecIt);
 	CollectionVec				collection;
