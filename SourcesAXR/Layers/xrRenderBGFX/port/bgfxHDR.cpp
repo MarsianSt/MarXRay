@@ -13,12 +13,19 @@
 #include "../../../xrEngine/IGame_Level.h"
 #include "../../../xrEngine/Environment.h"
 #include "../bgfxEnvironmentRender.h"
+#include "../bgfxLensFlareRender.h"
 #include "../../../xrEngine/DiscordRichPresense.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <vector>
+
+// ps_r__ShaderNVG, the night-vision shader switch the HUD block gates on
+// (r4_rendertarget_phase_combine.cpp:537, ENGINE_API extern next to ps_ssfx_il at
+// :10 of the same file). Its definition lives in xrEngine/xr_ioc_cmd.cpp:709
+// (default 0, i.e. night vision off) - the engine library this project links.
+extern ENGINE_API int ps_r__ShaderNVG;
 
 namespace
 {
@@ -344,6 +351,18 @@ namespace
     bgfx_vertex_layout_t s_bloomLayout = {};
     bool s_bloomLayoutReady = false;
     bgfx_texture_format_t s_bloomFormat = BGFX_TEXTURE_FORMAT_RGBA8;
+    // FASTBLOOM (r4_rendertarget_phase_bloom.cpp:136-162): the R2FLAG_FASTBLOOM
+    // branch replaces the two gaussian passes with a two-stage 2x2 box downsample,
+    // elements 3 and 4 of CBlender_bloom_build (blender_bloom_build.cpp:37/:44,
+    // "stub_notransform_build" + "bloom_filter_f"). Same two targets, same order.
+    bgfx_program_handle_t s_bloomFastProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_bloomFastTexel = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_bloomFastKernelB = BGFX_INVALID_HANDLE;
+    // phase_bloom:120 - f_bloom_factor, the eased bloom_speed accumulator
+    //   f_bloom_factor = .9f*f_bloom_factor + .1f*ps_r2_ls_bloom_speed*Device.fTimeDelta
+    // fed into b_params.w (RCache.set_c at :125). The reference keeps it in
+    // CRenderTarget (r4_rendertarget.h) and starts it at 0, which is what this does.
+    float s_bloomFactor = 0.0f;
 
     // Screen-space sunshafts (AXR CRenderTarget::phase_sunshafts,
     // r4_rendertarget_phase_ss_sunshafts.cpp:3-160, driven by CBlender_sunshafts,
@@ -463,6 +482,90 @@ namespace
     uint16_t s_rainDropsWidth = 0;
     uint16_t s_rainDropsHeight = 0;
     bool s_rainDropsRan = false;
+
+    // FXAA (AXR CRenderTarget::phase_fxaa, r4_rendertarget_phase_FXAA.cpp:4-29,
+    // blender_fxaa.cpp:16-18). The reference draws into rt_Generic and copies it back
+    // into rt_Generic_0 (:11/:28) - a texture bound as a render target is not
+    // sampleable in the same draw here, so the pass gets its own full-res RGBA8
+    // target and GetPostCombineSource() hands it out as the new chain head, which is
+    // what the copy back achieves in the reference.
+    bgfx_frame_buffer_handle_t s_fxaaFb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_fxaaTex = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_fxaaProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_fxaaImage = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_fxaaMetrics = BGFX_INVALID_HANDLE;
+    uint16_t s_fxaaWidth = 0;
+    uint16_t s_fxaaHeight = 0;
+    bool s_fxaaRan = false;
+
+    // HUD effects block (AXR r4_rendertarget_phase_combine.cpp:512-541). The
+    // reference rewrites rt_Generic_0 in place, one phase at a time
+    // (xrRender/rendertarget_phase_hud_effects.cpp:32 u_setrt(rt_Generic_0, ...)
+    // plus the USE_DX11 CopyResource back at :53), so the port ping-pongs the same way
+    // FlaggedPostPass does: phase k reads s_hudSrc and writes s_hudDst[slot].
+    bgfx_frame_buffer_handle_t s_hudFb[2] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_texture_handle_t s_hudDst[2] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_texture_handle_t s_hudSrc = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_hudBloodProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_hudPowerProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_hudBleedingProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_hudIntoxicationProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_hudMaskProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_hudFrostProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_nightVisionProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudImage = BGFX_INVALID_HANDLE;
+    // The overlay samplers. Each pixel stage declares its own at stage 1
+    // (hud_blood.ps, hud_power.ps, hud_bleeding.ps, hud_intoxication.ps,
+    // hud_frost.ps, and hud_mask_common.h for the gasmask sheet), and bgfx resolves
+    // a sampler by NAME inside the bound program, so one handle per name.
+    bgfx_uniform_handle_t s_hudBloodSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudPowerSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudBleedingSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudIntoxicationSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudMaskSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudFrostSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudBloodParams = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudPowerParams = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudBleedingParams = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudIntoxicationParams = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudMaskParams = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudFrostParams = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_nightVisionType = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudScreenRes = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_hudTimers = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_nightVisionDevice = BGFX_INVALID_HANDLE;
+    // The overlay sheets, one texture each:
+    //   shaders\hud_mask\hud_blood / hud_power / hud_bleeding / hud_intoxication
+    //   (blender_hud_blood.cpp:17, blender_hud_stamina.cpp:17,
+    //   blender_hud_bleeding.cpp:17, blender_hud_intoxication.cpp:17),
+    //   shaders\hud_mask\hud_frost (blender_hud_frost.cpp:15) and the six gasmask
+    //   sheets ui_hud_mask_d_0 .. _d_5 (blender_hud_mask.cpp, one case per element).
+    bgfx_texture_handle_t s_hudBloodTex = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_hudPowerTex = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_hudBleedingTex = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_hudIntoxicationTex = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_hudMaskTex[6] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+        BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_texture_handle_t s_hudFrostTex = BGFX_INVALID_HANDLE;
+    uint16_t s_hudWidth = 0;
+    uint16_t s_hudHeight = 0;
+    bool s_hudRan = false;
+
+    // Cut mask (AXR r4_rendertarget_phase_cut.cpp:3-51, blender_cut.cpp:14-17):
+    // wpn\wpn_cut sampled through smp_rtlinear, SRCALPHA/INVSRCALPHA blended with
+    // D3DCMP_ALWAYS (StateManager.SetDepthFunc/SetDepthEnable at :43-44) and
+    // XRDX10RS_ALPHATOCOVERAGE on. The reference writes rt_temp_without_samples and
+    // then draws the same quad once more per MSAA sample (:46-50); with dx10_msaa = 0
+    // that second block never compiles, so one draw is the whole pass here too. The
+    // reference reads that target nowhere else either - it is the SVP compositor's
+    // input, outside this module - so nothing downstream samples it here either.
+    bgfx_frame_buffer_handle_t s_cutFb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_cutTex = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_cutProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_cutBase = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_cutScreenRes = BGFX_INVALID_HANDLE;
+    uint16_t s_cutWidth = 0;
+    uint16_t s_cutHeight = 0;
 
     // Defaults mirror SourcesAXR/Layers/xrRender/xrRender_console.cpp:276-279; xrRender is not linked into BGFX.
     constexpr float kTonemapMiddleGray = 0.95f;
@@ -612,6 +715,16 @@ namespace
         s_bloomParams = BGFX_INVALID_HANDLE;
         s_bloomSetup = BGFX_INVALID_HANDLE;
         s_filterSetup = BGFX_INVALID_HANDLE;
+        // R2FLAG_FASTBLOOM pair (r4_rendertarget_phase_bloom.cpp:136-162).
+        if (bgfxIsValid(s_bloomFastProgram))
+            bgfx_destroy_program(s_bloomFastProgram);
+        if (bgfxIsValid(s_bloomFastTexel))
+            bgfx_destroy_uniform(s_bloomFastTexel);
+        if (bgfxIsValid(s_bloomFastKernelB))
+            bgfx_destroy_uniform(s_bloomFastKernelB);
+        s_bloomFastProgram = BGFX_INVALID_HANDLE;
+        s_bloomFastTexel = BGFX_INVALID_HANDLE;
+        s_bloomFastKernelB = BGFX_INVALID_HANDLE;
         s_bloomLayoutReady = false;
     }
 
@@ -795,6 +908,41 @@ namespace
             return false;
         }
         LogInfo("[BGFX] Bloom programs created: build=%u filter=%u", s_bloomBuildProgram.idx, s_bloomFilterProgram.idx);
+        return true;
+    }
+
+    // The R2FLAG_FASTBLOOM pair only, kept out of EnsureBloomPrograms on purpose:
+    // the flag is off by default (ps_r2_ls_flags in bgfxRenderCompat.cpp does not
+    // carry R2FLAG_FASTBLOOM, matching the reference default at
+    // xrRender_console.cpp:247-265), so the two elements it drives must not be able
+    // to fail the SLOW chain.
+    bool EnsureBloomFastPrograms()
+    {
+        if (bgfxIsValid(s_bloomFastProgram) && bgfxIsValid(s_bloomFastTexel) &&
+            bgfxIsValid(s_bloomFastKernelB))
+            return true;
+        // blender_bloom_build.cpp:37 r_Pass("stub_notransform_build", "bloom_filter_f"):
+        // the reference pairs element 3 with the build vertex stage. That stage only
+        // differs from stub_screen_space by its projection (r3/stub_notransform_build.vs
+        // rebuilds the clip position from u_screenRes), and bloom_filter_f_ps.sc states
+        // that it expects "the plain screen-space coordinate" in v_texcoord0 - which is
+        // exactly what SubmitBloomPass's NDC triangle already hands every other bloom
+        // element, so the screen-space stub is the faithful pairing here.
+        s_bloomFastProgram = BuildProgram("stub_screen_space_vs.sc", "bloom_filter_f_ps.sc");
+        if (!bgfxIsValid(s_bloomFastProgram))
+        {
+            LogError("[BGFX] FASTBLOOM program build failed");
+            return false;
+        }
+        s_bloomFastTexel = bgfx_create_uniform("u_texel", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_bloomFastKernelB = bgfx_create_uniform("u_kernelB", BGFX_UNIFORM_TYPE_VEC4, 1);
+        if (!bgfxIsValid(s_bloomFastTexel) || !bgfxIsValid(s_bloomFastKernelB))
+        {
+            LogError("[BGFX] FASTBLOOM uniforms create failed");
+            DestroyBloomPrograms();
+            return false;
+        }
+        LogInfo("[BGFX] FASTBLOOM program created: %u", s_bloomFastProgram.idx);
         return true;
     }
 
@@ -3055,6 +3203,13 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
 
             SpotShadowMatrix(L, _shadow + count * 16);
             ++count;
+            // r4_rendertarget_accum_spot.cpp:257-259 - the last thing accum_spot does
+            // for a spot is render_flare(L), the camera-facing billboard with the
+            // object-space visibility ray and the eased L->fBlend. The gate
+            // (L->flags.bFlare && (HudGlassEnabled && R_FLAG_HUD_MASK && ps_r2_flares
+            // == 2 || ps_r2_flares == 1)) lives inside the callee, 1:1 with the
+            // reference.
+            bgfxRenderLightFlare(L);
         }
         // First frames only: why the accumulators see nothing (if they do).
         static int s_accdiag = 0;
@@ -3244,6 +3399,13 @@ namespace bgfxHDR
     // destroyers run from DestroyHDRTarget above.
     void DestroyFlaggedPost();
     void DestroyFlaggedPostPrograms();
+    // FXAA / HUD block / cut mask helpers live next to GetFlaggedPostOutput below.
+    void DestroyFxaa();
+    void DestroyFxaaPrograms();
+    void DestroyHud();
+    void DestroyHudPrograms();
+    void DestroyCut();
+    void DestroyCutPrograms();
     // Post-process (phase_pp) helpers live next to GetPostCombineSource below.
     void DestroyPp();
 
@@ -3541,6 +3703,13 @@ namespace bgfxHDR
         DestroyRainDrops();
         DestroyFlaggedPost();
         DestroyFlaggedPostPrograms();
+        // FXAA, the HUD block and the cut mask own full-res targets of their own.
+        DestroyFxaa();
+        DestroyFxaaPrograms();
+        DestroyHud();
+        DestroyHudPrograms();
+        DestroyCut();
+        DestroyCutPrograms();
         DestroyPp();
         DestroyShadow();
         DestroySsao();
@@ -3554,6 +3723,10 @@ namespace bgfxHDR
         // Full-res SMAA targets follow the window size; drop them here,
         // the passes recreate them lazily at the new size.
         DestroySmaaTargets();
+        // Same for the FXAA, HUD and cut targets - all three are full-res.
+        DestroyFxaa();
+        DestroyHud();
+        DestroyCut();
         return CreateHDRTarget(_width, _height);
     }
 
@@ -4577,8 +4750,17 @@ namespace bgfxHDR
             0.5f / float(s_width), 0.5f / float(s_height),
             0.5f / float(kBloomSize), 0.5f / float(kBloomSize),
         };
-        // b_params = (s, s, s, f_bloom_factor) with s = ps_r2_ls_bloom_threshold (phase_bloom:119-125).
-        const float buildParams[4] = { kBloomThreshold, kBloomThreshold, kBloomThreshold, 0.0f };
+        // b_params = (s, s, s, f_bloom_factor) with s = ps_r2_ls_bloom_threshold
+        // (phase_bloom:119-125). The fourth term is the eased bloom_speed accumulator
+        // and it is ANIMATED, 1:1 with phase_bloom:120
+        //   f_bloom_factor = .9f*f_bloom_factor + .1f*ps_r2_ls_bloom_speed*Device.fTimeDelta
+        // which used to be pinned to 0 here, i.e. a bloom frozen in time instead of the
+        // reference's slow breathing. f_bloom_factor lives in CRenderTarget in the
+        // reference (r4_rendertarget.h) and starts at 0, which is what s_bloomFactor
+        // does; ps_r2_ls_bloom_speed is the console default 100.0f
+        // (xrRender_console.cpp:283).
+        s_bloomFactor = .9f * s_bloomFactor + .1f * ps_r2_ls_bloom_speed * Device.fTimeDelta;
+        const float buildParams[4] = { kBloomThreshold, kBloomThreshold, kBloomThreshold, s_bloomFactor };
 
         // Gaussian weights, phase_bloom:234-240 (X) and :313-321 (Y). The vertical pass scales
         // the radius by height/width, the horizontal one does not.
@@ -4607,6 +4789,39 @@ namespace bgfxHDR
         if (!SubmitBloomPass(kBloomBuildView, s_bloom1Fb, s_bloomBuildProgram, s_bloomImage, high,
             BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A))
             return false;
+
+        // phase_bloom:133-134 - `if (RImplementation.o.ssfx_bloom) return;`, the
+        // Anomaly bloom short-circuit that skips both filter paths. o.ssfx_bloom is
+        // FALSE in the reference default (r4.cpp), so the chain continues and the two
+        // branches below are reached.
+        if (ps_r2_ls_flags.test(R2FLAG_FASTBLOOM))
+        {
+            // FAST FILTER, phase_bloom:139-162. Element 3 reads rt_Bloom_1 and writes
+            // rt_Bloom_2 (:155-157), element 4 reads rt_Bloom_2 and writes rt_Bloom_1
+            // (:160-162) - the same two targets the SLOW gaussians use, in the same
+            // direction, so the consumer (combine_bloom, blender_combine.cpp:66
+            // s_bloom = r2_RT_bloom1) cannot tell which of the two ran.
+            //   dd  = (1/_w, 1/_h) * ps_r2_ls_bloom_kernel_b     (:141-142)
+            //   p0  = ( .5/_w, .5/_h), p1 = ( (_w+.5)/_w, (_h+.5)/_h )  (:143-144)
+            // with _w/_h = BLOOM_size_X/Y = kBloomSize. Both land in the shader as
+            // u_texel and u_kernelB (ps_r2_ls_bloom_kernel_b, xrRender_console.cpp:282
+            // default 0.7f); the reference's four corner texcoord pairs are rebuilt
+            // there from the same two values, which is what bloom_filter_f_ps.sc
+            // documents.
+            if (!EnsureBloomFastPrograms())
+                return false;
+            const float texel[4] = { 1.0f / float(kBloomSize), 1.0f / float(kBloomSize), 0.0f, 0.0f };
+            const float kernelB[4] = { ps_r2_ls_bloom_kernel_b, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_bloomFastTexel, texel, 1);
+            bgfx_set_uniform(s_bloomFastKernelB, kernelB, 1);
+            if (!SubmitBloomPass(kBloomBlurHView, s_bloom2Fb, s_bloomFastProgram, s_bloomSource, s_bloom1,
+                BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A))
+                return false;
+            if (!SubmitBloomPass(kBloomBlurVView, s_bloom1Fb, s_bloomFastProgram, s_bloomSource, s_bloom2,
+                BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A))
+                return false;
+            return true;
+        }
 
         bgfx_set_uniform(s_filterSetup, filterSetupH, 1);
         bgfx_set_uniform(s_bloomWeight0, w0, 1);
@@ -5016,6 +5231,11 @@ namespace bgfxHDR
 
     bgfx_texture_handle_t GetPostCombineSource()
     {
+        // FXAA rewrites rt_Generic_0 in the reference (the CopyResource at
+        // r4_rendertarget_phase_FXAA.cpp:28), so its output is the head of the chain
+        // for everything that follows - the rain drops first, as in :454-460 vs :548.
+        if (s_fxaaRan && bgfxIsValid(s_fxaaTex))
+            return s_fxaaTex;
         if (s_rainDropsRan && bgfxIsValid(s_rainDrops))
             return s_rainDrops;
         return GetSunshaftsOutput();
@@ -5361,6 +5581,716 @@ namespace bgfxHDR
         if (s_flaggedRan && bgfxIsValid(s_flaggedSrc))
             return s_flaggedSrc;
         return GetPostCombineSource();
+    }
+
+    // ---- FXAA (AXR CRenderTarget::phase_fxaa, r4_rendertarget_phase_FXAA.cpp) ----
+    //
+    //   u_setrt(rt_Generic, NULL, NULL, HW.pBaseZB)            (:11)
+    //   the g_fxaa quad, RCache.set_Element(s_fxaa->E[0])      (:13-26)
+    //   CopyResource(rt_Generic_0 <- rt_Generic)               (:28)
+    //
+    // so the pass reads rt_Generic_0 (blender_fxaa.cpp:17) and leaves the anti-aliased
+    // image where the rest of phase_combine finds it. The port's equivalent is its own
+    // full-res RGBA8 target plus GetPostCombineSource() handing it out as the chain
+    // head, which is what the CopyResource achieves in the reference (the two are the
+    // same for every reader: rain drops, flagged post, HUD, SMAA).
+    void DestroyFxaa()
+    {
+        if (bgfxIsValid(s_fxaaFb))
+            bgfx_destroy_frame_buffer(s_fxaaFb);
+        if (bgfxIsValid(s_fxaaTex))
+            bgfx_destroy_texture(s_fxaaTex);
+        s_fxaaFb = BGFX_INVALID_HANDLE;
+        s_fxaaTex = BGFX_INVALID_HANDLE;
+        s_fxaaWidth = 0;
+        s_fxaaHeight = 0;
+        s_fxaaRan = false;
+    }
+
+    void DestroyFxaaPrograms()
+    {
+        if (bgfxIsValid(s_fxaaProgram))
+            bgfx_destroy_program(s_fxaaProgram);
+        if (bgfxIsValid(s_fxaaImage))
+            bgfx_destroy_uniform(s_fxaaImage);
+        if (bgfxIsValid(s_fxaaMetrics))
+            bgfx_destroy_uniform(s_fxaaMetrics);
+        s_fxaaProgram = BGFX_INVALID_HANDLE;
+        s_fxaaImage = BGFX_INVALID_HANDLE;
+        s_fxaaMetrics = BGFX_INVALID_HANDLE;
+    }
+
+    bool EnsureFxaaTargets(uint16_t _width, uint16_t _height)
+    {
+        if (bgfxIsValid(s_fxaaFb) && s_fxaaWidth == _width && s_fxaaHeight == _height)
+            return true;
+        DestroyFxaa();
+        if (_width == 0 || _height == 0)
+            return false;
+        const uint64_t flags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        s_fxaaTex = bgfx_create_texture_2d(_width, _height, false, 1, BGFX_TEXTURE_FORMAT_RGBA8, flags, nullptr, 0);
+        if (!bgfxIsValid(s_fxaaTex))
+        {
+            LogError("[BGFX] FXAA target create failed (%ux%u)", _width, _height);
+            DestroyFxaa();
+            return false;
+        }
+        bgfx_texture_handle_t a[] = { s_fxaaTex };
+        s_fxaaFb = bgfx_create_frame_buffer_from_handles(1, a, true);
+        if (!bgfxIsValid(s_fxaaFb))
+        {
+            LogError("[BGFX] FXAA framebuffer create failed");
+            DestroyFxaa();
+            return false;
+        }
+        s_fxaaWidth = _width;
+        s_fxaaHeight = _height;
+        LogInfo("[BGFX] FXAA target created: %ux%u", _width, _height);
+        return true;
+    }
+
+    bool EnsureFxaaPrograms()
+    {
+        if (bgfxIsValid(s_fxaaProgram) && bgfxIsValid(s_fxaaImage) && bgfxIsValid(s_fxaaMetrics))
+            return true;
+        // blender_fxaa.cpp:16 r_Pass("fxaa_main", "fxaa_main") - the pixel stage of the
+        // pair; fxaa_main.vs:17-24 only turns the quad corner into a clip position and
+        // forwards Tex0, which is stub_screen_space_vs.sc.
+        s_fxaaProgram = BuildProgram("stub_screen_space_vs.sc", "fxaa_main_ps.sc");
+        if (!bgfxIsValid(s_fxaaProgram))
+        {
+            LogError("[BGFX] FXAA program build failed");
+            return false;
+        }
+        // blender_fxaa.cpp:17-18: s_base0 = r2_RT_generic0 through smp_rtlinear.
+        s_fxaaImage = bgfx_create_uniform("s_fxaaImage", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        // fxaa_main.ps:14 fxaaQualityRcpFrame = 1/screen_res.xy, .zw = the resolution.
+        s_fxaaMetrics = bgfx_create_uniform("u_fxaaMetrics", BGFX_UNIFORM_TYPE_VEC4, 1);
+        if (!bgfxIsValid(s_fxaaImage) || !bgfxIsValid(s_fxaaMetrics))
+        {
+            LogError("[BGFX] FXAA uniforms create failed");
+            DestroyFxaaPrograms();
+            return false;
+        }
+        LogInfo("[BGFX] FXAA program created: %u", s_fxaaProgram.idx);
+        return true;
+    }
+
+    bool FxaaPass(uint16_t _width, uint16_t _height)
+    {
+        s_fxaaRan = false;
+        if (!IsReady() || _width == 0 || _height == 0)
+            return false;
+        // The reference gate, r4_rendertarget_phase_combine.cpp:454-460:
+        //   //FXAA
+        //   if (r2_aa_mode == 2) { PIX_EVENT(FXAA); phase_fxaa(); RCache.set_Stencil(FALSE); }
+        // r2_aa_mode is the post-AA selector (xrRender_console.cpp:21, :1280): 2 FXAA,
+        // 3 DLAA, 4 SMAA, anything else none. It is a SELECTOR, so with it off nothing
+        // else may run an AA pass either - SMAAPass carries the same gate.
+        if (r2_aa_mode != 2)
+            return false;
+        if (!EnsureFxaaTargets(_width, _height) || !EnsureFxaaPrograms())
+            return false;
+
+        // r4_rendertarget_phase_FXAA.cpp:9 - the g_fxaa quad is offset by
+        // (ps_r1_pps_u, ps_r1_pps_v), the R1 projection-shift pair (r1_pixel_overhead);
+        // both default to 0 and this port has no R1 pixel overhead, so the quad is the
+        // plain full-screen one.
+        bgfx_set_view_frame_buffer(kFxaaView, s_fxaaFb);
+        bgfx_set_view_rect(kFxaaView, 0, 0, _width, _height);
+        bgfx_set_view_clear(kFxaaView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kFxaaView, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(kFxaaView, s_identity, s_identity);
+        bgfx_touch(kFxaaView);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_combineLayout);
+        if (!tvb.data)
+            return false;
+        struct Vertex
+        {
+            float x, y, z, u, v;
+        };
+        const Vertex vertices[3] =
+        {
+            { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
+            {  3.0f, -1.0f, 0.0f, 2.0f, 1.0f },
+            { -1.0f,  3.0f, 0.0f, 0.0f, -1.0f },
+        };
+        std::memcpy(tvb.data, vertices, sizeof(vertices));
+
+        // blender_fxaa.cpp:16 r_Pass(..., false, FALSE, FALSE): no z, no stencil, no
+        // blend - the pass overwrites rt_Generic, which is why the reference copies it
+        // back over rt_Generic_0 rather than blending into it.
+        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+        const bgfx_texture_handle_t src = GetPostCombineSource();
+        if (!bgfxIsValid(src))
+            return false;
+        // smp_rtlinear - flags 0 is bgfx's linear filter.
+        bgfx_set_texture(0, s_fxaaImage, src, 0);
+        const float metrics[4] = { 1.0f / float(_width), 1.0f / float(_height), float(_width), float(_height) };
+        bgfx_set_uniform(s_fxaaMetrics, metrics, 1);
+        bgfx_submit(kFxaaView, s_fxaaProgram, 0, BGFX_DISCARD_ALL);
+        s_fxaaRan = true;
+        return true;
+    }
+
+    // ---- HUD block (AXR r4_rendertarget_phase_combine.cpp:512-541) ----
+    //
+    //   //Hud Effects, Hud Mask, Nightvision
+    //   if (!_menu_pp && g_pGamePersistent->GetActor() && g_pGamePersistent->IsCamFirstEye())
+    //   {
+    //       bool IsActorAlive       = g_pGamePersistent->GetActorAliveStatus();
+    //       int  NightVisionType    = g_pGamePersistent->GetNightvisionType();
+    //       bool NightVisionEnabled = g_pGamePersistent->GetActorNightvision();
+    //       if (ps_r2_postscreen_flags.test(R_FLAG_HUD_DYN_EFFECTS) && IsActorAlive)
+    //       {
+    //           phase_hud_blood();        // :521
+    //           phase_hud_power();        // :522
+    //           phase_hud_bleeding();     // :523
+    //           phase_hud_intoxication(); // :524
+    //           if (ps_r2_postscreen_flags.test(R_FLAG_CHROMATIC_ABERRATION))
+    //               phase_chrom_aberration();  // :527-528
+    //       }
+    //       if (ps_r2_postscreen_flags.test(R_FLAG_HUD_MASK) && HudGlassEnabled && IsActorAlive)
+    //       {
+    //           phase_hud_mask();  // :533
+    //           phase_hud_frost(); // :534
+    //       }
+    //       if (IsActorAlive && NightVisionEnabled && NightVisionType > 0 && ps_r__ShaderNVG == 1)
+    //           phase_nightvision();   // :537-538
+    //       else
+    //           g_pGamePersistent->devices_shader_data.nightvision_lum_factor = 0.0f;  // :540
+    //   }
+    //
+    // HudGlassEnabled is read once at the top of phase_combine (:55), outside the
+    // block. Every phase here is r_Pass(..., FALSE, FALSE, FALSE)
+    // (blender_hud_*.cpp), i.e. no z, no stencil, no blend, CULL_NONE
+    // (rendertarget_phase_hud_effects.cpp:35-36) - the same state FlaggedPostPass
+    // submits - and each rewrites rt_Generic_0, hence the ping-pong.
+    void DestroyHud()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            if (bgfxIsValid(s_hudFb[i]))
+                bgfx_destroy_frame_buffer(s_hudFb[i]);
+            s_hudFb[i] = BGFX_INVALID_HANDLE;
+            if (bgfxIsValid(s_hudDst[i]))
+                bgfx_destroy_texture(s_hudDst[i]);
+            s_hudDst[i] = BGFX_INVALID_HANDLE;
+        }
+        s_hudSrc = BGFX_INVALID_HANDLE;
+        s_hudWidth = 0;
+        s_hudHeight = 0;
+        s_hudRan = false;
+    }
+
+    void DestroyHudPrograms()
+    {
+        bgfx_program_handle_t* programs[7] = { &s_hudBloodProgram, &s_hudPowerProgram,
+            &s_hudBleedingProgram, &s_hudIntoxicationProgram, &s_hudMaskProgram,
+            &s_hudFrostProgram, &s_nightVisionProgram };
+        for (int i = 0; i < 7; i++)
+        {
+            if (bgfxIsValid(*programs[i]))
+                bgfx_destroy_program(*programs[i]);
+            *programs[i] = BGFX_INVALID_HANDLE;
+        }
+        bgfx_uniform_handle_t* uniforms[15] = { &s_hudImage, &s_hudBloodSampler, &s_hudPowerSampler,
+            &s_hudBleedingSampler, &s_hudIntoxicationSampler, &s_hudMaskSampler, &s_hudFrostSampler,
+            &s_hudBloodParams, &s_hudPowerParams, &s_hudBleedingParams, &s_hudIntoxicationParams,
+            &s_hudMaskParams, &s_hudFrostParams, &s_nightVisionType, &s_hudScreenRes };
+        for (int i = 0; i < 15; i++)
+        {
+            if (bgfxIsValid(*uniforms[i]))
+                bgfx_destroy_uniform(*uniforms[i]);
+            *uniforms[i] = BGFX_INVALID_HANDLE;
+        }
+        bgfx_uniform_handle_t* extra[2] = { &s_hudTimers, &s_nightVisionDevice };
+        for (int i = 0; i < 2; i++)
+        {
+            if (bgfxIsValid(*extra[i]))
+                bgfx_destroy_uniform(*extra[i]);
+            *extra[i] = BGFX_INVALID_HANDLE;
+        }
+        bgfx_texture_handle_t* sheets[5] = { &s_hudBloodTex, &s_hudPowerTex, &s_hudBleedingTex,
+            &s_hudIntoxicationTex, &s_hudFrostTex };
+        for (int i = 0; i < 5; i++)
+        {
+            if (bgfxIsValid(*sheets[i]))
+                bgfx_destroy_texture(*sheets[i]);
+            *sheets[i] = BGFX_INVALID_HANDLE;
+        }
+        for (int i = 0; i < 6; i++)
+        {
+            if (bgfxIsValid(s_hudMaskTex[i]))
+                bgfx_destroy_texture(s_hudMaskTex[i]);
+            s_hudMaskTex[i] = BGFX_INVALID_HANDLE;
+        }
+    }
+
+    bool EnsureHudTargets(uint16_t _width, uint16_t _height)
+    {
+        if (bgfxIsValid(s_hudFb[0]) && s_hudWidth == _width && s_hudHeight == _height)
+            return true;
+        DestroyHud();
+        if (_width == 0 || _height == 0)
+            return false;
+        const uint64_t flags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        for (int i = 0; i < 2; i++)
+        {
+            s_hudDst[i] = bgfx_create_texture_2d(_width, _height, false, 1, BGFX_TEXTURE_FORMAT_RGBA8, flags, nullptr, 0);
+            if (!bgfxIsValid(s_hudDst[i]))
+            {
+                LogError("[BGFX] HUD target %d create failed (%ux%u)", i, _width, _height);
+                DestroyHud();
+                return false;
+            }
+            bgfx_texture_handle_t a[] = { s_hudDst[i] };
+            s_hudFb[i] = bgfx_create_frame_buffer_from_handles(1, a, true);
+            if (!bgfxIsValid(s_hudFb[i]))
+            {
+                LogError("[BGFX] HUD framebuffer %d create failed", i);
+                DestroyHud();
+                return false;
+            }
+        }
+        s_hudWidth = _width;
+        s_hudHeight = _height;
+        return true;
+    }
+
+    // Every overlay sheet of the block, loaded on first use through the same VFS
+    // texture cache the LUT atlas uses (bgfxLoadWorldTexture). The names are the
+    // reference's own r_dx10Texture strings.
+    bool EnsureHudTexture(bgfx_texture_handle_t& _tex, const char* _name)
+    {
+        if (bgfxIsValid(_tex))
+            return true;
+        unsigned int w = 0, h = 0;
+        if (!bgfxLoadWorldTexture(_name, _tex, w, h) || !bgfxIsValid(_tex))
+        {
+            LogError("[BGFX] HUD: overlay texture '%s' missing", _name);
+            _tex = BGFX_INVALID_HANDLE;
+            return false;
+        }
+        return true;
+    }
+
+    bool EnsureHudPrograms()
+    {
+        if (bgfxIsValid(s_hudBloodProgram) && bgfxIsValid(s_hudPowerProgram) &&
+            bgfxIsValid(s_hudBleedingProgram) && bgfxIsValid(s_hudIntoxicationProgram) &&
+            bgfxIsValid(s_hudMaskProgram) && bgfxIsValid(s_hudFrostProgram) &&
+            bgfxIsValid(s_nightVisionProgram) && bgfxIsValid(s_hudImage))
+            return true;
+        // blender_hud_*.cpp: every one of them r_Pass("stub_screen_space", ...), the
+        // same vertex stage the flagged post block already uses; blender_nightvision.cpp
+        // :16 pairs "stub_screen_space" with "nightvision_gen_main" for element 1.
+        s_hudBloodProgram = BuildProgram("stub_screen_space_vs.sc", "hud_blood_ps.sc");
+        s_hudPowerProgram = BuildProgram("stub_screen_space_vs.sc", "hud_power_ps.sc");
+        s_hudBleedingProgram = BuildProgram("stub_screen_space_vs.sc", "hud_bleeding_ps.sc");
+        s_hudIntoxicationProgram = BuildProgram("stub_screen_space_vs.sc", "hud_intoxication_ps.sc");
+        s_hudMaskProgram = BuildProgram("stub_screen_space_vs.sc", "hud_mask_ps.sc");
+        s_hudFrostProgram = BuildProgram("stub_screen_space_vs.sc", "hud_frost_ps.sc");
+        s_nightVisionProgram = BuildProgram("stub_screen_space_vs.sc", "nightvision_gen_main_ps.sc");
+        // s_image, the running head of the chain (r2_RT_generic0 in every blender).
+        s_hudImage = bgfx_create_uniform("s_image", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_hudBloodSampler = bgfx_create_uniform("s_hud_blood", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_hudPowerSampler = bgfx_create_uniform("s_hud_power", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_hudBleedingSampler = bgfx_create_uniform("s_hud_bleeding", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_hudIntoxicationSampler = bgfx_create_uniform("s_hud_intoxication", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_hudMaskSampler = bgfx_create_uniform("s_hud_mask", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_hudFrostSampler = bgfx_create_uniform("s_hud_frost", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_hudBloodParams = bgfx_create_uniform("u_hudBloodParams", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_hudPowerParams = bgfx_create_uniform("u_hudPowerParams", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_hudBleedingParams = bgfx_create_uniform("u_hudBleedingParams", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_hudIntoxicationParams = bgfx_create_uniform("u_hudIntoxicationParams", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_hudMaskParams = bgfx_create_uniform("u_hudMaskParams", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_hudFrostParams = bgfx_create_uniform("u_hudFrostParams", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_nightVisionType = bgfx_create_uniform("u_nightVisionType", BGFX_UNIFORM_TYPE_VEC4, 1);
+        // screen_res, the R4 r_Constant("screen_res") the visor math reads
+        // (hud_mask.ps:24 visor_ratio).
+        s_hudScreenRes = bgfx_create_uniform("u_screenRes", BGFX_UNIFORM_TYPE_VEC4, 1);
+        // timers.x = game time in seconds (r_Constant("timers")), the bleeding pulse
+        // (hud_bleeding.ps:11-12) and the nightvision jitter / warp line
+        // (nightvision_gen_1.h:44/:56/:60).
+        s_hudTimers = bgfx_create_uniform("u_timers", BGFX_UNIFORM_TYPE_VEC4, 1);
+        // device_influence (Blender_Recorder_StandartBinding.cpp:535-549): the three
+        // psy / radiation zone factors out of devices_shader_data.
+        s_nightVisionDevice = bgfx_create_uniform("u_deviceInfluence", BGFX_UNIFORM_TYPE_VEC4, 1);
+        if (!bgfxIsValid(s_hudBloodProgram) || !bgfxIsValid(s_hudPowerProgram) ||
+            !bgfxIsValid(s_hudBleedingProgram) || !bgfxIsValid(s_hudIntoxicationProgram) ||
+            !bgfxIsValid(s_hudMaskProgram) || !bgfxIsValid(s_hudFrostProgram) ||
+            !bgfxIsValid(s_nightVisionProgram) || !bgfxIsValid(s_hudImage) ||
+            !bgfxIsValid(s_hudBloodSampler) || !bgfxIsValid(s_hudPowerSampler) ||
+            !bgfxIsValid(s_hudBleedingSampler) || !bgfxIsValid(s_hudIntoxicationSampler) ||
+            !bgfxIsValid(s_hudMaskSampler) || !bgfxIsValid(s_hudFrostSampler) ||
+            !bgfxIsValid(s_hudBloodParams) || !bgfxIsValid(s_hudPowerParams) ||
+            !bgfxIsValid(s_hudBleedingParams) || !bgfxIsValid(s_hudIntoxicationParams) ||
+            !bgfxIsValid(s_hudMaskParams) || !bgfxIsValid(s_hudFrostParams) ||
+            !bgfxIsValid(s_nightVisionType) || !bgfxIsValid(s_hudScreenRes) ||
+            !bgfxIsValid(s_hudTimers) || !bgfxIsValid(s_nightVisionDevice))
+        {
+            LogError("[BGFX] HUD program/uniform creation failed");
+            DestroyHudPrograms();
+            return false;
+        }
+        LogInfo("[BGFX] HUD programs created: blood=%u power=%u bleeding=%u intox=%u mask=%u frost=%u nvg=%u",
+            s_hudBloodProgram.idx, s_hudPowerProgram.idx, s_hudBleedingProgram.idx,
+            s_hudIntoxicationProgram.idx, s_hudMaskProgram.idx, s_hudFrostProgram.idx,
+            s_nightVisionProgram.idx);
+        return true;
+    }
+
+    bool HudPass(uint16_t _width, uint16_t _height)
+    {
+        s_hudRan = false;
+        if (!IsReady() || _width == 0 || _height == 0)
+            return false;
+        if (!g_pGamePersistent)
+            return false;
+        // The block gate, :513. _menu_pp is OnRenderPPUI_query()
+        // (r4_rendertarget_phase_combine.cpp:54).
+        if (g_pGamePersistent->OnRenderPPUI_query())
+            return false;
+        if (!g_pGamePersistent->GetActor() || !g_pGamePersistent->IsCamFirstEye())
+            return false;
+
+        const bool bActorAlive = g_pGamePersistent->GetActorAliveStatus();
+        const int nightVisionType = g_pGamePersistent->GetNightvisionType();
+        const bool nightVisionEnabled = g_pGamePersistent->GetActorNightvision();
+        const bool hudGlass = g_pGamePersistent->GetHudGlassEnabled();
+        // :519 R_FLAG_HUD_DYN_EFFECTS && IsActorAlive
+        const bool bDynEffects = ps_r2_postscreen_flags.test(R_FLAG_HUD_DYN_EFFECTS) && bActorAlive;
+        // :531 R_FLAG_HUD_MASK && HudGlassEnabled && IsActorAlive
+        const bool bHudMask = ps_r2_postscreen_flags.test(R_FLAG_HUD_MASK) && hudGlass && bActorAlive;
+        // :537 IsActorAlive && NightVisionEnabled && NightVisionType > 0 && ps_r__ShaderNVG == 1
+        const bool bNightVision = bActorAlive && nightVisionEnabled && nightVisionType > 0 &&
+            ps_r__ShaderNVG == 1;
+        if (!bDynEffects && !bHudMask && !bNightVision)
+        {
+            // :540 - the else arm is only reachable from INSIDE the block, i.e. with a
+            // living actor in first person, so with the whole block gated off the
+            // reference never reaches it either and the factor is left alone.
+            return false;
+        }
+        if (!EnsureHudTargets(_width, _height) || !EnsureHudPrograms())
+            return false;
+
+        bgfx_texture_handle_t src = GetFlaggedPostOutput();
+        if (!bgfxIsValid(src))
+            return false;
+
+        struct Vertex
+        {
+            float x, y, z, u, v;
+        };
+        const Vertex vertices[3] =
+        {
+            { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
+            {  3.0f, -1.0f, 0.0f, 2.0f, 1.0f },
+            { -1.0f,  3.0f, 0.0f, 0.0f, -1.0f },
+        };
+
+        int slot = 0;
+        auto run_pass = [&](bgfx_view_id_t _view, bgfx_program_handle_t _program,
+            bgfx_uniform_handle_t _overlaySampler, bgfx_texture_handle_t _overlay) -> bool
+        {
+            bgfx_set_view_frame_buffer(_view, s_hudFb[slot]);
+            bgfx_set_view_rect(_view, 0, 0, _width, _height);
+            bgfx_set_view_clear(_view, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+            bgfx_set_view_mode(_view, BGFX_VIEW_MODE_SEQUENTIAL);
+            bgfx_set_view_transform(_view, s_identity, s_identity);
+            bgfx_touch(_view);
+
+            bgfx_transient_vertex_buffer_t tvb;
+            bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_combineLayout);
+            if (!tvb.data)
+                return false;
+            std::memcpy(tvb.data, vertices, sizeof(vertices));
+
+            bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+            bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+            bgfx_set_texture(0, s_hudImage, src, 0);
+            if (bgfxIsValid(_overlaySampler) && bgfxIsValid(_overlay))
+                bgfx_set_texture(1, _overlaySampler, _overlay, 0);
+            bgfx_submit(_view, _program, 0, BGFX_DISCARD_ALL);
+
+            src = s_hudDst[slot];
+            slot ^= 1;
+            return true;
+        };
+
+        const float timers[4] = { Device.fTimeGlobal, 0.0f, 0.0f, 0.0f };
+        const float screenRes[4] = { float(_width), float(_height), 1.0f / float(_width), 1.0f / float(_height) };
+        if (bDynEffects)
+        {
+            // :521. hud_blood_params.x = ActorMaxHealth - ActorHealth
+            // (rendertarget_phase_hud_effects.cpp:48), s_hud_blood =
+            // shaders\hud_mask\hud_blood (blender_hud_blood.cpp:17).
+            const float maxHealth = g_pGamePersistent->GetActorMaxHealth();
+            const float health = g_pGamePersistent->GetActorHealth();
+            const float blood[4] = { maxHealth - health, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_hudBloodParams, blood, 1);
+            if (!EnsureHudTexture(s_hudBloodTex, "shaders\\hud_mask\\hud_blood"))
+                return false;
+            if (!run_pass(kHudBloodView, s_hudBloodProgram, s_hudBloodSampler, s_hudBloodTex))
+                return false;
+            // :522. hud_power_params.x = ActorMaxPower - ActorCurrentPower (:102),
+            // s_hud_power = shaders\hud_mask\hud_power (blender_hud_stamina.cpp:17).
+            const float maxPower = g_pGamePersistent->GetActorMaxPower();
+            const float power = g_pGamePersistent->GetActorPower();
+            const float stamina[4] = { maxPower - power, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_hudPowerParams, stamina, 1);
+            if (!EnsureHudTexture(s_hudPowerTex, "shaders\\hud_mask\\hud_power"))
+                return false;
+            if (!run_pass(kHudPowerView, s_hudPowerProgram, s_hudPowerSampler, s_hudPowerTex))
+                return false;
+            // :523. hud_bleeding_params.x = GetActorBleeding() (:155), s_hud_bleeding
+            // = shaders\hud_mask\hud_bleeding (blender_hud_bleeding.cpp:17).
+            const float bleeding = g_pGamePersistent->GetActorBleeding();
+            const float bleedingParams[4] = { bleeding, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_hudBleedingParams, bleedingParams, 1);
+            bgfx_set_uniform(s_hudTimers, timers, 1);
+            if (!EnsureHudTexture(s_hudBleedingTex, "shaders\\hud_mask\\hud_bleeding"))
+                return false;
+            if (!run_pass(kHudBleedingView, s_hudBleedingProgram, s_hudBleedingSampler, s_hudBleedingTex))
+                return false;
+            // :524. hud_intoxication_params.x = GetActorIntoxication() (:208),
+            // s_hud_intoxication = shaders\hud_mask\hud_intoxication
+            // (blender_hud_intoxication.cpp:17).
+            const float intox = g_pGamePersistent->GetActorIntoxication();
+            const float intoxParams[4] = { intox, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_hudIntoxicationParams, intoxParams, 1);
+            if (!EnsureHudTexture(s_hudIntoxicationTex, "shaders\\hud_mask\\hud_intoxication"))
+                return false;
+            if (!run_pass(kHudIntoxicationView, s_hudIntoxicationProgram, s_hudIntoxicationSampler, s_hudIntoxicationTex))
+                return false;
+        }
+
+        if (bHudMask)
+        {
+            // :533. hud_mask_params = 1.0 (rendertarget_phase_hud_mask.cpp:47) and the
+            // element is E[HudGlassElement] (:46) - one of six blenders, each bound to
+            // its own sheet ui_hud_mask_d_0 .. _d_5 (blender_hud_mask.cpp).
+            const int element = g_pGamePersistent->GetHudGlassElement();
+            if (element < 0 || element > 5)
+                return false;
+            char maskName[64];
+            sprintf_s(maskName, "shaders\\hud_mask\\ui_hud_mask_d_%d", element);
+            if (!EnsureHudTexture(s_hudMaskTex[element], maskName))
+                return false;
+            // hud_mask_common.h:28 declares hud_mask_params as a float2 the reference
+            // fills with 1.0; the port binds it as a vec4.
+            const float maskParams[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_hudMaskParams, maskParams, 1);
+            bgfx_set_uniform(s_hudScreenRes, screenRes, 1);
+            if (!run_pass(kHudMaskView, s_hudMaskProgram, s_hudMaskSampler, s_hudMaskTex[element]))
+                return false;
+            // :534. hud_frost_params.x = GetActorFrostbite() (:261), s_hud_frost =
+            // shaders\hud_mask\hud_frost (blender_hud_frost.cpp:15).
+            const float frost = g_pGamePersistent->GetActorFrostbite();
+            const float frostParams[4] = { frost, 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_hudFrostParams, frostParams, 1);
+            bgfx_set_uniform(s_hudScreenRes, screenRes, 1);
+            if (!EnsureHudTexture(s_hudFrostTex, "shaders\\hud_mask\\hud_frost"))
+                return false;
+            if (!run_pass(kHudFrostView, s_hudFrostProgram, s_hudFrostSampler, s_hudFrostTex))
+                return false;
+        }
+
+        if (bNightVision)
+        {
+            // :537-538 -> phase_nightvision -> s_nightvision->E[NightVisionType ? 1 : 0]
+            // (rendertarget_phase_nightvision.cpp:47) with night_vision_type =
+            // NightVisionType (:48). The gate already requires NightVisionType > 0, so
+            // element 1 - nightvision_gen_main - is the only one that can be selected,
+            // which is the program built above; element 0 is the dummy copy_nomsaa the
+            // blender carries for the r2_nightvision == 0 case that cannot reach here.
+            const float nvType[4] = { float(nightVisionType), 0.0f, 0.0f, 0.0f };
+            bgfx_set_uniform(s_nightVisionType, nvType, 1);
+            bgfx_set_uniform(s_hudTimers, timers, 1);
+            bgfx_set_uniform(s_hudScreenRes, screenRes, 1);
+            // device_influence, Blender_Recorder_StandartBinding.cpp:540-545.
+            const float device[4] = { g_pGamePersistent->devices_shader_data.device_global_psy_influence,
+                g_pGamePersistent->devices_shader_data.device_psy_zone_influence,
+                g_pGamePersistent->devices_shader_data.device_radiation_zone_influence, 0.0f };
+            bgfx_set_uniform(s_nightVisionDevice, device, 1);
+            if (!run_pass(kNightVisionView, s_nightVisionProgram, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE))
+                return false;
+        }
+        else
+        {
+            // :539-540 - the night vision is off, so the luminance adaptation factor the
+            // combine folds into L_ambient (:220) has to go back to zero or the screen
+            // keeps the brightened exposure of the last lit frame.
+            g_pGamePersistent->devices_shader_data.nightvision_lum_factor = 0.0f;
+        }
+
+        s_hudSrc = src;
+        s_hudRan = true;
+        return true;
+    }
+
+    // The chain head for the pass that follows the HUD block. In the reference that is
+    // still rt_Generic_0, which every phase above rewrote in place.
+    bgfx_texture_handle_t GetHudOutput()
+    {
+        if (s_hudRan && bgfxIsValid(s_hudSrc))
+            return s_hudSrc;
+        return GetFlaggedPostOutput();
+    }
+
+    // ---- Cut mask (AXR CRenderTarget::phase_cut, r4_rendertarget_phase_cut.cpp) ----
+    //
+    // Reached from r4_R_render.cpp:344-347:
+    //   if (currentViewPort == SECONDARY_WEAPON_SCOPE) { Target->phase_cut(); }
+    // i.e. only for the scope viewport, where it clears the depth and draws the wpn_cut
+    // alpha mask before the scope geometry goes down.
+    void DestroyCut()
+    {
+        if (bgfxIsValid(s_cutFb))
+            bgfx_destroy_frame_buffer(s_cutFb);
+        if (bgfxIsValid(s_cutTex))
+            bgfx_destroy_texture(s_cutTex);
+        s_cutFb = BGFX_INVALID_HANDLE;
+        s_cutTex = BGFX_INVALID_HANDLE;
+        s_cutWidth = 0;
+        s_cutHeight = 0;
+    }
+
+    void DestroyCutPrograms()
+    {
+        if (bgfxIsValid(s_cutProgram))
+            bgfx_destroy_program(s_cutProgram);
+        if (bgfxIsValid(s_cutBase))
+            bgfx_destroy_uniform(s_cutBase);
+        if (bgfxIsValid(s_cutScreenRes))
+            bgfx_destroy_uniform(s_cutScreenRes);
+        s_cutProgram = BGFX_INVALID_HANDLE;
+        s_cutBase = BGFX_INVALID_HANDLE;
+        s_cutScreenRes = BGFX_INVALID_HANDLE;
+    }
+
+    bool EnsureCutTargets(uint16_t _width, uint16_t _height)
+    {
+        if (bgfxIsValid(s_cutFb) && s_cutWidth == _width && s_cutHeight == _height)
+            return true;
+        DestroyCut();
+        if (_width == 0 || _height == 0)
+            return false;
+        const uint64_t flags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        s_cutTex = bgfx_create_texture_2d(_width, _height, false, 1, BGFX_TEXTURE_FORMAT_RGBA8, flags, nullptr, 0);
+        if (!bgfxIsValid(s_cutTex))
+        {
+            LogError("[BGFX] Cut target create failed (%ux%u)", _width, _height);
+            DestroyCut();
+            return false;
+        }
+        bgfx_texture_handle_t a[] = { s_cutTex };
+        s_cutFb = bgfx_create_frame_buffer_from_handles(1, a, true);
+        if (!bgfxIsValid(s_cutFb))
+        {
+            LogError("[BGFX] Cut framebuffer create failed");
+            DestroyCut();
+            return false;
+        }
+        s_cutWidth = _width;
+        s_cutHeight = _height;
+        return true;
+    }
+
+    bool EnsureCutPrograms()
+    {
+        if (bgfxIsValid(s_cutProgram) && bgfxIsValid(s_cutBase) && bgfxIsValid(s_cutScreenRes))
+            return true;
+        // blender_cut.cpp:14 r_Pass("stub_notransform_t", "cut", FALSE, TRUE, TRUE,
+        // D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA). cut.ps rebuilds its sample
+        // coordinate from svp_screen_res (the g_combine quad's own half-texel inset,
+        // :24-25 of the phase), so both halves of the contract are the screen-space
+        // vertex stage plus the resolution uniform.
+        s_cutProgram = BuildProgram("stub_screen_space_vs.sc", "cut_ps.sc");
+        if (!bgfxIsValid(s_cutProgram))
+        {
+            LogError("[BGFX] Cut program build failed");
+            return false;
+        }
+        s_cutBase = bgfx_create_uniform("s_base", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_cutScreenRes = bgfx_create_uniform("svp_screen_res", BGFX_UNIFORM_TYPE_VEC4, 1);
+        if (!bgfxIsValid(s_cutBase) || !bgfxIsValid(s_cutScreenRes))
+        {
+            LogError("[BGFX] Cut uniforms create failed");
+            DestroyCutPrograms();
+            return false;
+        }
+        return true;
+    }
+
+    bool CutPass(uint16_t _width, uint16_t _height)
+    {
+        if (!IsReady() || _width == 0 || _height == 0)
+            return false;
+        // r4_R_render.cpp:344 - the reference calls phase_cut for the scope viewport
+        // only; MAIN_VIEWPORT never sees it. Render->currentViewPort in R4 is
+        // CRender::currentViewPort here (Light_DB.cpp:221-223 reads the same member).
+        if (RImplementation.currentViewPort != SECONDARY_WEAPON_SCOPE)
+            return false;
+        if (!EnsureCutTargets(_width, _height) || !EnsureCutPrograms())
+            return false;
+        bgfx_texture_handle_t mask = BGFX_INVALID_HANDLE;
+        unsigned int mw = 0, mh = 0;
+        if (!bgfxLoadWorldTexture("wpn\\wpn_cut", mask, mw, mh) || !bgfxIsValid(mask))
+        {
+            LogError("[BGFX] Cut: wpn\\wpn_cut missing");
+            return false;
+        }
+
+        bgfx_set_view_frame_buffer(kCutView, s_cutFb);
+        bgfx_set_view_rect(kCutView, 0, 0, _width, _height);
+        // :5-13 the reference clears the DEPTH buffer (0.0f, stencil 0) and
+        // :14 u_setrt(rt_temp_without_samples, 0, HW.pBaseZB) - the colour target is not
+        // cleared, the mask is drawn over it. The target here is the mask's own, so the
+        // clear is to transparent black and the alpha blend below composites it.
+        bgfx_set_view_clear(kCutView, BGFX_CLEAR_COLOR, 0x00000000, 1.0f, 0);
+        bgfx_set_view_mode(kCutView, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(kCutView, s_identity, s_identity);
+        bgfx_touch(kCutView);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_combineLayout);
+        if (!tvb.data)
+            return false;
+        struct Vertex
+        {
+            float x, y, z, u, v;
+        };
+        // p0 = (.5/_w, .5/_h), p1 = ((_w+.5)/_w, (_h+.5)/_h) (:24-25) - the half-texel
+        // inset the reference's g_combine quad carries; on a covering triangle it
+        // collapses to the plain corners, and cut.ps re-applies the inset through
+        // svp_screen_res on the sampled coordinate.
+        const Vertex vertices[3] =
+        {
+            { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
+            {  3.0f, -1.0f, 0.0f, 2.0f, 1.0f },
+            { -1.0f,  3.0f, 0.0f, 0.0f, -1.0f },
+        };
+        std::memcpy(tvb.data, vertices, sizeof(vertices));
+
+        // :43-44 SetDepthFunc(D3DCMP_ALWAYS) + SetDepthEnable(TRUE) - the mask is drawn
+        // regardless of what the depth buffer holds - with SRCALPHA/INVSRCALPHA
+        // (blender_cut.cpp:14) and ALPHATOCOVERAGE on (:17), which has no bgfx state bit
+        // and is a no-op at full coverage.
+        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A |
+            BGFX_STATE_DEPTH_TEST_ALWAYS |
+            BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA, BGFX_STATE_BLEND_INV_SRC_ALPHA), 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+        bgfx_set_texture(0, s_cutBase, mask, 0);
+        const float screenRes[4] = { float(_width), float(_height), 1.0f / float(_width), 1.0f / float(_height) };
+        bgfx_set_uniform(s_cutScreenRes, screenRes, 1);
+        bgfx_submit(kCutView, s_cutProgram, 0, BGFX_DISCARD_ALL);
+        return true;
     }
 
     // Post-process parameters (CRenderTarget::param_*, r4_rendertarget.cpp:311-329
@@ -6145,6 +7075,15 @@ namespace bgfxHDR
     {
         if (!IsReady() || _width == 0 || _height == 0)
             return false;
+        // The reference gate, r4_rendertarget_phase_combine.cpp:469-475:
+        //   //SMAA
+        //   if (r2_aa_mode == 4) { PIX_EVENT(SMAA); phase_smaa(); RCache.set_Stencil(FALSE); }
+        // r2_aa_mode is the post-AA selector (xrRender_console.cpp:21, :1280): 2 FXAA,
+        // 3 DLAA, 4 SMAA. This pass used to run unconditionally, which made AA
+        // impossible to turn off and would have collided with FXAA once that pass
+        // landed; the switch now picks exactly one, as in the reference.
+        if (r2_aa_mode != 4)
+            return false;
         if (!IsSmaaReady(_width, _height))
             return false;
         const uint64_t pointFlags =
@@ -6154,10 +7093,13 @@ namespace bgfxHDR
         // reference ClearRenderTargetView. Stencil optimisation skipped (same output).
         // The input is the drops target when PhaseRainDrops ran - the rain drops
         // refract the finished combine LDR ahead of SMAA (see RainDropsPass).
+        // The input is the chain head the reference finds in rt_Generic_0 at this
+        // point - the HUD block's output when it ran (see HudPass), else the rain
+        // drops target, else the sunshafts output.
         SetupSmaaView(kSmaaEdgeView, s_smaaEdgesFb, _width, _height, true);
         if (!SetupSmaaDraw(_width, _height))
             return false;
-        bgfx_set_texture(0, s_smaaImage, GetFlaggedPostOutput(), pointFlags);
+        bgfx_set_texture(0, s_smaaImage, GetHudOutput(), pointFlags);
         bgfx_submit(kSmaaEdgeView, s_smaaEdgeProgram, 0, BGFX_DISCARD_ALL);
         // Pass 1 (:38-57): blend weights from edges + area (linear) + search (point).
         SetupSmaaView(kSmaaBlendView, s_smaaBlendFb, _width, _height, true);
@@ -6171,14 +7113,14 @@ namespace bgfxHDR
         // Into s_color (rt_Color): PpPass presents to the backbuffer from
         // there. Falls back to the backbuffer when s_color is down (PpPass
         // then draws nothing and the frame stays intact as before).
-        // Same post-combine source as the edge pass above.
+        // Same chain head as the edge pass above.
         if (EnsurePpTargets(_width, _height))
             SetupSmaaView(kSmaaResolveView, s_colorFb, _width, _height, false);
         else
             SetupSmaaView(kSmaaResolveView, BGFX_INVALID_HANDLE, _width, _height, false);
         if (!SetupSmaaDraw(_width, _height))
             return false;
-        bgfx_set_texture(0, s_smaaImage, GetFlaggedPostOutput(), 0);
+        bgfx_set_texture(0, s_smaaImage, GetHudOutput(), 0);
         bgfx_set_texture(1, s_smaaBlendU, s_smaaBlend, 0);
         bgfx_submit(kSmaaResolveView, s_smaaResolveProgram, 0, BGFX_DISCARD_ALL);
         return true;

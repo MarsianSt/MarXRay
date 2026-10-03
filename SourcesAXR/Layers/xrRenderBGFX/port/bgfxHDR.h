@@ -488,6 +488,47 @@ namespace bgfxHDR
     const bgfx_view_id_t kFilmGrainView = 20;
     const bgfx_view_id_t kLutView = 39;
     const bgfx_view_id_t kChromaticView = 40;
+    // FXAA (AXR blender_fxaa.cpp + r4_rendertarget_phase_FXAA.cpp:4-29, reached
+    // from r4_rendertarget_phase_combine.cpp:454-460):
+    //   if (r2_aa_mode == 2) { PIX_EVENT(FXAA); phase_fxaa(); }
+    // phase_fxaa reads rt_Generic_0 (blender_fxaa.cpp:17 s_base0 = r2_RT_generic0),
+    // draws the full-screen quad into rt_Generic (:11 u_setrt(rt_Generic, ...)) and
+    // copies the result back into rt_Generic_0 (:28 CopyResource) - i.e. every pass
+    // after it in phase_combine reads the anti-aliased image. order[] puts it right
+    // after the sunshafts slot and before the rain drops, exactly where the
+    // reference has it (:448-452 sunshafts, :454-460 FXAA, :548-549 rain drops).
+    const bgfx_view_id_t kFxaaView = 41;
+    // HUD effects block (AXR r4_rendertarget_phase_combine.cpp:512-541, driven by
+    // xrRender/rendertarget_phase_hud_effects.cpp / _hud_mask.cpp /
+    // _nightvision.cpp). All seven phases read rt_Generic_0 (s_image) and rewrite it
+    // in place, so each needs its own view: bgfx copies the view->framebuffer binding
+    // once per frame and a shared id would send the second draw to the first one's
+    // target. They ping-pong here for the same reason FlaggedPostPass does.
+    //   :519-521 phase_hud_blood      R_FLAG_HUD_DYN_EFFECTS && IsActorAlive
+    //   :522     phase_hud_power      (stamina)
+    //   :523     phase_hud_bleeding
+    //   :524     phase_hud_intoxication
+    //   :527-528 phase_chrom_aberration (already ported, R_FLAG_CHROMATIC_ABERRATION)
+    //   :531-534 phase_hud_mask       R_FLAG_HUD_MASK && HudGlassEnabled && IsActorAlive
+    //   :534     phase_hud_frost      (same gate)
+    //   :537-538 phase_nightvision    IsActorAlive && NightVisionEnabled &&
+    //                                   NightVisionType > 0 && ps_r__ShaderNVG == 1
+    //   :540     else nightvision_lum_factor = 0
+    const bgfx_view_id_t kHudBloodView = 42;
+    const bgfx_view_id_t kHudPowerView = 43;
+    const bgfx_view_id_t kHudBleedingView = 44;
+    const bgfx_view_id_t kHudIntoxicationView = 45;
+    const bgfx_view_id_t kHudMaskView = 46;
+    const bgfx_view_id_t kHudFrostView = 47;
+    const bgfx_view_id_t kNightVisionView = 48;
+    // Cut (AXR CRenderTarget::phase_cut, r4_rendertarget_phase_cut.cpp:3-51,
+    // driven by blender_cut.cpp:14 and reached from r4_R_render.cpp:344-347):
+    //   if (currentViewPort == SECONDARY_WEAPON_SCOPE) Target->phase_cut();
+    // It clears the depth and draws the wpn_cut alpha mask over the SVP target, so
+    // it runs before the scope geometry, not in the post chain. The port draws it
+    // into its own target right after combine_2 - the only place a full-screen pass
+    // can still see the SVP frame - and the SVP view then samples it.
+    const bgfx_view_id_t kCutView = 49;
     // Runs the flag-gated post block above over the combine LDR, in reference
     // order, and reports the resulting texture for the pass that follows (SMAA).
     // Reads GetPostCombineSource(), writes its own ping-pong targets, so the
@@ -498,6 +539,38 @@ namespace bgfxHDR
     // The combine-chain output for the SMAA edge pass, after the flagged post
     // block: the last pass that actually ran, else the pre-block source.
     bgfx_texture_handle_t GetFlaggedPostOutput();
+    // FXAA, 1:1 with CRenderTarget::phase_fxaa
+    // (r4_rendertarget_phase_FXAA.cpp:4-29, blender_fxaa.cpp:16-18). Runs only
+    // under the reference gate `r2_aa_mode == 2`
+    // (r4_rendertarget_phase_combine.cpp:455-460); the other two AA modes are
+    // SMAA (:470-475) and DLAA (:463-467), i.e. the switch picks ONE of them, so
+    // this pass returning false is what keeps SMAAPass from running twice.
+    // Writes the anti-aliased image into its own full-res RGBA8 target - the
+    // bgfx twin of phase_fxaa's u_setrt(rt_Generic) + CopyResource back into
+    // rt_Generic_0 (:11/:28) - and GetPostCombineSource() then hands that target
+    // out as the head of the chain, so the rain drops, the flagged post block and
+    // SMAA all read the anti-aliased image exactly as they read rt_Generic_0 in
+    // the reference.
+    bool FxaaPass(uint16_t _width, uint16_t _height);
+    // HUD block (AXR r4_rendertarget_phase_combine.cpp:512-541): the blood, power,
+    // bleeding and intoxication overlays, the HUD mask and the frost, and the
+    // night vision, in that reference order and under its gates
+    // (!_menu_pp, GetActor(), IsCamFirstEye(), R_FLAG_HUD_DYN_EFFECTS /
+    // R_FLAG_HUD_MASK / HudGlassEnabled / GetActorAliveStatus() /
+    // GetActorNightvision() / GetNightvisionType() / ps_r__ShaderNVG == 1), with
+    // the reference's nightvision_lum_factor = 0 reset on the else branch (:540).
+    // The chromatic aberration (:527-528) is the one member that is NOT here: it is
+    // already inside FlaggedPostPass, which the port runs under the same block.
+    // Returns false when the whole block is gated off; the pass after it then reads
+    // the pre-block source, so the frame stays intact.
+    bool HudPass(uint16_t _width, uint16_t _height);
+    // Cut mask (AXR r4_rendertarget_phase_cut.cpp:3-51), gated on
+    // `currentViewPort == SECONDARY_WEAPON_SCOPE` (r4_R_render.cpp:344-347).
+    // Draws the wpn_cut alpha mask (blender_cut.cpp:14-17, cut.ps) with
+    // D3DCMP_ALWAYS and the depth cleared, which is what hides the main-camera
+    // image behind the scope. Returns false outside the scope viewport, where the
+    // reference never calls it.
+    bool CutPass(uint16_t _width, uint16_t _height);
     // LDR post-process (AXR CRenderTarget::phase_pp,
     // r4_rendertarget_phase_PP.cpp:106-160, driven by postprocess.s): s_color
     // (rt_Color) to the backbuffer - gamma/brightness/contrast, noise and the

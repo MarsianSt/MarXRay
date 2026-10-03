@@ -83,6 +83,30 @@ Flags32		ps_r2_ls_flags = { R2FLAG_SUN									// xrRender_console.cpp:247-265
 	| R2FLAG_TONEMAP
 	| R2FLAG_EXP_MT_DETAILS
 	};
+// Anti-aliasing mode switch (xrRender_console.cpp:21, the R2 default is 1 = none).
+// The reference picks exactly one post AA pass off it, 1:1
+// (r4_rendertarget_phase_combine.cpp):
+//   r2_aa_mode == 2 -> phase_fxaa   (:455-460, PIX_EVENT(FXAA))
+//   r2_aa_mode == 3 -> phase_dlaa   (:463-467)
+//   r2_aa_mode == 4 -> phase_smaa   (:470-475, PIX_EVENT(SMAA))
+// so the port has to carry the switch: the aa passes are alternatives, not a chain.
+// The default stays 4 (= SMAA) rather than the R4 1 because this port has always
+// run SMAA every frame (SMAAPass was unconditional until the FXAA pass landed) and
+// dropping it would silently change the shipped frame; CMD4 (xrRender_console.cpp:1280)
+// is unreachable here the same way every other xrRender console command is.
+u32			r2_aa_mode = 4;
+// f_bloom_factor animation speed (xrRender_console.cpp:283, "bloom_speed" 100.0f) and
+// the FASTBLOOM box width (:282, "bloom_kernel_b" 0.7f). Both feed phase_bloom
+// (r4_rendertarget_phase_bloom.cpp:120 f_bloom_factor -> b_params.w and :141-142
+// dd = (1/_w, 1/_h) * ps_r2_ls_bloom_kernel_b).
+float		ps_r2_ls_bloom_speed = 100.0f;
+float		ps_r2_ls_bloom_kernel_b = 0.7f;
+// Light-flare mode switch (xrRender_console.cpp:150, default 2) and the gate it drives,
+// CRenderTarget::render_flare's call site (r4_rendertarget_accum_spot.cpp:257-259):
+//   L->flags.bFlare && ((HudGlassEnabled && R_FLAG_HUD_MASK && ps_r2_flares == 2)
+//                       || ps_r2_flares == 1)
+// plus the lens-flare draw switch at r4_rendertarget_phase_combine.cpp:663.
+u32			ps_r2_flares = 2;
 int			ps_r2_GI_photons = 16;											// xrRender_console.cpp:295
 float		ps_r2_GI_clip = EPS_L;											// xrRender_console.cpp:296
 float		ps_r2_GI_refl = .9f;											// xrRender_console.cpp:297
