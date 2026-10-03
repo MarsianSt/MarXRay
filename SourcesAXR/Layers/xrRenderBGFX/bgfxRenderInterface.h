@@ -403,6 +403,15 @@ public:
         // nothing when gated off, and the SMAA edge pass then reads the plain
         // combine output.
         bgfxHDR::SunshaftsPass();
+        // FXAA (AXR r4_rendertarget_phase_FXAA.cpp:4-29, called from
+        // r4_rendertarget_phase_combine.cpp:454-460): the reference's second post-AA
+        // slot, right after the sunshafts and before the rain drops, under the
+        // `r2_aa_mode == 2` gate. It rewrites rt_Generic_0 in place, so the rain
+        // drops, the flagged post block, the HUD block and SMAA all read the
+        // anti-aliased image. Draws nothing in any other mode - the switch picks ONE
+        // post AA (2 FXAA / 3 DLAA / 4 SMAA), which is why SMAAPass below gates on it
+        // too and why the two can never both run.
+        bgfxHDR::FxaaPass((u16)Device.dwWidth, (u16)Device.dwHeight);
         // Screen-space rain drops on the HUD glass (AXR PhaseRainDrops,
         // r4_rendertarget_phase_combine.cpp:548-549): refracts the combine LDR
         // ahead of SMAA when the eased rain factor is above zero, draws nothing
@@ -416,6 +425,20 @@ public:
         // combine low channel rt_Generic_0. Draws nothing unless a flag is set; the
         // SMAA edge pass then reads the plain combine output as before.
         bgfxHDR::FlaggedPostPass((u16)Device.dwWidth, (u16)Device.dwHeight);
+        // HUD block (AXR r4_rendertarget_phase_combine.cpp:512-541): blood, power,
+        // bleeding, intoxication, the HUD mask, the frost and the night vision, each
+        // rewriting the low channel rt_Generic_0 under its own R4 gate - the actor has
+        // to be alive and the camera first-eye, R_FLAG_HUD_DYN_EFFECTS /
+        // R_FLAG_HUD_MASK / HudGlassEnabled for the mask block, and ps_r__ShaderNVG == 1
+        // with the night vision on for the NVG block, whose else arm resets
+        // nightvision_lum_factor to 0. The chromatic aberration of the same reference
+        // block (:527-528) is the one member already inside FlaggedPostPass above.
+        bgfxHDR::HudPass((u16)Device.dwWidth, (u16)Device.dwHeight);
+        // Cut mask (AXR CRenderTarget::phase_cut, r4_rendertarget_phase_cut.cpp:3-51,
+        // reached from r4_R_render.cpp:344-347): the wpn_cut alpha overdraw for the
+        // second weapon scope viewport. Draws nothing for MAIN_VIEWPORT, which is the
+        // only viewport the reference reaches it from.
+        bgfxHDR::CutPass((u16)Device.dwWidth, (u16)Device.dwHeight);
         // r2_RT_luminance_cur / _dest swap (r4_rendertarget_phase_combine.cpp:678): the
         // value the sky and combine_1 just used stays current for the
         // whole frame, the result of this frame's chain becomes it for the next one.

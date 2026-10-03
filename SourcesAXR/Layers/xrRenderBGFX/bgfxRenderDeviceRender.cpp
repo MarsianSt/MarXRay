@@ -788,9 +788,21 @@ void bgfxRenderDeviceRender::Begin()
         bgfxHDR::kCombine2View,
         bgfxHDR::kSunshaftsView, bgfxHDR::kSunshaftsBlurAView, bgfxHDR::kSunshaftsBlurBView,
         bgfxHDR::kSunshaftsFinalView,
+        // FXAA between the sunshafts and the rain drops, 1:1 with
+        // r4_rendertarget_phase_combine.cpp:448-452 sunshafts, :454-460 FXAA,
+        // :548-549 rain drops.
+        bgfxHDR::kFxaaView,
         bgfxHDR::kReservedDofView, bgfxHDR::kRainDropsView,
         bgfxHDR::kVignetteView, bgfxHDR::kFilmGrainView,
         bgfxHDR::kLutView, bgfxHDR::kChromaticView,
+        // HUD block right after the flagged post block, 1:1 with
+        // r4_rendertarget_phase_combine.cpp:512-541 (blood / power / bleeding /
+        // intoxication / mask / frost / nightvision).
+        bgfxHDR::kHudBloodView, bgfxHDR::kHudPowerView, bgfxHDR::kHudBleedingView,
+        bgfxHDR::kHudIntoxicationView, bgfxHDR::kHudMaskView, bgfxHDR::kHudFrostView,
+        bgfxHDR::kNightVisionView,
+        // The cut mask is a full-screen pass of its own, after the HUD block.
+        bgfxHDR::kCutView,
         bgfxHDR::kSmaaEdgeView, bgfxHDR::kSmaaBlendView,
         bgfxHDR::kSmaaResolveView, bgfxHDR::kPpView,
         bgfxHDR::kIntroView, bgfxHDR::kHudView, bgfxHDR::kUiView, bgfxHDR::kImguiView };

@@ -12,6 +12,12 @@
 #include "../../xrEngine/device.h"
 #include "../../xrEngine/Environment.h"
 #include "../../xrEngine/IGame_Persistent.h"
+#include "../../xrEngine/IGame_Level.h"
+#include "../../xrEngine/xr_object.h"
+// bgfxRenderCompat.h is the CRender twin and it carries port/light.h, which needs
+// device.h + IGame_Persistent.h + xrRender_console.h already in place - hence last.
+#include "../../xrRender/xrRender_console.h"
+#include "port/bgfxRenderCompat.h"
 
 #include <cctype>
 #include <map>
@@ -221,6 +227,289 @@ namespace
         bgfx_set_texture(0, s_sampler, tex, UINT32_MAX);
         bgfx_submit(view, s_program, 0, BGFX_DISCARD_ALL);
     }
+
+    // ---- CRenderTarget::render_flare (r4_rendertarget_phase_lens_flares.cpp:43-155) ----
+    //
+    // The light flare is a different shader from the weather one above: s_flare.create
+    // ("effects\\lensflare", "shaders\\lensflare") at r4_rendertarget.cpp:625 pairs
+    // r3/effects_lensflare.vs + r3/effects_lensflare.ps, and effects_lensflare.s:8-10
+    // gives it blend SRCALPHA/ONE, aref, zb(false,false), distort(false), fog(false).
+    // Both stages are already in the tree as effects_lensflare_vs.sc /
+    // effects_lensflare_ps.sc (whose headers name this very function).
+#define BLEND_INC_SPEED 8.0f
+#define BLEND_DEC_SPEED 4.0f
+
+    bgfx_program_handle_t s_lightFlareProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_lightFlareGlow = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_lightFlareFlare = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_lightFlareDirt = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_lightFlarePosition = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_lightFlareParams = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_lightFlareColor = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_lightFlareGlowTex = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_lightFlareFlareTex = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_lightFlareDirtTex = BGFX_INVALID_HANDLE;
+    bgfx_vertex_layout_t s_lightFlareLayout = {};
+    bool s_lightFlareLayoutReady = false;
+
+    void EnsureLightFlareLayout()
+    {
+        if (s_lightFlareLayoutReady)
+            return;
+        // FVF::LIT, the format g_flare is created with (r4_rendertarget.cpp:902) and the
+        // one dxLensFlareRender.cpp:119 pairs with F_LIT for the weather flares - the
+        // same layout bgfxWallMarks.cpp:69 uses for a lit world-space quad.
+        bgfx_vertex_layout_begin(&s_lightFlareLayout, bgfx_get_renderer_type());
+        bgfx_vertex_layout_add(&s_lightFlareLayout, BGFX_ATTRIB_POSITION, 3, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+        bgfx_vertex_layout_add(&s_lightFlareLayout, BGFX_ATTRIB_COLOR0, 4, BGFX_ATTRIB_TYPE_UINT8, true, false);
+        bgfx_vertex_layout_add(&s_lightFlareLayout, BGFX_ATTRIB_TEXCOORD0, 2, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+        bgfx_vertex_layout_end(&s_lightFlareLayout);
+        s_lightFlareLayoutReady = true;
+    }
+
+    bool EnsureLightFlareProgram()
+    {
+        if (bgfxIsValid(s_lightFlareProgram))
+            return true;
+        EnsureLightFlareLayout();
+        std::vector<u8> vsBlob, psBlob;
+        if (!bgfxShaderCompileFile("effects_lensflare_vs.sc", 'v', vsBlob) ||
+            !bgfxShaderCompileFile("effects_lensflare_ps.sc", 'f', psBlob))
+        {
+            LogError("[BGFX] Light flare shader build failed");
+            return false;
+        }
+        if (vsBlob.empty() || psBlob.empty())
+            return false;
+        bgfx_shader_handle_t vsh = bgfx_create_shader(bgfx_copy(vsBlob.data(), (u32)vsBlob.size()));
+        bgfx_shader_handle_t fsh = bgfx_create_shader(bgfx_copy(psBlob.data(), (u32)psBlob.size()));
+        if (!bgfxIsValid(vsh) || !bgfxIsValid(fsh))
+            return false;
+        s_lightFlareProgram = bgfx_create_program(vsh, fsh, true);
+        if (!bgfxIsValid(s_lightFlareProgram))
+        {
+            LogError("[BGFX] Light flare program creation failed");
+            return false;
+        }
+        // r3/effects_lensflare.s:13-16 - the three sheet textures and the position
+        // G-buffer the shader reads the depth from (CLIP_DISTANCE, effects_lensflare.ps:6).
+        s_lightFlareGlow = bgfx_create_uniform("s_glow", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_lightFlareFlare = bgfx_create_uniform("s_flare", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_lightFlareDirt = bgfx_create_uniform("s_dirt_mask", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_lightFlarePosition = bgfx_create_uniform("s_position", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        // effects_lensflare.ps:22-23, bound at r4_rendertarget_phase_lens_flares.cpp:152-153.
+        s_lightFlareParams = bgfx_create_uniform("flare_params", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_lightFlareColor = bgfx_create_uniform("flare_color", BGFX_UNIFORM_TYPE_VEC4, 1);
+        LogInfo("[BGFX] Light flare program created: %u", s_lightFlareProgram.idx);
+        return true;
+    }
+
+    bool EnsureLightFlareTextures()
+    {
+        struct Entry
+        {
+            bgfx_texture_handle_t* tex;
+            const char* name;
+        };
+        // r3/effects_lensflare.s:1-3 - t_glow/t_flare/t_dirt. The names go through the
+        // same lowercasing the weather flares use, because bgfxLoadWorldTexture wants
+        // the bare name without extension (see NormalizeFlareTextureName).
+        Entry entries[3] =
+        {
+            { &s_lightFlareGlowTex, "shaders\\glow_white" },
+            { &s_lightFlareFlareTex, "shaders\\lensflare" },
+            { &s_lightFlareDirtTex, "shaders\\lensdirt" },
+        };
+        for (int i = 0; i < 3; i++)
+        {
+            if (bgfxIsValid(*entries[i].tex))
+                continue;
+            std::string key;
+            NormalizeFlareTextureName(entries[i].name, key);
+            unsigned int w = 0, h = 0;
+            if (!bgfxLoadWorldTexture(key.c_str(), *entries[i].tex, w, h) || !bgfxIsValid(*entries[i].tex))
+            {
+                LogError("[BGFX] Light flare: failed to load '%s'", key.c_str());
+                *entries[i].tex = BGFX_INVALID_HANDLE;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // RayPick_LF, r4_rendertarget_phase_lens_flares.cpp:10-21.
+    bool RayPickLightFlare(const Fvector& s, const Fvector& d, float& range)
+    {
+        if (!g_pGameLevel)
+            return false;
+        collide::rq_result RQ;
+        CObject* E = g_pGameLevel->CurrentViewEntity();
+        const BOOL bRes = g_pGameLevel->ObjectSpace.RayPick(s, d, range, collide::rqtBoth, RQ, E);
+        if (bRes)
+            range = RQ.range;
+        return bRes == TRUE;
+    }
+}
+
+// CRenderTarget::render_flare, r4_rendertarget_phase_lens_flares.cpp:43-155, 1:1 for
+// everything the function computes on the CPU: the billboard axes off the effective
+// camera basis, the object-space visibility ray with the same 0.2f slack, the eased
+// L->fBlend, the sun-gradient falloff (kx/ky, sun_blend 0.5, sun_max 2.5), the distance
+// scaling of the quad and the smoothstep intensity that goes into flare_params.
+void bgfxRenderLightFlare(light* L)
+{
+    if (!L)
+        return;
+    // :48-49 - MAIN_VIEWPORT only, and the phase target has to be up. The port has no
+    // rt_flares of its own (see below), so the target check collapses into "the HDR
+    // chain is up", which kResolveView is part of.
+    if (RImplementation.currentViewPort != MAIN_VIEWPORT)
+        return;
+    // r4_rendertarget_accum_spot.cpp:257-259, the call gate:
+    //   bool HudGlassEnabled = g_pGamePersistent->GetHudGlassEnabled();
+    //   if (L->flags.bFlare && ((HudGlassEnabled && ps_r2_postscreen_flags.test(R_FLAG_HUD_MASK)
+    //                           && ps_r2_flares == 2) || ps_r2_flares == 1))
+    //       render_flare(L);
+    if (!L->flags.bFlare)
+        return;
+    if (!g_pGamePersistent)
+        return;
+    const bool hudGlass = g_pGamePersistent->GetHudGlassEnabled();
+    const bool gate = (hudGlass && ps_r2_postscreen_flags.test(R_FLAG_HUD_MASK) && ps_r2_flares == 2) ||
+        ps_r2_flares == 1;
+    if (!gate)
+        return;
+    if (!EnsureLightFlareProgram() || !EnsureLightFlareTextures())
+        return;
+
+    // :53-55 - the vector from the camera to the light and its length.
+    Fvector vLightDir, vecX, vecY, vecSx, vecSy;
+    vLightDir.sub(L->position, Device.vCameraPosition);
+    const float fDistance = vLightDir.magnitude();
+
+    // :59-69 - the effective camera basis: right / top / direction columns.
+    Fmatrix matEffCamPos;
+    matEffCamPos.identity();
+    matEffCamPos.i.set(Device.vCameraRight);
+    matEffCamPos.j.set(Device.vCameraTop);
+    matEffCamPos.k.set(Device.vCameraDirection);
+    Fvector vecDir = { 0.0f, 0.0f, 1.0f };
+    matEffCamPos.transform_dir(vecDir);
+    vecDir.normalize();
+
+    // :72-78 - the screen X axis and the screen Y axis off it.
+    vecX.set(1.0f, 0.0f, 0.0f);
+    matEffCamPos.transform_dir(vecX);
+    vecX.normalize();
+    vecY.crossproduct(vecX, vecDir);
+
+    // :80-92 - visibility: one ray from the camera to the light, and the light fades in
+    // with BLEND_DEC_SPEED when nothing is in the way, out with BLEND_INC_SPEED when
+    // something is. blend_lerp(cur, tgt, speed, dt) moves cur toward tgt at
+    // speed*dt per second.
+    vLightDir.normalize();
+    float cur_dist = fDistance;
+    RayPickLightFlare(Device.vCameraPosition, vLightDir, cur_dist);
+    const float vis = ((fDistance - cur_dist) > 0.2f) ? 0.0f : 1.0f;
+    {
+        const float tgt = vis;
+        const float speed = (tgt > L->fBlend) ? BLEND_INC_SPEED : BLEND_DEC_SPEED;
+        L->fBlend += (tgt - L->fBlend) * (speed * Device.fTimeDelta);
+    }
+    clamp(L->fBlend, 0.0f, 1.0f);
+    vLightDir.normalize();
+    if (L->fBlend <= EPS_L)
+        return;
+
+    // :95-100 - behind the camera, nothing to draw.
+    const Fvector vecLight = L->position;
+    const float fDot = vLightDir.dotproduct(vecDir);
+    if (fDot <= 0.01f)
+        return;
+
+    // :102-120 - the sun gradient: the quad fades out between 0.5 and 2.5 of the
+    // half-screen coordinate, and grows with the distance to the light.
+    Fvector scr_pos;
+    Device.mFullTransform.transform(scr_pos, vecLight);
+    float kx = 1, ky = 1;
+    const float sun_blend = 0.5f;
+    const float sun_max = 2.5f;
+    scr_pos.y *= -1.0;
+    if (_abs(scr_pos.x) > sun_blend)
+        kx = ((sun_max - (float)_abs(scr_pos.x))) / (sun_max - sun_blend);
+    if (_abs(scr_pos.y) > sun_blend)
+        ky = ((sun_max - (float)_abs(scr_pos.y))) / (sun_max - sun_blend);
+    float fGradientValue = 0;
+    if (!((_abs(scr_pos.x) > sun_max) || (_abs(scr_pos.y) > sun_max)))
+        fGradientValue = kx * ky * L->fBlend;
+    vecSx.mul(vecX, fGradientValue * (1.f + 0.02f * fDistance) * 3.f);
+    vecSy.mul(vecY, fGradientValue * (1.f + 0.02f * fDistance) * 3.f);
+
+    // :121-123 - the vertex colour is the light colour premultiplied by the gradient and
+    // by fBlend a second time, exactly as the reference writes it.
+    Fcolor color = L->color;
+    color.mul_rgba(fGradientValue * L->fBlend);
+    const u32 c = color.get();
+
+    FlareVertex verts[4];
+    // :127-134 - the four corners, FVF::LIT's (position, color, tc). The reference
+    // locks 4 vertices of g_flare.stride() and renders 2 triangles (:154); the index
+    // pattern is FVF::QuadIB, the one dxLensFlareRender.cpp:204 uses for the same
+    // geometry.
+    verts[0].pos.set(vecLight.x + vecSx.x - vecSy.x, vecLight.y + vecSx.y - vecSy.y, vecLight.z + vecSx.z - vecSy.z);
+    verts[0].uv.set(0.f, 0.f); verts[0].color = c;
+    verts[1].pos.set(vecLight.x + vecSx.x + vecSy.x, vecLight.y + vecSx.y + vecSy.y, vecLight.z + vecSx.z + vecSy.z);
+    verts[1].uv.set(0.f, 1.f); verts[1].color = c;
+    verts[2].pos.set(vecLight.x - vecSx.x - vecSy.x, vecLight.y - vecSx.y - vecSy.y, vecLight.z - vecSx.z - vecSy.z);
+    verts[2].uv.set(1.f, 0.f); verts[2].color = c;
+    verts[3].pos.set(vecLight.x - vecSx.x + vecSy.x, vecLight.y - vecSx.y + vecSy.y, vecLight.z - vecSx.z + vecSy.z);
+    verts[3].uv.set(1.f, 1.f); verts[3].color = c;
+
+    bgfx_transient_vertex_buffer_t tvb;
+    bgfx_transient_index_buffer_t tib;
+    if (!bgfx_alloc_transient_buffers(&tvb, &s_lightFlareLayout, 4, &tib, 6, false))
+        return;
+    memcpy(tvb.data, verts, sizeof(verts));
+    static const u16 indices[6] = { 0, 1, 2, 2, 1, 3 };
+    memcpy(tib.data, indices, sizeof(indices));
+
+    // :144-149 - the intensity that becomes flare_params.x: full strength between 5 and
+    // 100 units, fading out as the light comes within 5 of the camera.
+    float intensity = 0.0f;
+    if (cur_dist > 5.0f)
+        intensity = smoothstep(5.0f, 100.0f, cur_dist);
+    else
+        intensity = 1.0f - smoothstep(2.0f, 5.0f, cur_dist);
+
+    // Target. The reference binds rt_flares here (r4_rendertarget.h, cleared once per
+    // frame by phase_flares at r4_rendertarget_phase_combine.cpp:683) and combine_2
+    // adds it: `img += flares.xyz * flares.a` (r3/combine_2_naa.ps:147-152, bound as
+    // s_flares in blender_combine.cpp:74). This port has no s_flares input in
+    // combine_2 - the shaders are read-only - so the billboard is drawn additively into
+    // the lit HDR target instead, i.e. into the same accumulator the accum_spot volume
+    // it shadows has just written, which then goes through the identical tonemap. The
+    // blend is the effects_lensflare.s:8 SRCALPHA/ONE either way and zb(false,false)
+    // (:10) is BGFX_STATE_DEPTH_TEST_ALWAYS with no depth write.
+    const bgfx_view_id_t view = bgfxHDR::kAccumView;
+    bgfx_set_view_transform(view, Device.mView.m, Device.mProject.m);
+    const uint64_t st = BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A |
+        BGFX_STATE_DEPTH_TEST_ALWAYS |
+        BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA, BGFX_STATE_BLEND_ONE);
+    bgfx_set_transform(s_identity, 1);
+    bgfx_set_state(st, 0);
+    bgfx_set_transient_vertex_buffer(0, &tvb, 0, 4);
+    bgfx_set_transient_index_buffer(&tib, 0, 6);
+    bgfx_set_texture(0, s_lightFlareGlow, s_lightFlareGlowTex, 0);
+    bgfx_set_texture(1, s_lightFlareFlare, s_lightFlareFlareTex, 0);
+    bgfx_set_texture(2, s_lightFlareDirt, s_lightFlareDirtTex, 0);
+    // The shader clips on the depth at tc2 (:49), so the position G-buffer has to be
+    // bound - effects_lensflare.s:16 "$user$position".
+    bgfx_set_texture(3, s_lightFlarePosition, bgfxHDR::GetPositionTexture(), 0);
+    const float params[4] = { intensity, L->flags.bFlare ? 1.f : 0.f, 0.f, 0.f };
+    bgfx_set_uniform(s_lightFlareParams, params, 1);
+    const float flareColor[4] = { L->color.r, L->color.g, L->color.b, L->color.a };
+    bgfx_set_uniform(s_lightFlareColor, flareColor, 1);
+    bgfx_submit(view, s_lightFlareProgram, 0, BGFX_DISCARD_ALL);
 }
 
 // bgfxFlareRender
@@ -365,4 +654,26 @@ void bgfxLensFlareRender::OnDeviceDestroy()
             bgfx_destroy_texture(it->second);
     s_textures.clear();
     s_layoutReady = false;
+
+    // The light flare pair (CRenderTarget::render_flare).
+    if (bgfxIsValid(s_lightFlareProgram))
+        bgfx_destroy_program(s_lightFlareProgram);
+    s_lightFlareProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t* flareUniforms[6] = { &s_lightFlareGlow, &s_lightFlareFlare,
+        &s_lightFlareDirt, &s_lightFlarePosition, &s_lightFlareParams, &s_lightFlareColor };
+    for (int i = 0; i < 6; i++)
+    {
+        if (bgfxIsValid(*flareUniforms[i]))
+            bgfx_destroy_uniform(*flareUniforms[i]);
+        *flareUniforms[i] = BGFX_INVALID_HANDLE;
+    }
+    bgfx_texture_handle_t* flareTextures[3] = { &s_lightFlareGlowTex, &s_lightFlareFlareTex,
+        &s_lightFlareDirtTex };
+    for (int i = 0; i < 3; i++)
+    {
+        if (bgfxIsValid(*flareTextures[i]))
+            bgfx_destroy_texture(*flareTextures[i]);
+        *flareTextures[i] = BGFX_INVALID_HANDLE;
+    }
+    s_lightFlareLayoutReady = false;
 }
