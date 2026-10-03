@@ -3,6 +3,9 @@
 
 #include "bgfxWallMarks.h"
 #include "bgfxHDR.h"
+#include "bgfxRenderCompat.h"
+#include "SkeletonCustom.h"
+#include "../bgfxUIShader.h"
 #include "../bgfxShaderCompiler.h"
 
 #include "../../../xrEngine/IGame_Level.h"
@@ -10,6 +13,9 @@
 #include "../../../xrcdb/Frustum.h"
 
 #include <vector>
+#include <string>
+#include <map>
+#include <unordered_map>
 #include <cstring>
 
 namespace bgfxWallMarks
@@ -27,6 +33,13 @@ namespace
 		Fvector2	uv;
 	};
 
+	// CKinematics::RenderWallmark (SkeletonCustom.cpp:774-778) streams world-space
+	// FVF::LIT straight into the caller's buffer - p, color, t and nothing else -
+	// which is this layout verbatim, so a skeleton batch is memcpy'd into the
+	// transient vertex buffer with no conversion, exactly like the reference
+	// handing the same array to RCache.Vertex.Unlock.
+	static_assert(sizeof(FVF::LIT) == sizeof(Vertex), "wallmark vertex layouts must match");
+
 	struct StaticWallmark
 	{
 		Fsphere			bounds;
@@ -35,10 +48,33 @@ namespace
 		bgfx_texture_handle_t	texture;
 	};
 
+	// WallmarksEngine.cpp:16-24, wm_slot. The reference keys the slot by
+	// ref_shader; a port ref_shader has no texture at all (see
+	// RegisterShaderTexture), and one shader maps to exactly one texture here,
+	// so the resolved bgfx handle is the same key with the payload attached.
+	struct SkeletonSlot
+	{
+		bgfx_texture_handle_t					texture;
+		xr_vector<intrusive_ptr<CSkeletonWallmark> >	items;
+	};
+
 	// ---- state ----
 	xr_vector<StaticWallmark*>	s_pool;
 	xr_vector<StaticWallmark*>	s_items;
+	xr_vector<SkeletonSlot*>	s_skelSlots;
 	xrCriticalSection		s_lock;
+
+	// ref_shader identity -> wallmark texture. Keyed by the Shader* so the lookup
+	// at render time is a plain pointer hash on wm->Shader(); the name is kept
+	// because resptrcode_shader::create discards it.
+	struct ShaderTexEntry
+	{
+		std::string				name;
+		bgfx_texture_handle_t	texture;
+	};
+	std::unordered_map<const void*, ShaderTexEntry>	s_shaderTex;
+	// texture name -> the one ref_shader minted for it (see RefShaderForTexture).
+	std::map<std::string, ref_shader>				s_refShaderCache;
 
 	Fvector			s_normal;
 	CFrustum		s_clipper;
@@ -74,8 +110,14 @@ namespace
 		}
 
 		std::vector<u8> vsBlob, psBlob;
+		// wmark_ps.sc, not simple_ps.sc: it is r3/simple.ps verbatim (r3/wmark.vs
+		// is paired with r3/simple.ps by r3/effects_wallmarkmult.s) but with the
+		// $input list widened to the three varyings wmark_vs.sc actually writes.
+		// bgfx rejects the program outright when vertex outputs and fragment
+		// inputs differ (bgfx_p.h:6218), and wmark_vs.sc writes v_texcoord0,
+		// v_color0 and v_fog.
 		if (!bgfxShaderCompileFile("wmark_vs.sc", 'v', vsBlob) ||
-		    !bgfxShaderCompileFile("simple_ps.sc", 'f', psBlob))
+		    !bgfxShaderCompileFile("wmark_ps.sc", 'f', psBlob))
 		{
 			LogError("[BGFX] Wallmark program build failed");
 			return false;
@@ -273,7 +315,7 @@ namespace
 	// =========================================================================
 	// submit
 	// =========================================================================
-	void SubmitBatch(bgfx_texture_handle_t tex, const Vertex* verts, u32 count)
+	void SubmitBatch(bgfx_texture_handle_t tex, const void* verts, u32 count)
 	{
 		if (!count || !bgfxIsValid(tex))
 			return;
@@ -300,7 +342,7 @@ namespace
 			if (!bgfx_alloc_transient_buffers(&tvb, &s_layoutDesc, nV, &tib, nI, false))
 				return;
 
-			memcpy(tvb.data, verts + done, (size_t)nV * sizeof(Vertex));
+			memcpy(tvb.data, (const u8*)verts + (size_t)done * sizeof(Vertex), (size_t)nV * sizeof(Vertex));
 			u16* idx = (u16*)tib.data;
 			for (u32 i = 0; i < nI; i++) idx[i] = (u16)i;
 
@@ -351,97 +393,256 @@ void AddWallmark(CDB::TRI* pTri, const Fvector* pVerts, const Fvector& contact_p
 }
 
 void Clear()
-{
-	s_lock.Enter();
-	for (StaticWallmark* W : s_items)
-		static_wm_destroy(W);
-	s_items.clear();
-	for (StaticWallmark* W : s_pool)
-		xr_delete(W);
-	s_pool.clear();
-	s_lock.Leave();
-}
+	{
+		s_lock.Enter();
+		for (StaticWallmark* W : s_items)
+			static_wm_destroy(W);
+		s_items.clear();
+		for (StaticWallmark* W : s_pool)
+			xr_delete(W);
+		s_pool.clear();
+		for (SkeletonSlot* S : s_skelSlots)
+			xr_delete(S);
+		s_skelSlots.clear();
+		s_shaderTex.clear();
+		s_refShaderCache.clear();
+		s_lock.Leave();
+	}
 
-void Render()
-{
-	if (!EnsureProgram() || !bgfxIsValid(s_prog))
-		return;
-	if (s_items.empty())
-		return;
-
-	// CRenderTarget::phase_wallmarks binds the albedo as the only colour target
-	// and leaves the other G-buffer slots unbound, so the multiply reaches the
-	// albedo and nothing else (r4_rendertarget_phase_combine.cpp:794-799).
-	bgfx_frame_buffer_handle_t fb = bgfxHDR::GetWallmarkFrameBuffer();
-	if (!bgfxIsValid(fb))
-		return;
-	bgfx_set_view_frame_buffer(bgfxHDR::kWallmarkView, fb);
-
+	// One draw call per texture, in first-seen order - the reference's
+	// wm_slot loop (WallmarksEngine.cpp:366-399) batches by shader the same way.
 	struct Batch
 	{
 		bgfx_texture_handle_t	tex;
-		xr_vector<Vertex>	verts;
+		xr_vector<Vertex>	verts;		// static wallmarks
+		xr_vector<FVF::LIT>	lit;		// skeleton wallmarks, straight from RenderWallmark
 	};
-	xr_vector<Batch> batches;
 
-	s_lock.Enter();
-
-	const float dt = Device.fTimeDelta;
-	for (auto it = s_items.begin(); it != s_items.end(); )
+	u32 FindOrAddBatch(xr_vector<Batch>& batches, bgfx_texture_handle_t tex)
 	{
-		StaticWallmark* W = *it;
-		const float dst = Device.vCameraPosition.distance_to_sqr(W->bounds.P);
-		const float ssa = (dst > 0.0001f) ? (W->bounds.R * W->bounds.R) / dst : 1.f;
-
-		if (ssa >= kSsaClip)
-		{
-			// static_wm_render: grey mark, alpha = 1 - ttl/TTL (fresh marks
-			// are fully applied, ageing ones fade towards neutral grey).
-			float a = 1.f - (W->ttl / kWallmarkTTL);
-			clamp(a, 0.f, 1.f);
-			const u32 aC = (u32)iFloor(a * 255.f);
-			const u32 color = (aC << 24) | (128u << 16) | (128u << 8) | 128u;
-
-			u32 bi = (u32)batches.size();
-			for (u32 i = 0; i < batches.size(); i++)
-				if (batches[i].tex.idx == W->texture.idx) { bi = i; break; }
-			if (bi == (u32)batches.size())
-			{
-				Batch nb;
-				nb.tex = W->texture;
-				batches.push_back(nb);
-			}
-
-			xr_vector<Vertex>& dstv = batches[bi].verts;
-			for (const Vertex& v : W->verts)
-			{
-				Vertex out = v;
-				out.color = color;
-				dstv.push_back(out);
-			}
-
-			W->ttl -= 0.1f * dt;	// visible wallmarks fade much slower
-		}
-		else
-		{
-			W->ttl -= dt;
-		}
-
-		if (W->ttl <= EPS)
-		{
-			static_wm_destroy(W);
-			*it = s_items.back();
-			s_items.pop_back();
-		}
-		else
-		{
-			++it;
-		}
+		for (u32 i = 0; i < batches.size(); i++)
+			if (batches[i].tex.idx == tex.idx)
+				return i;
+		Batch nb;
+		nb.tex = tex;
+		batches.push_back(nb);
+		return (u32)batches.size() - 1;
 	}
 
-	for (Batch& b : batches)
-		SubmitBatch(b.tex, b.verts.data(), (u32)b.verts.size());
+	void Render()
+	{
+		if (!EnsureProgram() || !bgfxIsValid(s_prog))
+			return;
+		if (s_items.empty() && s_skelSlots.empty())
+			return;
 
+		// CRenderTarget::phase_wallmarks binds the albedo as the only colour target
+		// and leaves the other G-buffer slots unbound, so the multiply reaches the
+		// albedo and nothing else (r4_rendertarget_phase_combine.cpp:794-799).
+		bgfx_frame_buffer_handle_t fb = bgfxHDR::GetWallmarkFrameBuffer();
+		if (!bgfxIsValid(fb))
+			return;
+		bgfx_set_view_frame_buffer(bgfxHDR::kWallmarkView, fb);
+
+		xr_vector<Batch> batches;
+
+		s_lock.Enter();
+
+		const float dt = Device.fTimeDelta;
+		for (auto it = s_items.begin(); it != s_items.end(); )
+		{
+			StaticWallmark* W = *it;
+			const float dst = Device.vCameraPosition.distance_to_sqr(W->bounds.P);
+			const float ssa = (dst > 0.0001f) ? (W->bounds.R * W->bounds.R) / dst : 1.f;
+
+			if (ssa >= kSsaClip)
+			{
+				// static_wm_render: grey mark, alpha = 1 - ttl/TTL (fresh marks
+				// are fully applied, ageing ones fade towards neutral grey).
+				float a = 1.f - (W->ttl / kWallmarkTTL);
+				clamp(a, 0.f, 1.f);
+				const u32 aC = (u32)iFloor(a * 255.f);
+				const u32 color = (aC << 24) | (128u << 16) | (128u << 8) | 128u;
+
+				xr_vector<Vertex>& dstv = batches[FindOrAddBatch(batches, W->texture)].verts;
+				for (const Vertex& v : W->verts)
+				{
+					Vertex out = v;
+					out.color = color;
+					dstv.push_back(out);
+				}
+
+				W->ttl -= 0.1f * dt;	// visible wallmarks fade much slower
+			}
+			else
+			{
+				W->ttl -= dt;
+			}
+
+			if (W->ttl <= EPS)
+			{
+				static_wm_destroy(W);
+				*it = s_items.back();
+				s_items.pop_back();
+			}
+			else
+			{
+				++it;
+			}
+		}
+
+		// Skeleton wallmarks, WallmarksEngine.cpp:402-443. They are not owned
+		// here: CKinematics keeps every live CSkeletonWallmark and re-registers
+		// it each frame from CalculateWallmarks, so the slot list is drained
+		// again at the end of the pass exactly as the reference does
+		// (slot->skeleton_items.clear(), WallmarksEngine.cpp:441).
+		for (SkeletonSlot* S : s_skelSlots)
+		{
+			if (S->items.empty())
+				continue;
+
+			xr_vector<FVF::LIT>& dstv = batches[FindOrAddBatch(batches, S->texture)].lit;
+
+			for (intrusive_ptr<CSkeletonWallmark>& wref : S->items)
+			{
+				intrusive_ptr<CSkeletonWallmark> W = wref;
+				if (!W)
+					continue;
+
+				const float dst = Device.vCameraPosition.distance_to_sqr(W->m_Bounds.P);
+				const float ssa = (dst > 0.0001f) ? (W->m_Bounds.R * W->m_Bounds.R) / dst : 1.f;
+				if (ssa < kSsaClip)
+					continue;
+
+				// CKinematics::RenderWallmark appends wm->m_Faces.size()*3
+				// vertices and advances the pointer (SkeletonCustom.cpp:712-779).
+				// The reference bounds that with MAX_TRIS*3 and catches a throw
+				// to rewind the stream; here the batch grows to fit instead and
+				// the rewind keeps a half-written mark out of the draw.
+				const u32 base = (u32)dstv.size();
+				dstv.resize(base + W->VCount());
+				FVF::LIT* w_verts = dstv.data() + base;
+				try
+				{
+					W->Parent()->RenderWallmark(W, w_verts);
+				}
+				catch (...)
+				{
+					LogError("! Failed to render dynamic wallmark");
+					dstv.resize(base);
+				}
+			}
+			S->items.clear();
+		}
+
+		for (Batch& b : batches)
+		{
+			if (!b.verts.empty())
+				SubmitBatch(b.tex, b.verts.data(), (u32)b.verts.size());
+			if (!b.lit.empty())
+				SubmitBatch(b.tex, b.lit.data(), (u32)b.lit.size());
+		}
+
+		s_lock.Leave();
+	}
+
+// =========================================================================
+// skeleton wallmarks
+// =========================================================================
+void AddSkeletonWallmark(const intrusive_ptr<CSkeletonWallmark>& wm)
+{
+	// CWallmarksEngine::AddSkeletonWallmark (WallmarksEngine.cpp:300-317):
+	//   if (::RImplementation.phase != CRender::PHASE_NORMAL) return;
+	//   if (!::RImplementation.val_bHUD) { lock; FindSlot/AppendSlot; push_back; }
+	// CRender here has `phase` (bgfxRenderCompat.h:91) but no val_bHUD - the port
+	// has no HUD render pass at all - so the HUD half of the guard has nothing to
+	// test and is dropped rather than faked.
+	if (!wm)
+		return;
+	if (::RImplementation.phase != CRender::PHASE_NORMAL)
+		return;
+
+	bgfx_texture_handle_t tex = ShaderTexture(wm->Shader());
+	if (!bgfxIsValid(tex))
+		return;
+
+	s_lock.Enter();
+	SkeletonSlot* S = nullptr;
+	for (SkeletonSlot* it : s_skelSlots)
+		if (it->texture.idx == tex.idx) { S = it; break; }
+	if (!S)
+	{
+		S = xr_new<SkeletonSlot>();
+		S->texture = tex;
+		s_skelSlots.push_back(S);
+	}
+	S->items.push_back(wm);
 	s_lock.Leave();
+}
+
+// =========================================================================
+// ref_shader -> bgfx texture
+// =========================================================================
+ref_shader RefShaderForTexture(LPCSTR texture_name)
+{
+	static ref_shader s_empty;
+
+	if (!texture_name || !texture_name[0])
+		return s_empty;
+
+	// One ref_shader per texture name, so shader identity is per texture exactly
+	// as it is in R4 (see the header). Keyed by name, not by Shader*, because
+	// the name is what arrives from GenerateWallmark.
+	s_lock.Enter();
+	auto it = s_refShaderCache.find(texture_name);
+	if (it != s_refShaderCache.end())
+	{
+		const ref_shader& found = it->second;
+		s_lock.Leave();
+		return found;
+	}
+
+	ref_shader rs;
+	rs.create("effects\\wallmark", texture_name);
+
+	ShaderTexEntry e;
+	e.name = texture_name;
+	e.texture = BGFX_INVALID_HANDLE;
+	s_shaderTex[&*rs] = e;
+
+	s_refShaderCache[texture_name] = rs;
+	s_lock.Leave();
+	return rs;
+}
+
+bgfx_texture_handle_t ShaderTexture(const ref_shader& shader)
+{
+	if (!&*shader)
+		return BGFX_INVALID_HANDLE;
+
+	s_lock.Enter();
+	auto it = s_shaderTex.find(&*shader);
+	if (it == s_shaderTex.end())
+	{
+		s_lock.Leave();
+		return BGFX_INVALID_HANDLE;
+	}
+	// Lazy: the ref_shader is minted on the game thread the moment the bullet
+	// hits, the .dds read happens here on the render thread, once per texture.
+	if (!bgfxIsValid(it->second.texture) && !it->second.name.empty())
+	{
+		unsigned int w = 0, h = 0;
+		if (bgfxLoadWorldTexture(it->second.name.c_str(), it->second.texture, w, h))
+			LogInfo("[BGFX] Wallmark texture '%s' %ux%u h=%u",
+				it->second.name.c_str(), w, h, it->second.texture.idx);
+		else
+		{
+			it->second.texture = BGFX_INVALID_HANDLE;
+			LogError("[BGFX] Wallmark: failed to load '%s'", it->second.name.c_str());
+		}
+	}
+	const bgfx_texture_handle_t tex = it->second.texture;
+	s_lock.Leave();
+	return tex;
 }
 } // namespace bgfxWallMarks

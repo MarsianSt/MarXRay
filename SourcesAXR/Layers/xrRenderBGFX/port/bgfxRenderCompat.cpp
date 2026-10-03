@@ -35,6 +35,7 @@
 #include "../../../xrEngine/CustomHUD.h"
 #include "bgfxModelBridge.h"
 #include "bgfxHDR.h"
+#include "bgfxWallMarks.h"
 
 // Ported light database (AXR R4 1:1): CLight_DB, light, light_Package.
 #include "Light_DB.h"
@@ -366,6 +367,11 @@ ref_shader CRender::getShader(int id)
 {
 	(void)id;
 	return ref_shader();   // shader pipeline stubbed -> empty ref
+}
+
+void CRender::add_SkeletonWallmark(const intrusive_ptr<CSkeletonWallmark,intrusive_base>& wm)
+{
+	bgfxWallMarks::AddSkeletonWallmark(wm);
 }
 
 // ============================================================================
