@@ -337,6 +337,27 @@ namespace bgfxHDR
     void DestroyHDRTarget();
     bool RecreateOnResize(uint16_t _width, uint16_t _height);
     bool IsReady();
+    // True when the G-buffer depth attachment really carries a stencil plane
+    // (D24S8 / D32FS8). Every stencil state in the frame is gated on it: with a
+    // plain D24 target bgfx accepts bgfx_set_stencil but nothing tests it, so an
+    // unguarded D3DCMP_LESSEQUAL mask would reject the whole frame. False means
+    // "keep the shader-side fallback", not "broken".
+    bool HasHdrStencil();
+    // The two stencil states the reference sets around the lit image, expressed on
+    // the AXR calls they replace (both in CBackend, R_Backend.h):
+    //   StencilWriteScene()  r4_rendertarget_phase_scene.cpp:105 -
+    //       set_Stencil(TRUE, D3DCMP_ALWAYS, 0x01, 0xff, 0x7f,
+    //                   D3DSTENCILOP_KEEP, D3DSTENCILOP_REPLACE, D3DSTENCILOP_KEEP)
+    //   StencilMaskLit()     r4_rendertarget_phase_combine.cpp:178 -
+    //       set_Stencil(TRUE, D3DCMP_LESSEQUAL, 0x01, 0xff, 0x00)  "stencil >= 1"
+    // and StencilOff() for the set_Stencil(FALSE) that ends each of them. The write
+    // mask is widened from 0x7f to 0xff on purpose: the reference's 0x7f leaves bit 7
+    // for the light-marker IDs R4 packs into the same plane afterwards
+    // (dwLightMarkerID | 0x80, r4_rendertarget_accum_direct.cpp:276), and this port
+    // has no light-marker pass to make room for.
+    void StencilWriteScene();
+    void StencilMaskLit();
+    void StencilOff();
     bool BindScene();
     // Stage-2 lighting resolve. Reads the G-buffer the scene views wrote and
     // fills the lit HDR target. Returns false (drawing nothing) when the program

@@ -359,6 +359,64 @@ typedef struct bgfx_caps {
 #define BGFX_STATE_BLEND_FUNC(_src, _dst)     BGFX_STATE_BLEND_FUNC_SEPARATE(_src, _dst, _src, _dst)
 #define BGFX_STATE_BLEND_ALPHA                BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA, BGFX_STATE_BLEND_INV_SRC_ALPHA)
 
+// Stencil state (must match bgfx defines.h exactly). Passed to bgfx_set_stencil
+// as a front/back pair, NOT folded into the 64-bit bgfx_set_state word - bgfx
+// keeps stencil out of the state bits and in m_draw.m_stencil instead.
+#define BGFX_STENCIL_FUNC_REF_SHIFT               0
+#define BGFX_STENCIL_FUNC_REF_MASK                UINT32_C(0x000000ff)
+#define BGFX_STENCIL_FUNC_REF(v) ( ( (uint32_t)(v)<<BGFX_STENCIL_FUNC_REF_SHIFT )&BGFX_STENCIL_FUNC_REF_MASK)
+
+#define BGFX_STENCIL_FUNC_RMASK_SHIFT             8
+#define BGFX_STENCIL_FUNC_RMASK_MASK              UINT32_C(0x0000ff00)
+#define BGFX_STENCIL_FUNC_RMASK(v) ( ( (uint32_t)(v)<<BGFX_STENCIL_FUNC_RMASK_SHIFT )&BGFX_STENCIL_FUNC_RMASK_MASK)
+
+#define BGFX_STENCIL_NONE                         UINT32_C(0x0000ff00)
+#define BGFX_STENCIL_MASK                         UINT32_C(0xffffffff)
+
+#define BGFX_STENCIL_TEST_LESS                    UINT32_C(0x00010000)
+#define BGFX_STENCIL_TEST_LEQUAL                  UINT32_C(0x00020000)
+#define BGFX_STENCIL_TEST_EQUAL                   UINT32_C(0x00030000)
+#define BGFX_STENCIL_TEST_GEQUAL                  UINT32_C(0x00040000)
+#define BGFX_STENCIL_TEST_GREATER                 UINT32_C(0x00050000)
+#define BGFX_STENCIL_TEST_NOTEQUAL                UINT32_C(0x00060000)
+#define BGFX_STENCIL_TEST_NEVER                   UINT32_C(0x00070000)
+#define BGFX_STENCIL_TEST_ALWAYS                  UINT32_C(0x00080000)
+#define BGFX_STENCIL_TEST_SHIFT                   16
+#define BGFX_STENCIL_TEST_MASK                    UINT32_C(0x000f0000)
+
+#define BGFX_STENCIL_OP_FAIL_S_ZERO               UINT32_C(0x00000000)
+#define BGFX_STENCIL_OP_FAIL_S_KEEP               UINT32_C(0x00100000)
+#define BGFX_STENCIL_OP_FAIL_S_REPLACE            UINT32_C(0x00200000)
+#define BGFX_STENCIL_OP_FAIL_S_INCR               UINT32_C(0x00300000)
+#define BGFX_STENCIL_OP_FAIL_S_INCRSAT            UINT32_C(0x00400000)
+#define BGFX_STENCIL_OP_FAIL_S_DECR               UINT32_C(0x00500000)
+#define BGFX_STENCIL_OP_FAIL_S_DECRSAT            UINT32_C(0x00600000)
+#define BGFX_STENCIL_OP_FAIL_S_INVERT             UINT32_C(0x00700000)
+#define BGFX_STENCIL_OP_FAIL_S_SHIFT              20
+#define BGFX_STENCIL_OP_FAIL_S_MASK               UINT32_C(0x00f00000)
+
+#define BGFX_STENCIL_OP_FAIL_Z_ZERO               UINT32_C(0x00000000)
+#define BGFX_STENCIL_OP_FAIL_Z_KEEP               UINT32_C(0x01000000)
+#define BGFX_STENCIL_OP_FAIL_Z_REPLACE            UINT32_C(0x02000000)
+#define BGFX_STENCIL_OP_FAIL_Z_INCR               UINT32_C(0x03000000)
+#define BGFX_STENCIL_OP_FAIL_Z_INCRSAT            UINT32_C(0x04000000)
+#define BGFX_STENCIL_OP_FAIL_Z_DECR               UINT32_C(0x05000000)
+#define BGFX_STENCIL_OP_FAIL_Z_DECRSAT            UINT32_C(0x06000000)
+#define BGFX_STENCIL_OP_FAIL_Z_INVERT             UINT32_C(0x07000000)
+#define BGFX_STENCIL_OP_FAIL_Z_SHIFT              24
+#define BGFX_STENCIL_OP_FAIL_Z_MASK               UINT32_C(0x0f000000)
+
+#define BGFX_STENCIL_OP_PASS_Z_ZERO               UINT32_C(0x00000000)
+#define BGFX_STENCIL_OP_PASS_Z_KEEP               UINT32_C(0x10000000)
+#define BGFX_STENCIL_OP_PASS_Z_REPLACE            UINT32_C(0x20000000)
+#define BGFX_STENCIL_OP_PASS_Z_INCR               UINT32_C(0x30000000)
+#define BGFX_STENCIL_OP_PASS_Z_INCRSAT            UINT32_C(0x40000000)
+#define BGFX_STENCIL_OP_PASS_Z_DECR               UINT32_C(0x50000000)
+#define BGFX_STENCIL_OP_PASS_Z_DECRSAT            UINT32_C(0x60000000)
+#define BGFX_STENCIL_OP_PASS_Z_INVERT             UINT32_C(0x70000000)
+#define BGFX_STENCIL_OP_PASS_Z_SHIFT              28
+#define BGFX_STENCIL_OP_PASS_Z_MASK               UINT32_C(0xf0000000)
+
 // Texture flags (combined with sampler flags in bgfx_create_texture_2d)
 #define BGFX_TEXTURE_NONE                         UINT64_C(0x0000000000000000)
 #define BGFX_TEXTURE_RT                           UINT64_C(0x0000001000000000)
@@ -547,6 +605,12 @@ void bgfx_request_screen_shot(bgfx_frame_buffer_handle_t _handle, const char* _f
 
 // Immediate mode (default encoder) functions
 void bgfx_set_state(uint64_t _state, uint32_t _rgba);
+// Stencil test / op state, front and back face. BGFX_STENCIL_NONE disables the
+// test; the encoder keeps the value until the next call. Backed by
+// bgfx.idl.inl:1138 -> bgfx::setStencil (bgfx.cpp:6782) -> Encoder::setStencil
+// (bgfx_p.h:3893), which stores it in m_draw.m_stencil - the renderers apply it
+// in the D3D11/VK/GL state block, so a D24S8/D32FS8 attachment has to back it.
+void bgfx_set_stencil(uint32_t _fstencil, uint32_t _bstencil);
 uint32_t bgfx_set_transform(const void* _mtx, uint16_t _num);
 void bgfx_set_transient_vertex_buffer(uint8_t _stream, const bgfx_transient_vertex_buffer_t* _tvb, uint32_t _startVertex, uint32_t _numVertices);
 void bgfx_set_transient_index_buffer(const bgfx_transient_index_buffer_t* _tib, uint32_t _startIndex, uint32_t _numIndices);

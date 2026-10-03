@@ -25,6 +25,41 @@ typedef IDirect3DBaseTexture9		ID3DBaseTexture;
 typedef ID3DVertexBuffer	ID3DVertexBuffer;
 typedef ID3DIndexBuffer		ID3DIndexBuffer;
 
+// ---- comparison functions (_D3DCMPFUNC, d3d.h, values load-bearing) ----
+// CBackend::set_Stencil takes one of these as its second argument, exactly as
+// r4.h does - the ported call sites (light_vis.cpp:82 D3DCMP_LESSEQUAL,
+// r4_rendertarget_phase_scene.cpp:105 D3DCMP_ALWAYS,
+// r4_rendertarget_accum_direct.cpp:608 D3DCMP_LESSEQUAL / :615 D3DCMP_EQUAL)
+// pass the enum, not a bool.
+enum _D3DCMPFUNC : unsigned int
+{
+	D3DCMP_NEVER			= 1,
+	D3DCMP_LESS				= 2,
+	D3DCMP_EQUAL			= 3,
+	D3DCMP_LESSEQUAL		= 4,
+	D3DCMP_GREATER			= 5,
+	D3DCMP_NOTEQUAL		= 6,
+	D3DCMP_GEQUAL			= 7,
+	D3DCMP_ALWAYS			= 8,
+	D3DCMP_FORCE_DWORD		= 0x7fffffff
+};
+
+// ---- stencil operations (_D3DSTENCILOP, d3d.h, values load-bearing) ----
+// The three trailing set_Stencil arguments are the fail-stencil, fail-depth and
+// pass-depth op, in that order (D3DStencilOp extends D3DRenderOp).
+enum _D3DSTENCILOP : unsigned int
+{
+	D3DSTENCILOP_KEEP		= 1,
+	D3DSTENCILOP_ZERO		= 2,
+	D3DSTENCILOP_REPLACE	= 3,
+	D3DSTENCILOP_INCRSAT	= 4,
+	D3DSTENCILOP_DECRSAT	= 5,
+	D3DSTENCILOP_INVERT		= 6,
+	D3DSTENCILOP_INCR		= 7,
+	D3DSTENCILOP_DECR		= 8,
+	D3DSTENCILOP_FORCE_DWORD= 0x7fffffff
+};
+
 // ---- fixed-function light types (d3d9types.h _D3DLIGHTTYPE, values 1:1) ----
 // Read by Light_DB.cpp out of "$level$/build.lights", so the values are
 // load-bearing against the baked level format, not just names.

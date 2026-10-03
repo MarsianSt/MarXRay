@@ -2435,6 +2435,16 @@ extern "C"
 		}
 
 		// pass 1: opaque / alpha-tested / transparent world geometry
+		// The G-buffer pass stamps the coverage mask into the scene depth's stencil
+		// plane, 1:1 with r4_rendertarget_phase_scene.cpp:105 -
+		// set_Stencil(TRUE, D3DCMP_ALWAYS, 0x01, 0xff, 0x7f, D3DSTENCILOP_KEEP,
+		// D3DSTENCILOP_REPLACE, D3DSTENCILOP_KEEP) - which is what the lighting
+		// resolve and the accumulators then gate on ("stencil >= 1",
+		// r4_rendertarget_phase_combine.cpp:178). The write mask is widened 0x7f ->
+		// 0xff because this port has no light-marker pass to reserve bit 7 for.
+		// Pass 2 below draws into the distortion mask instead and must not stamp,
+		// hence the one call per pass rather than a frame-wide one.
+		bgfxHDR::StencilWriteScene();
 		s_worldDecalPass = false;
 		++s_worldFrameMarker;
 		for (IRenderVisual* V0 : RImplementation.Visuals)
@@ -2455,6 +2465,7 @@ extern "C"
 		//   Skipped entirely when the level has no space-warp geometry, which is
 		//   the common case and costs one shader-name test per visual.
 		{
+			bgfxHDR::StencilOff();
 			s_worldDistortPass = true;
 			++s_worldFrameMarker;
 			for (IRenderVisual* V0 : RImplementation.Visuals)
@@ -2468,6 +2479,10 @@ extern "C"
 		}
 
 		// pass 3: projected decals (wallmark blend/multiply), on top of base surfaces
+		// Decals are drawn onto base surfaces that pass 1 already stamped, and they
+		// pass the same depth test, so they re-stamp the same 0x01 the reference
+		// would - harmless and consistent with the pass-1 state.
+		bgfxHDR::StencilWriteScene();
 		s_worldDecalPass = true;
 		++s_worldFrameMarker;
 		for (IRenderVisual* V0 : RImplementation.Visuals)
@@ -2478,6 +2493,10 @@ extern "C"
 			bgfxWorldDrawVisual(v, g_worldDiag);
 		}
 		s_worldDecalPass = false;
+		// Everything past this point is either a G-buffer writer that must not stamp
+		// (the sky, the particles) or a full-screen pass over the finished scene. The
+		// lighting resolve re-arms the mask itself in BindLightingView.
+		bgfxHDR::StencilOff();
 
 		static u32 s_worldFrames = 0;
 		++s_worldFrames;

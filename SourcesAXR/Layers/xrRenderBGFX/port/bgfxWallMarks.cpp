@@ -311,9 +311,10 @@ namespace
 			// CULL_CCW of phase_wallmarks (r4_rendertarget_phase_combine.cpp:802) is
 			// the same cull the level pass runs with, and the world program in this
 			// port states no cull bit either, so the wallmark pass leaves it off too.
-			// The stencil test of the phase (LESSEQUAL 0x01, "geometry is here") has no
-			// counterpart here: this port's G-buffer depth is a plain D24 without a
-			// stencil plane, and the depth test rejects the same pixels.
+			// The stencil test of the phase (LESSEQUAL 0x01, "geometry is here",
+			// r4_rendertarget_phase_combine.cpp:801) is a READ - write mask 0x00 - so
+			// it needs no per-draw state here; the depth test already rejects the same
+			// pixels, and the plane itself is stamped by the world pass above.
 			const uint64_t st = BGFX_STATE_WRITE_RGB
 				| BGFX_STATE_DEPTH_TEST_LEQUAL
 				| BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_DST_COLOR, BGFX_STATE_BLEND_SRC_COLOR)

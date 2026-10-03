@@ -332,6 +332,15 @@ namespace
     // for exactly that reason (common_functions.h:23-33). See CreateHDRTarget.
     bgfx_texture_format_t s_genericFormat = BGFX_TEXTURE_FORMAT_RGBA8;
     bgfx_texture_format_t s_depthFormat = BGFX_TEXTURE_FORMAT_D24;
+    // The G-buffer's own depth-stencil format, and whether it really carries the
+    // stencil plane. AXR's rt_DepthStencil is D24S8 (r4_R_render_target.cpp) and the
+    // reference leans on that plane: the G-buffer pass stamps 0x01 per lit pixel
+    // (r4_rendertarget_phase_scene.cpp:105) and the combine masks on "stencil >= 1"
+    // (r4_rendertarget_phase_combine.cpp:178). s_hdrDepthFormat is separate from
+    // s_depthFormat on purpose - the sun / spot shadow maps want plain depth and
+    // would pay 4 bytes per texel for an unused plane.
+    bgfx_texture_format_t s_hdrDepthFormat = BGFX_TEXTURE_FORMAT_D24S8;
+    bool s_hdrStencilOk = false;
 
     bgfx_frame_buffer_handle_t s_lum64Fb = BGFX_INVALID_HANDLE;
     bgfx_frame_buffer_handle_t s_lum8Fb = BGFX_INVALID_HANDLE;
@@ -3726,21 +3735,31 @@ namespace bgfxHDR
             }
         }
 
-        s_depthFormat = BGFX_TEXTURE_FORMAT_D24;
-        if (!IsTextureSupported(s_depthFormat))
+        s_hdrDepthFormat = BGFX_TEXTURE_FORMAT_D24S8;
+        s_hdrStencilOk = IsTextureSupported(s_hdrDepthFormat);
+        if (!s_hdrStencilOk)
         {
-            LogInfo("[BGFX] HDR target: D24 unavailable, using D24S8");
-            s_depthFormat = BGFX_TEXTURE_FORMAT_D24S8;
-            if (!IsTextureSupported(s_depthFormat))
+            LogInfo("[BGFX] HDR target: D24S8 unavailable, trying D32FS8");
+            s_hdrDepthFormat = BGFX_TEXTURE_FORMAT_D32FS8;
+            s_hdrStencilOk = IsTextureSupported(s_hdrDepthFormat);
+        }
+        if (!s_hdrStencilOk)
+        {
+            // No depth-stencil plane on this backend. Fall back to plain depth so
+            // the pipeline still runs; every stencil mask below is then skipped
+            // (HasHdrStencil(), the same guard the combine and the cascade split use),
+            // because testing a plane that does not exist would reject everything.
+            LogInfo("[BGFX] HDR target: no depth-stencil format, falling back to D24 (stencil masks disabled)");
+            s_hdrDepthFormat = BGFX_TEXTURE_FORMAT_D24;
+            if (!IsTextureSupported(s_hdrDepthFormat))
             {
-                LogInfo("[BGFX] HDR target: D24S8 unavailable, using D32FS8");
-                s_depthFormat = BGFX_TEXTURE_FORMAT_D32FS8;
-                if (!IsTextureSupported(s_depthFormat))
-                {
-                    LogError("[BGFX] HDR target: no supported depth format");
-                    return false;
-                }
+                LogError("[BGFX] HDR target: no supported depth format");
+                return false;
             }
+        }
+        else
+        {
+            LogInfo("[BGFX] HDR target: depth format %d (stencil available)", (int)s_hdrDepthFormat);
         }
 
         // Packed G-buffer (stage 1): AXR f_deffer::position
@@ -3765,7 +3784,7 @@ namespace bgfxHDR
         s_hdrColor = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
         s_hdrPosition = bgfx_create_texture_2d(_width, _height, false, 1, s_positionFormat, colorFlags, nullptr, 0);
         s_hdrGbuf = bgfx_create_texture_2d(_width, _height, false, 1, s_gbufFormat, colorFlags, nullptr, 0);
-        s_hdrDepth = bgfx_create_texture_2d(_width, _height, false, 1, s_depthFormat, depthFlags, nullptr, 0);
+        s_hdrDepth = bgfx_create_texture_2d(_width, _height, false, 1, s_hdrDepthFormat, depthFlags, nullptr, 0);
         // Lit HDR target (stage 2). Same size and format as attachment 0 so the
         // luminance chain and the combine can treat it as a drop-in replacement,
         // but a separate texture: the resolve samples attachment 0 / 1 / 2 and
@@ -3845,10 +3864,15 @@ namespace bgfxHDR
 
         s_width = _width;
         s_height = _height;
-        // Resolve target: one colour attachment, no depth - the pass covers the
-        // whole viewport and tests nothing.
-        bgfx_texture_handle_t litAttachment[1] = { s_hdrLit };
-        s_hdrLitFb = bgfx_create_frame_buffer_from_handles(1, litAttachment, false);
+        // Resolve target: one colour attachment plus the scene depth, which is
+        // there for its stencil plane only - the pass writes no depth
+        // (BGFX_STATE_WRITE_Z is absent from its state) and tests none
+        // (no BGFX_STATE_DEPTH_TEST_* either); what it reads is the ">= 1"
+        // coverage mask BindLightingView sets. This is the reference's own shape:
+        // phase_accumulator.cpp:10 and r4_rendertarget_phase_combine.cpp:143-145
+        // bind HW.pBaseZB / rt_DepthStencil to rt_Accumulator and rt_Generic_0.
+        bgfx_texture_handle_t litAttachment[2] = { s_hdrLit, s_hdrDepth };
+        s_hdrLitFb = bgfx_create_frame_buffer_from_handles(2, litAttachment, false);
         if (!bgfxIsValid(s_hdrLitFb))
         {
             LogError("[BGFX] Lighting resolve framebuffer create failed (%ux%u)", _width, _height);
@@ -3856,14 +3880,14 @@ namespace bgfxHDR
             DestroyTextures();
             return false;
         }
-        // rt_Accumulator target: one colour attachment, no depth. The reference
-        // binds the scene depth to it (phase_accumulator.cpp:10 u_setrt(rt_Accumulator,
-        // NULL,NULL,HW.pBaseZB)) so the cascade volumes are occluded by the scene, but
-        // the accumulators here are full-screen and already reject a pixel no
-        // G-buffer writer covered, so the depth attachment would be a second copy of
-        // the same test.
-        bgfx_texture_handle_t accumAttachment[1] = { s_hdrAccum };
-        s_hdrAccumFb = bgfx_create_frame_buffer_from_handles(1, accumAttachment, false);
+        // rt_Accumulator target: one colour attachment plus the scene depth, bound for
+        // its stencil plane - the reference does exactly this
+        // (phase_accumulator.cpp:10 u_setrt(rt_Accumulator, NULL,NULL,HW.pBaseZB))
+        // so the accumulations are confined to the pixels the G-buffer pass
+        // stamped, which is the set_Stencil(TRUE, D3DCMP_LESSEQUAL, 0x01, 0xff,
+        // 0x00) at :53.
+        bgfx_texture_handle_t accumAttachment[2] = { s_hdrAccum, s_hdrDepth };
+        s_hdrAccumFb = bgfx_create_frame_buffer_from_handles(2, accumAttachment, false);
         if (!bgfxIsValid(s_hdrAccumFb))
         {
             LogError("[BGFX] Accumulator framebuffer create failed (%ux%u)", _width, _height);
@@ -3873,8 +3897,8 @@ namespace bgfxHDR
         }
         // Ambient target: same shape, written by hmodel_ps.sc and read back by the
         // final sum.
-        bgfx_texture_handle_t ambientAttachment[1] = { s_hdrAmbient };
-        s_hdrAmbientFb = bgfx_create_frame_buffer_from_handles(1, ambientAttachment, false);
+        bgfx_texture_handle_t ambientAttachment[2] = { s_hdrAmbient, s_hdrDepth };
+        s_hdrAmbientFb = bgfx_create_frame_buffer_from_handles(2, ambientAttachment, false);
         if (!bgfxIsValid(s_hdrAmbientFb))
         {
             LogError("[BGFX] Ambient framebuffer create failed (%ux%u)", _width, _height);
@@ -4015,6 +4039,31 @@ namespace bgfxHDR
         return bgfxIsValid(s_hdrFb) && s_width != 0 && s_height != 0;
     }
 
+    bool HasHdrStencil()
+    {
+        return s_hdrStencilOk && IsReady();
+    }
+
+    void StencilWriteScene()
+    {
+        if (!HasHdrStencil())
+            return;
+        RCache.set_Stencil(TRUE, D3DCMP_ALWAYS, 0x01, 0xff, 0xff,
+            D3DSTENCILOP_KEEP, D3DSTENCILOP_REPLACE, D3DSTENCILOP_KEEP);
+    }
+
+    void StencilMaskLit()
+    {
+        if (!HasHdrStencil())
+            return;
+        RCache.set_Stencil(TRUE, D3DCMP_LESSEQUAL, 0x01, 0xff, 0x00);
+    }
+
+    void StencilOff()
+    {
+        RCache.set_Stencil(FALSE);
+    }
+
     bool BindScene()
     {
         if (!IsReady() || !EnsureCombineProgram())
@@ -4034,7 +4083,11 @@ namespace bgfxHDR
         // geometry wrote (sky, clouds) and the AXR fog branch leaves them alone
         // (length(P) = 0 => fog = saturate(0 * w + fog_params.x) = 0). The same
         // zero is what marks an unwritten attachment.
-        bgfx_set_view_clear(kSceneView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x000000ff, 1.0f, 0);
+        bgfx_set_view_clear(kSceneView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH | BGFX_CLEAR_STENCIL, 0x000000ff, 1.0f, 0);
+        // The stencil argument of the clear is 0, i.e. "no G-buffer writer covered
+        // this pixel yet" - the same meaning the reference gives the plane when
+        // r4_R_render.cpp:220 clears rt_DepthStencil at the top of the frame. It is
+        // what makes the ">= 1" mask in BindLightingView reject the sky.
         bgfx_set_view_mode(kSceneView, BGFX_VIEW_MODE_SEQUENTIAL);
         bgfx_touch(kSceneView);
         bgfx_set_view_rect(kSceneFxView, 0, 0, s_width, s_height);
@@ -4152,6 +4205,11 @@ namespace bgfxHDR
         };
         bgfx_set_view_transform(kShadowView, s_identity, s_sunMatrix.m);
         bgfx_touch(kShadowView);
+        // r2_R_sun.cpp:729 has no stencil here (phase_smap_D.cpp:45 and
+        // phase_smap_S.cpp:27 both say set_Stencil(FALSE)), and the map's own
+        // attachment is plain D24 - the scene plane must stay untouched, since the
+        // G-buffer pass has not run yet this frame.
+        StencilOff();
 
         s_shadowPassActive = true;
         s_sunMatrixValid = true;
@@ -4363,6 +4421,8 @@ namespace bgfxHDR
         // belongs to. s_spotSmapGroup is seeded with a value no smap_ID can take so the
         // first light always opens its own atlas.
         s_spotSmapGroup = 0xffff;
+        // phase_smap_S.cpp:27 - no stencil on the atlas, same reason as the sun map.
+        StencilOff();
 
         s_spotSmapActive = true;
         return true;
@@ -4463,19 +4523,29 @@ namespace bgfxHDR
     // for that map the pre-cascade bias pair is the reference's own value - which is the
     // pair applied here.
     //
-    // Two things are still missing for the cascade arm, and neither is a constant:
-    //   1. the caster fit. compute_caster_model_fixed needs FixedConvexVolume (the
-    //      468-line r4_R_sun_support.h), sun::ray and the per-cascade cull frustum, and
-    //      the port's world pass walks the frame's visuals once (bgfxRenderCompat.cpp
-    //      pass 0) instead of once per cascade.
-    //   2. the cascade split itself. r4_rendertarget_accum_direct.cpp:586-608 gives
-    //      NEAR and MIDDLE D3DCMP_GREATEREQUAL plus a stencil write of 0xFE, and lets FAR
-    //      through only where that stencil is still clear (:598-602 st_mask 0x00,
-    //      st_pass D3DSTENCILOP_KEEP). bgfx has no stencil plane here - R_Backend.h:171-187
-    //      declares set_Stencil inert for exactly that reason - so without it the far
-    //      pass would add over the pixels the near pass already lit.
-    // Both are left out rather than approximated: a three-map draw with neither would
-    // double-count the sun over the near field.
+    // Half of this is now unblocked and half is not. The stencil plane exists
+    // (s_hdrDepthFormat, StencilWriteScene / StencilMaskLit, and CBackend::set_Stencil
+    // is a real bgfx_set_stencil again), so item 2's "bgfx has no stencil plane" is
+    // no longer the reason. What is still missing, and why, is:
+    //   1. the caster fit. compute_caster_model_fixed (r2_R_sun.cpp:1175) needs
+    //      FixedConvexVolume - the 468-line r4_R_sun_support.h - plus the `sun::ray`
+    //      type it is written against. Neither r4_R_sun.h nor r2_R_sun.h is in
+    //      archive_sourse (only r2_R_sun.cpp and the header-only r4_R_sun_support.h
+    //      are), so `namespace sun`, LIGHT_XFORM::ray, the m_sun_cascades struct and
+    //      its reset_chain semantics are all unavailable: the archived call sites
+    //      (r2_R_sun.cpp:1118-1127, :1175, :1183) show the field names but not the
+    //      types or the volume construction. Porting the header alone would give a
+    //      470-line translation unit nothing can call.
+    //   2. the shape of the accumulation. r4_rendertarget_accum_direct.cpp:586-608
+    //      does not mask a full-screen draw - it draws 8 vertices / 16 indices
+    //      (:609), i.e. the cascade volume itself, into rt_Accumulator with the scene
+    //      depth attached, under D3DCMP_GREATEREQUAL for NEAR/MIDDLE and a
+    //      dwLightMarkerID stencil. This port's accumulator pass is a full-screen
+    //      triangle (AllocResolveTriangle) with no depth, so there is no volume draw
+    //      to hang that split on. Additive accumulation of three per-cascade uniform
+    //      sets would double-count the sun over the near field.
+    // Both are left out rather than approximated. A three-map draw without them is
+    // strictly worse than the single SE_SUN_FAR map this port renders.
     void SetShadowUniforms()
     {
         if (!bgfxIsValid(s_shadowMat) || !bgfxIsValid(s_shadowParams) || !s_sunMatrixValid)
@@ -4594,6 +4664,12 @@ namespace bgfxHDR
         // is fed exactly as the resolve's is.
         bgfx_set_view_transform(kSsaoView, Device.mView.m, Device.mProject.m);
         bgfx_touch(kSsaoView);
+        // The occlusion target carries no depth attachment, so there is no stencil
+        // plane to test here - and the reference agrees: :29 does
+        // set_Stencil(FALSE) before the pass, which is why its :16-17 clear is
+        // unconditional. Stated explicitly because the encoder's stencil state
+        // survives from the G-buffer pass that ran just before this one.
+        StencilOff();
 
         bgfx_transient_vertex_buffer_t tvb;
         bgfx_alloc_transient_vertex_buffer(&tvb, 3, &s_ssaoLayout);
@@ -4713,6 +4789,18 @@ namespace bgfxHDR
         bgfx_set_view_mode(_view, BGFX_VIEW_MODE_SEQUENTIAL);
         bgfx_set_view_transform(_view, Device.mView.m, Device.mProject.m);
         bgfx_touch(_view);
+        // The "lit image" mask, 1:1 with the two places the reference sets it
+        // before its accumulators and its combine:
+        //   r4_rendertarget_phase_accumulator.cpp:46 stamps 0x01 into the plane,
+        //   :53 then gates every accumulator draw on it, and
+        //   r4_rendertarget_phase_combine.cpp:178 does the same for combine_1 -
+        //   all three are set_Stencil(TRUE, D3DCMP_LESSEQUAL, 0x01, 0xff, 0x00),
+        //   commented "stencil should be >= 1". This is the hardware form of the
+        //   mask; the shader-side dot(P, P) < 1e-6 early-out of
+        //   combine_1_nomsaa_ps.sc:171 is what the port had instead, and it keys
+        //   on the position G-buffer being unwritten rather than on the coverage the
+        //   reference actually masks on.
+        StencilMaskLit();
     }
 
     // The three G-buffer taps every one of the four programs starts from, plus the
@@ -4994,6 +5082,12 @@ namespace bgfxHDR
         bgfx_set_texture(4, s_ambientSampler, s_hdrAmbient, 0);
         bgfx_submit(kResolveView, s_resolveProgram, 0, BGFX_DISCARD_ALL);
         s_resolveOk = true;
+        // The lit mask is the last stencil state the frame sets: everything after
+        // this view (the combine, the post chain, the UI) is a full-screen pass
+        // that has to run over the sky pixels the mask just rejected, so the test
+        // is switched off here - r4_R_render.cpp:443 and
+        // r4_rendertarget_phase_combine.cpp:154 do the same before the combine.
+        StencilOff();
         return true;
     }
 

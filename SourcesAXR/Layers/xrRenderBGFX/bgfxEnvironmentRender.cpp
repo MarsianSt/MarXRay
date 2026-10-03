@@ -504,6 +504,12 @@ void bgfxEnvironmentRender::RenderSky(CEnvironment &env)
             bgfx_set_texture(0, s_sky0, mix->sky_a, 0);
             bgfx_set_texture(1, s_sky1, mix->sky_b, 0);
             bgfx_set_texture(2, s_skyTonemap, tonemapTex, 0);
+            // r4_rendertarget_phase_combine.cpp:154 sets no stencil on the sky and
+            // the clouds, and :178's ">= 1" mask then leaves the sky unlit - which
+            // is exactly what has to happen here, where the sky is a G-buffer writer
+            // instead of a post-combine overlay. So the plane must still read 0 on
+            // every pixel the cube covers.
+            bgfxHDR::StencilOff();
             bgfx_submit(kSkyView, s_skyProg, 0, BGFX_DISCARD_ALL);
             bgfx_set_transform(s_identityXform, 1);
         }
@@ -579,6 +585,7 @@ void bgfxEnvironmentRender::RenderClouds(CEnvironment &env)
     bgfx_set_texture(0, s_clouds0, mix->clouds_a, 0);
     bgfx_set_texture(1, s_clouds1, mix->clouds_b, 0);
     bgfx_set_texture(2, s_cloudsTonemap, tonemapTex, 0);
+    bgfxHDR::StencilOff();
     bgfx_submit(kSkyView, s_cloudsProg, 0, BGFX_DISCARD_ALL);
 }
 
