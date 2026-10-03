@@ -362,6 +362,15 @@ public:
         // combine_1.ps:114-166). Falls back to the unlit attachment 0 when the
         // resolve is unavailable, so the frame never breaks.
         bgfxHDR::ResolvePass();
+        // SSFX indirect light (AXR CRenderTarget::phase_ssfx_il,
+        // r4_rendertarget_phase_ssao.cpp:163-300, reached from
+        // r4_rendertarget_phase_combine.cpp:131-135 under `o.ssfx_il &&
+        // ps_ssfx_il.y > 0`). The IL plus four blurs, out of the position G-buffer
+        // and the accumulator the resolve just filled. Its result is produced but not
+        // consumed yet - the reference binds it to the combine as ssfx_il and none
+        // of the port's combine shaders sample that name, and shaders/ is read-only
+        // here; GetSsfxIlTexture() is the handle a future combine asks for.
+        bgfxHDR::SsfxIlPass();
         // combine_1 (r4_rendertarget_phase_combine.cpp:299-316, blender_combine.cpp:14-61):
         // the fog, the sky blend and tonemap() over the lit image. Writes BOTH halves of
         // the split-HDR pair - low into rt_Generic_0, high into rt_Generic_1 - as the two
@@ -397,6 +406,11 @@ public:
         // ones still go through the deferred G-buffer (Blender_Particle.cpp:126).
         bgfxParticles::SetForwardFrameBuffer(bgfxHDR::GetForwardFrameBuffer());
         bgfxParticles::RenderForwardPass();
+        // rt_ssfx_prevPos = rt_Position (r4_rendertarget_phase_combine.cpp:368-369):
+        // the position history the next frame's ssfx_il temporal blend disoccludes
+        // against (ssfx_il.ps:151/:157). The reference does it with CopyResource
+        // right here, between the rain last pass and render_forward.
+        bgfxHDR::SsfxPrevPosPass();
         // Screen-space sunshafts (AXR CRenderTarget::phase_sunshafts,
         // r4_rendertarget_phase_combine.cpp:448-452): mask + three blur passes +
         // final combine over the combined image, under the reference gate. Draws
@@ -412,6 +426,21 @@ public:
         // post AA (2 FXAA / 3 DLAA / 4 SMAA), which is why SMAAPass below gates on it
         // too and why the two can never both run.
         bgfxHDR::FxaaPass((u16)Device.dwWidth, (u16)Device.dwHeight);
+        // Anomaly bloom (AXR CRenderTarget::phase_ssfx_bloom,
+        // r4_rendertarget_phase_bloom.cpp:342-509): sixteen passes under the
+        // reference gate `o.ssfx_bloom && o.dx11_ss_bloom` and MAIN_VIEWPORT
+        // (r4_rendertarget_phase_combine.cpp:496-502), where o.dx11_ss_bloom is
+        // R4FLAG_SS_BLOOM - a flag the port does not set by default, so the block
+        // is off here exactly as it is in the reference build. Its output is
+        // produced but not consumed yet (see the note on SsfxIlPass above).
+        bgfxHDR::SsfxBloomPass((u16)Device.dwWidth, (u16)Device.dwHeight);
+        // Depth of field (AXR CRenderTarget::phase_dof,
+        // xrRender/rendertarget_phase_dof.cpp:3-77), the last member of the same
+        // reference block: gated on R4FLAG_SSS_ADDON AND R2FLAG_DOF
+        // (r4_rendertarget_phase_combine.cpp:489 / :508-509), neither of which the
+        // port sets by default. Draws nothing when gated off, and the rain drops
+        // below then read the pre-DOF image as before.
+        bgfxHDR::DofPass((u16)Device.dwWidth, (u16)Device.dwHeight);
         // Screen-space rain drops on the HUD glass (AXR PhaseRainDrops,
         // r4_rendertarget_phase_combine.cpp:548-549): refracts the combine LDR
         // ahead of SMAA when the eased rain factor is above zero, draws nothing

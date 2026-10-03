@@ -623,18 +623,47 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kReservedVolumetricView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kReservedVolumetricView);
 
-    // DOF placeholder (AXR r4_rendertarget_phase_dof.cpp, bend GrassNegron -
-    // Holger DOF pass). The DOF block is still in the backlog, but its id 28
-    // sits between the sunshafts (27) and rain-drops (29) slots, and the order
-    // array below has to list every id in [0, count) exactly once
-    // (bgfx_p.h setViewOrder: entry k IS the internal slot of raw view id k).
-    // A missing id displaces the slots above it, so views submitted later -
-    // the PP present, the UI - land in the wrong buckets. Draws nothing.
-    bgfx_set_view_frame_buffer(bgfxHDR::kReservedDofView, BGFX_INVALID_HANDLE);
-    bgfx_set_view_rect(bgfxHDR::kReservedDofView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
-    bgfx_set_view_clear(bgfxHDR::kReservedDofView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
-    bgfx_set_view_mode(bgfxHDR::kReservedDofView, BGFX_VIEW_MODE_SEQUENTIAL);
-    bgfx_touch(bgfxHDR::kReservedDofView);
+    // DOF (AXR CRenderTarget::phase_dof, xrRender/rendertarget_phase_dof.cpp:3-77).
+    // The reserved id 28 is now the real one: bgfxHDR::DofPass rebinds it to rt_dof
+    // and submits only under the reference gate (R4FLAG_SSS_ADDON and R2FLAG_DOF,
+    // r4_rendertarget_phase_combine.cpp:489 / :508-509), so the view stays in the
+    // order either way and draws nothing when gated off. It sits after the FXAA slot
+    // and before the rain drops, which is the reference's position in the SSS block.
+    bgfx_set_view_frame_buffer(bgfxHDR::kDofView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kDofView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kDofView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kDofView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kDofView);
+
+    // SSFX indirect light (AXR CRenderTarget::phase_ssfx_il) and its rt_ssfx_prevPos
+    // refresh, plus the Anomaly bloom (CRenderTarget::phase_ssfx_bloom). One view
+    // per DRAW, not per target: the IL blur ping-pong and the bloom's 13 targets
+    // interleave, and bgfx flushes a view as one unit, so two draws sharing a target
+    // have to sit in different order[] slots to keep the reference's pass order.
+    // Every view stays bound here so the order table holds each id exactly once;
+    // the passes rebind them to their real targets and submit only under their
+    // reference gates.
+    const bgfx_view_id_t ssfxViews[] =
+    {
+        bgfxHDR::kSsfxIlView, bgfxHDR::kSsfxIlBlur1View, bgfxHDR::kSsfxIlBlur2View,
+        bgfxHDR::kSsfxIlBlur3View, bgfxHDR::kSsfxIlBlur4View, bgfxHDR::kSsfxPrevPosView,
+        bgfxHDR::kSsfxBloomBuildView, bgfxHDR::kSsfxBloomLensView,
+        bgfxHDR::kSsfxBloomLensBlurAView, bgfxHDR::kSsfxBloomLensBlurBView,
+        bgfxHDR::kSsfxBloomDown2View, bgfxHDR::kSsfxBloomDown4View,
+        bgfxHDR::kSsfxBloomDown8View, bgfxHDR::kSsfxBloomDown16View,
+        bgfxHDR::kSsfxBloomDown32View, bgfxHDR::kSsfxBloomDown64View,
+        bgfxHDR::kSsfxBloomUp32View, bgfxHDR::kSsfxBloomUp16View,
+        bgfxHDR::kSsfxBloomUp8View, bgfxHDR::kSsfxBloomUp4View,
+        bgfxHDR::kSsfxBloomUp2View, bgfxHDR::kSsfxBloomCombineView,
+    };
+    for (const bgfx_view_id_t view : ssfxViews)
+    {
+        bgfx_set_view_frame_buffer(view, BGFX_INVALID_HANDLE);
+        bgfx_set_view_rect(view, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+        bgfx_set_view_clear(view, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(view, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_touch(view);
+    }
 
     // Screen-space rain drops on the HUD glass (AXR PhaseRainDrops). The view
     // always exists in the order so the pass order stays stable;
@@ -778,11 +807,22 @@ void bgfxRenderDeviceRender::Begin()
     const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSpotSmapView, bgfxHDR::kSunMinmaxView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
         bgfxHDR::kWallmarkView, bgfxHDR::kSkyView,
         bgfxHDR::kSsaoView, bgfxHDR::kAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
+        // SSFX indirect light (AXR CRenderTarget::phase_ssfx_il, reached from
+        // r4_rendertarget_phase_combine.cpp:131-135): the IL and its four blurs, one
+        // view per draw. It runs after the resolve because it reads rt_Accumulator
+        // (s_accumulator) and rt_Position, and before the combine because the
+        // reference binds its result to the combine as ssfx_il (blender_combine.cpp:45).
+        bgfxHDR::kSsfxIlView, bgfxHDR::kSsfxIlBlur1View, bgfxHDR::kSsfxIlBlur2View,
+        bgfxHDR::kSsfxIlBlur3View, bgfxHDR::kSsfxIlBlur4View,
         bgfxHDR::kCombineView,
         bgfxHDR::kBloomBuildView,
         bgfxHDR::kLuminance64View, bgfxHDR::kLuminance8View, bgfxHDR::kLuminance1View,
         bgfxHDR::kBloomBlurHView, bgfxHDR::kBloomBlurVView,
-        bgfxHDR::kRainView, bgfxHDR::kForwardView,
+        bgfxHDR::kRainView,
+        // rt_ssfx_prevPos = rt_Position, r4_rendertarget_phase_combine.cpp:368-369 -
+        // after the rain last pass (:365) and before render_forward (:374-388).
+        bgfxHDR::kSsfxPrevPosView,
+        bgfxHDR::kForwardView,
         bgfxHDR::kReservedVolumetricView,
         bgfxHDR::kDistortView,
         bgfxHDR::kCombine2View,
@@ -792,7 +832,24 @@ void bgfxRenderDeviceRender::Begin()
         // r4_rendertarget_phase_combine.cpp:448-452 sunshafts, :454-460 FXAA,
         // :548-549 rain drops.
         bgfxHDR::kFxaaView,
-        bgfxHDR::kReservedDofView, bgfxHDR::kRainDropsView,
+        // Anomaly bloom (AXR CRenderTarget::phase_ssfx_bloom,
+        // r4_rendertarget_phase_bloom.cpp:342-509, reached from
+        // r4_rendertarget_phase_combine.cpp:496-502 inside the R4FLAG_SSS_ADDON
+        // block): its sixteen draws in the reference's pass order, one view each.
+        // The block starts here - phase_blur's pyramid (pp_blur_ps.sc) is the one
+        // member the port has not built, and it feeds the bloom's s_scene rather
+        // than standing between the two.
+        bgfxHDR::kSsfxBloomBuildView, bgfxHDR::kSsfxBloomLensView,
+        bgfxHDR::kSsfxBloomLensBlurAView, bgfxHDR::kSsfxBloomLensBlurBView,
+        bgfxHDR::kSsfxBloomDown2View, bgfxHDR::kSsfxBloomDown4View,
+        bgfxHDR::kSsfxBloomDown8View, bgfxHDR::kSsfxBloomDown16View,
+        bgfxHDR::kSsfxBloomDown32View, bgfxHDR::kSsfxBloomDown64View,
+        bgfxHDR::kSsfxBloomUp32View, bgfxHDR::kSsfxBloomUp16View,
+        bgfxHDR::kSsfxBloomUp8View, bgfxHDR::kSsfxBloomUp4View,
+        bgfxHDR::kSsfxBloomUp2View, bgfxHDR::kSsfxBloomCombineView,
+        // DOF (AXR CRenderTarget::phase_dof), the next member of the same block
+        // (:508-509) and the last of the three here.
+        bgfxHDR::kDofView, bgfxHDR::kRainDropsView,
         bgfxHDR::kVignetteView, bgfxHDR::kFilmGrainView,
         bgfxHDR::kLutView, bgfxHDR::kChromaticView,
         // HUD block right after the flagged post block, 1:1 with

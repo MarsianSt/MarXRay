@@ -285,14 +285,24 @@ namespace bgfxHDR
     const bgfx_view_id_t kSunshaftsBlurAView = 32;
     const bgfx_view_id_t kSunshaftsBlurBView = 33;
     const bgfx_view_id_t kSunshaftsFinalView = 34;
-    // Reserved view ids for passes the port has not built yet (volumetric
-    // combine at r4_rendertarget_phase_combine.cpp:390-393, DOF/phase_pp).
-    // kReservedVolumetricView IS in order[] next to kSunshaftsView because the
+    // Reserved view id for the volumetric combine
+    // (r4_rendertarget_phase_combine.cpp:390-393), the one remaining pass the
+    // port has not built. It IS in order[] next to kSunshaftsView because the
     // order table has to hold every id in [0, count) exactly once; it draws
-    // nothing yet. Whoever builds one of the remaining passes defines its
-    // k...View here and inserts it into order[] at its reference slot.
+    // nothing yet. Whoever builds it defines its k...View here and inserts it
+    // into order[] at its reference slot.
     const bgfx_view_id_t kReservedVolumetricView = 26;
-    const bgfx_view_id_t kReservedDofView = 28;
+    // Depth of field (AXR CRenderTarget::phase_dof, xrRender/
+    // rendertarget_phase_dof.cpp:3-77, driven by blender_dof.cpp and reached from
+    // r4_rendertarget_phase_combine.cpp:508-509 inside the R4FLAG_SSS_ADDON
+    // block). The id is the reserved 28 and the order[] slot between the FXAA
+    // view (41) and the rain drops (29) is already the reference's: the DOF
+    // sits in the SSS block, which the reference runs after FXAA
+    // (:454-460) and before the rain drops (:548-549). One view, one draw: the
+    // reference's second element (blender_dof.cpp:29-37, "post_processing") is
+    // the CopyResource back into rt_Generic_0 that PpPass/SMAAPass replace, so
+    // the pass publishes its own target instead - see DofPass below.
+    const bgfx_view_id_t kDofView = 28;
 
     // Binds the shadow-map view, its sun transform and its clear, then lets the
     // caller re-walk the world with bgfxWorldShadowPass() on. Returns false when
@@ -550,6 +560,50 @@ namespace bgfxHDR
     // into its own target right after combine_2 - the only place a full-screen pass
     // can still see the SVP frame - and the SVP view then samples it.
     const bgfx_view_id_t kCutView = 49;
+    // ---- The three screen-space blocks whose shaders the port already ships and
+    // whose C++ did not call (ssfx_il, phase_dof above, ssfx_bloom) ----
+    //
+    // SSFX indirect light (AXR CRenderTarget::phase_ssfx_il,
+    // r4_rendertarget_phase_ssao.cpp:163-300, driven by blender_blur.cpp:264-307,
+    // reached from r4_rendertarget_phase_combine.cpp:131-135). Five draws plus the
+    // rt_ssfx_prevPos refresh, and ONE VIEW PER DRAW - not per target: the blur
+    // ping-pong re-enters rt_ssfx_temp2 and rt_ssfx_temp3 alternately
+    // (:210/:232/:253/:274/:294), so two draws that share a target sit in
+    // different places of the pass order and bgfx, which binds the framebuffer per
+    // view and flushes a view as one unit, would run them both at the first one's
+    // slot - the second reading a target the first has not written yet. The same
+    // applies to the Anomaly bloom below, whose 16 draws interleave 13 targets.
+    // The ids are numbered in pass order, so order[] stays the identity.
+    const bgfx_view_id_t kSsfxIlView = 50;
+    const bgfx_view_id_t kSsfxIlBlur1View = 51;
+    const bgfx_view_id_t kSsfxIlBlur2View = 52;
+    const bgfx_view_id_t kSsfxIlBlur3View = 53;
+    const bgfx_view_id_t kSsfxIlBlur4View = 54;
+    // rt_ssfx_prevPos: the CopyResource of rt_Position at the end of phase_combine
+    // (r4_rendertarget_phase_combine.cpp:368-369), 1:1 in slot - it sits between
+    // the rain last pass (:365) and render_forward (:374-388).
+    const bgfx_view_id_t kSsfxPrevPosView = 55;
+    // Anomaly bloom (AXR CRenderTarget::phase_ssfx_bloom,
+    // r4_rendertarget_phase_bloom.cpp:342-509, driven by blender_bloom_build.cpp:
+    // the 16 stub_screen_space elements at :149, :164, :199, :212, :225, :253,
+    // :262, :272, :280, :289, :298, :322, :332, :342, :352, :362). Sixteen views,
+    // one per draw, in the reference's pass order.
+    const bgfx_view_id_t kSsfxBloomBuildView = 56;
+    const bgfx_view_id_t kSsfxBloomLensView = 57;
+    const bgfx_view_id_t kSsfxBloomLensBlurAView = 58;
+    const bgfx_view_id_t kSsfxBloomLensBlurBView = 59;
+    const bgfx_view_id_t kSsfxBloomDown2View = 60;
+    const bgfx_view_id_t kSsfxBloomDown4View = 61;
+    const bgfx_view_id_t kSsfxBloomDown8View = 62;
+    const bgfx_view_id_t kSsfxBloomDown16View = 63;
+    const bgfx_view_id_t kSsfxBloomDown32View = 64;
+    const bgfx_view_id_t kSsfxBloomDown64View = 65;
+    const bgfx_view_id_t kSsfxBloomUp32View = 66;
+    const bgfx_view_id_t kSsfxBloomUp16View = 67;
+    const bgfx_view_id_t kSsfxBloomUp8View = 68;
+    const bgfx_view_id_t kSsfxBloomUp4View = 69;
+    const bgfx_view_id_t kSsfxBloomUp2View = 70;
+    const bgfx_view_id_t kSsfxBloomCombineView = 71;
     // Runs the flag-gated post block above over the combine LDR, in reference
     // order, and reports the resulting texture for the pass that follows (SMAA).
     // Reads GetPostCombineSource(), writes its own ping-pong targets, so the
@@ -621,4 +675,74 @@ namespace bgfxHDR
     // Post-process view: the last post-chain slot before the G-buffer
     // inspector - the backbuffer present lands here now, not in SMAA resolve.
     const bgfx_view_id_t kPpView = 30;
+
+    // ---- SSFX indirect light ----
+    // CRenderTarget::phase_ssfx_il (r4_rendertarget_phase_ssao.cpp:163-300) in
+    // five draws: the IL itself into rt_ssfx_temp2, then four blur passes with
+    // blur_setup.y = 0.25 / 0.5 / 0.75 / 1.0 ping-ponging rt_ssfx_temp2 and
+    // rt_ssfx_temp3 and ending back in rt_ssfx_temp2. Runs only under the
+    // reference gate `RImplementation.o.ssfx_il && ps_ssfx_il.y > 0`
+    // (r4_rendertarget_phase_combine.cpp:131-135); o.ssfx_il is the reference's
+    // `FS.exist(r3\ssfx_il.ps)` test (r4.cpp:414), which the port answers with
+    // the file it ships (ssfx_il_ps.sc), so the gate reduces to ps_ssfx_il.y > 0.
+    // Returns false (drawing nothing) when gated off or when a target or program
+    // is unavailable. The output is produced but NOT consumed yet: the reference
+    // binds it to the combine as ssfx_il (blender_combine.cpp:45), and none of
+    // the port's combine shaders sample that name - shaders/ is read-only here -
+    // so GetSsfxIlTexture() is the handle a future combine can ask for.
+    bool SsfxIlPass();
+    // rt_ssfx_prevPos = rt_Position (r4_rendertarget_phase_combine.cpp:368-369),
+    // the frame of reference the ssfx_il temporal blend disoccludes against
+    // (ssfx_il.ps:151/:157). The reference does it with CopyResource; bgfx has no
+    // blit in this C API, so it is a full-screen copy pass (copy_ps.sc over
+    // stub_screen_space_vs.sc) into a target of its own, written every frame at
+    // the reference's slot. Returns false when the target, the program or the
+    // position G-buffer is unavailable; ssfx_il then samples last frame's value,
+    // which is the same state the reference is in on the first frame.
+    bool SsfxPrevPosPass();
+    // The blurred indirect light (rt_ssfx_temp2 after the fourth blur), or an
+    // invalid handle when the phase did not run.
+    bgfx_texture_handle_t GetSsfxIlTexture();
+    // The unblurred IL of the previous frame (the reference's rt_ssfx_il), which
+    // the next SsfxIlPass reads as its temporal history.
+    bgfx_texture_handle_t GetSsfxIlHistory();
+    // rt_ssfx_prevPos for the disocclusion test; a 1x1 zero texture when the
+    // refresh pass has not run, i.e. prev_P.z == 0 and the reference's
+    // abs(1 - P.z / prev_P.z) saturates - the same degenerate first frame.
+    bgfx_texture_handle_t GetSsfxPrevPosTexture();
+
+    // ---- Depth of field ----
+    // CRenderTarget::phase_dof (xrRender/rendertarget_phase_dof.cpp:3-77,
+    // depth_of_field_ps.sc) in one draw, gated exactly as the reference does:
+    //   if (ps_r4_shaders_flags.test(R4FLAG_SSS_ADDON)) { ... if (ps_r2_ls_flags
+    //       .test(R2FLAG_DOF)) phase_dof(); }
+    // (r4_rendertarget_phase_combine.cpp:489-510). Neither flag is in the port's
+    // defaults (xrRender_console.cpp:406 ships R4FLAG_ES_ADDON only), so the pass
+    // is off by default, 1:1 with the reference build. Returns false when gated
+    // off or when a target or program is unavailable; GetPostCombineSource() then
+    // hands out the pre-DOF image and the frame stays intact.
+    bool DofPass(uint16_t _width, uint16_t _height);
+    // The DOF output when DofPass ran this frame, else the pre-DOF chain head.
+    bgfx_texture_handle_t GetDofOutput();
+
+    // ---- Anomaly bloom ----
+    // CRenderTarget::phase_ssfx_bloom (r4_rendertarget_phase_bloom.cpp:342-509)
+    // in the reference's sixteen draws: the build into rt_ssfx_bloom1, the lens
+    // build plus its two blurs, the six downsamples (/2../64), the five upsamples
+    // (back to /2) and the combine back into rt_ssfx_bloom1. Gated as at
+    // r4_rendertarget_phase_combine.cpp:496-502:
+    //   if (RImplementation.o.ssfx_bloom && RImplementation.o.dx11_ss_bloom)
+    //   { if (Render->currentViewPort == MAIN_VIEWPORT) phase_ssfx_bloom(); else
+    //       ClearRenderTargetView(rt_ssfx_bloom1); }
+    // with o.dx11_ss_bloom = ps_r4_shaders_flags.test(R4FLAG_SS_BLOOM)
+    // (r4.cpp:369) - another flag the port does not set by default - and
+    // o.ssfx_bloom the FS.exist test of r4.cpp:415, which the five shipped .sc
+    // files answer. Returns false when gated off or when a target, a program or
+    // one of the three overlay sheets is unavailable. The output is produced but
+    // not consumed yet: the reference binds it to the combine as s_ssfx_bloom
+    // (blender_combine.cpp:46) and no port combine shader samples that name.
+    bool SsfxBloomPass(uint16_t _width, uint16_t _height);
+    // The Anomaly bloom (rt_ssfx_bloom1) when SsfxBloomPass ran this frame, else an
+    // invalid handle - no pass in the port reads it yet.
+    bgfx_texture_handle_t GetSsfxBloomTexture();
 }
