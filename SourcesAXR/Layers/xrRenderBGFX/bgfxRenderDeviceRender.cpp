@@ -584,10 +584,14 @@ void bgfxRenderDeviceRender::Begin()
 
     // Forward rendering (AXR r4_rendertarget_phase_combine.cpp:374-388,
     // RImplementation.render_forward() at :386): the geometry that cannot be
-    // deferred, i.e. the mixed and additive particles. The view always exists in
-    // the order so the pass order stays stable, and no pass submits into it yet,
-    // so it draws nothing.
-    bgfx_set_view_frame_buffer(bgfxHDR::kForwardView, BGFX_INVALID_HANDLE);
+    // deferred. The view always exists in the order so the pass order stays
+    // stable. It is bound here to GetForwardFrameBuffer() - s_smaaInput +
+    // s_hdrDepth, the port's twin of the reference's rt_Generic_0 + HW.pBaseZB
+    // pair (r4_rendertarget_phase_combine.cpp:358/:374-388) - because
+    // bgfxSubmitSkinnedVisual submits forward models into it (port/
+    // bgfxRenderCompat.cpp bgfxSkinDrawMesh). Nothing else rebinds it, so the
+    // mixed/additive particle pass inherits this same target.
+    bgfx_set_view_frame_buffer(bgfxHDR::kForwardView, bgfxHDR::GetForwardFrameBuffer());
     bgfx_set_view_rect(bgfxHDR::kForwardView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
     bgfx_set_view_clear(bgfxHDR::kForwardView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
     bgfx_set_view_mode(bgfxHDR::kForwardView, BGFX_VIEW_MODE_SEQUENTIAL);

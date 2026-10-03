@@ -143,6 +143,7 @@
     <ClInclude Include="port\bgfxDetails.h" />
     <ClInclude Include="port\bgfxHDR.h" />
     <ClInclude Include="port\bgfxWallMarks.h" />
+    <ClInclude Include="port\bgfxPuddles.h" />
     <ClInclude Include="port\DetailFormat.h" />
     <ClInclude Include="port\bgfxGpuCompat.h" />
     <ClInclude Include="port\bgfxModelBridge.h" />
@@ -255,6 +256,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="port/bgfxWallMarks.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="port/bgfxPuddles.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="port/bgfxResourceManager.cpp">

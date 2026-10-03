@@ -1,4 +1,4 @@
-// World shader programs: flat-shaded static geometry for the BGFX port's
+﻿// World shader programs: flat-shaded static geometry for the BGFX port's
 // world-render pass. Level camera matrices are placed on view 0 by the
 // render device every frame (SetCacheXform), so the vertex shader only needs
 // the built-in u_modelViewProj uniform (pre-multiplied proj*view*model,
@@ -23,6 +23,9 @@ static bgfx_program_handle_t s_worldTerrainProgram = BGFX_INVALID_HANDLE;
 static bgfx_program_handle_t s_worldDistortProgram = BGFX_INVALID_HANDLE;
 static bgfx_program_handle_t s_skinProgram[4] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
 						  BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+static bgfx_program_handle_t s_forwardProgram[4] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+						  BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+static bgfx_program_handle_t s_puddlesProgram = BGFX_INVALID_HANDLE;
 
 static bool s_valid(bgfx_program_handle_t h) { return h.idx != 0xFFFF; }
 
@@ -165,4 +168,64 @@ bgfx_program_handle_t bgfxSkinProgramGet(uint32_t mode)
     if (s_valid(s_skinProgram[mode]))
         LogInfo("[BGFX] Skin program created: mode=%u id=%u", (u32)mode, s_skinProgram[mode].idx);
     return s_skinProgram[mode];
+}
+// ---------------------------------------------------------------------------
+// FORWARD blended models.
+//
+// AXR r3/model_def_lq.vs + r3/model_def_lq.ps, the pair
+// blender_deffer_model.cpp:63-76 binds for a bForward blender:
+//
+//     BOOL bForward = FALSE;
+//     if (oBlend.value && oAREF.value<16)  bForward = TRUE;
+//     if (oStrictSorting.value)             bForward = TRUE;
+//     ...
+//         case 0: case 1:
+//           vsname = psname = "model_def_lq";
+//           C.r_Pass(vsname, psname, TRUE, TRUE, FALSE, TRUE,
+//                    D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, TRUE, oAREF.value);
+//
+// iElement 0 (SE_R2_NORMAL_LQ) and 1 (SE_R2_NORMAL_HQ) spell the SAME pair,
+// which is why there is one model_def_lq and not a low/high pair. The four
+// vertHW_1W..4W specialisations are the same device as bgfxSkinProgramGet
+// above: one source, one define per mode, and the define also picks $input
+// because the vertex layouts differ.
+bgfx_program_handle_t bgfxForwardProgramGet(uint32_t mode)
+{
+    if (mode > 3)
+        return BGFX_INVALID_HANDLE;
+    if (s_valid(s_forwardProgram[mode]))
+        return s_forwardProgram[mode];
+
+    static const char* const defs[4][1] = { { "SKIN_0" }, { "SKIN_1" }, { "SKIN_2" }, { "SKIN_3" } };
+    ShaderBlob vs = CompileStage("model_def_lq_vs.sc", 'v', defs[mode], 1);
+    ShaderBlob ps = CompileStage("model_def_lq_ps.sc", 'f');
+    s_forwardProgram[mode] = BuildProgram(vs, ps);
+    if (s_valid(s_forwardProgram[mode]))
+        LogInfo("[BGFX] Forward program created: mode=%u id=%u", (u32)mode, s_forwardProgram[mode].idx);
+    return s_forwardProgram[mode];
+}
+
+// ---------------------------------------------------------------------------
+// Rain puddles.
+//
+// AXR r2/water_puddles.vs + r2/water_puddles.ps. Both reference files are
+// wrappers: the vertex stage is `#define NEED_PUDDLES` + `#include "water.vs"`
+// and the pixel stage is the same define over `waterd.ps`, so the pair IS
+// water.vs/waterd.ps with the puddle blocks live. Neither NEED_SOFT_WATER nor
+// USE_SOFT_WATER is defined, which is what keeps the soft-water depth fade out
+// of the pixel stage.
+//
+// There is ONE variant, not four: the puddle mesh is a static disc
+// (ogse_puddles.ogf), never skinned, so no SKIN_x define applies.
+bgfx_program_handle_t bgfxPuddlesProgramGet()
+{
+    if (s_valid(s_puddlesProgram))
+        return s_puddlesProgram;
+
+    ShaderBlob vs = CompileStage("water_puddles_vs.sc", 'v');
+    ShaderBlob ps = CompileStage("water_puddles_ps.sc", 'f');
+    s_puddlesProgram = BuildProgram(vs, ps);
+    if (s_valid(s_puddlesProgram))
+        LogInfo("[BGFX] Puddles program created: id=%u", s_puddlesProgram.idx);
+    return s_puddlesProgram;
 }

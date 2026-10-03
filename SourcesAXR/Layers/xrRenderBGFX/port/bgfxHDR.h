@@ -214,11 +214,14 @@ namespace bgfxHDR
     const bgfx_view_id_t kCombineView = 15;
     // Forward rendering (AXR r4_rendertarget_phase_combine.cpp:374-388,
     // RImplementation.render_forward() at :386 -> r4_R_render.cpp:617-640): the
-    // geometry that cannot be deferred - here the mixed and additive particles -
-    // drawn over the combined, tone-mapped LDR image. The reference puts it after
-    // combine_1 and before the volumetric combine and phase_bloom, which is this
-    // slot. The view is reserved and the pass is not implemented yet, so it draws
-    // nothing.
+    // geometry that cannot be deferred - here the mixed and additive particles, plus
+    // the forward BLENDED MODELS: AXR r3/model_def_lq, which
+    // blender_deffer_model.cpp:59-61 sends forward whenever
+    // (oBlend && oAREF < 16) || oStrictSorting, drawn by bgfxSkinDrawMesh
+    // (port/bgfxRenderCompat.cpp) over the combined, tone-mapped LDR image with
+    // D3DBLEND_SRCALPHA / D3DBLEND_INVSRCALPHA (blender_deffer_model.cpp:71).
+    // The reference puts it after combine_1 and before the volumetric combine and
+    // phase_bloom, which is this slot.
     const bgfx_view_id_t kForwardView = 16;
     // SMAA (AXR blender_smaa + rendertarget_phase_smaa.cpp, CryRay port of
     // iryoku SMAA ULTRA, color edge detection): edge -> blend weights ->

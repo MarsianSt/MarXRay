@@ -2,6 +2,7 @@
 #pragma hdrstop
 
 #include "bgfxRenderCompat.h"
+#include "bgfxPuddles.h"
 #include "bgfxVisualTypes.h"
 #include "bgfxVisualCompat.h"
 #include "bgfxCROS.h"
@@ -864,6 +865,38 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 	xr_map<xr_string, WorldBmmD> s_bmmdDetails;
 	bool s_bmmdDetailsReady = false;
 
+	// The MODEL blender class (CBlender_deffer_model, CLSID B_MODEL =
+	// MK_CLSID('M','O','D','E','L',' ',' ',' ') = 0x4D4F44454C202020,
+	// archive_sourse/Layers/xrRender/blenders/Blender_CLSID.h:30, macro at
+	// xrCore/clsid.h:8-9). It is the class that decides whether a model is drawn
+	// DEFERRED or FORWARD:
+	//     blender_deffer_model.cpp:59-61
+	//         BOOL bForward = FALSE;
+	//         if (oBlend.value && oAREF.value<16)  bForward = TRUE;
+	//         if (oStrictSorting.value)             bForward = TRUE;
+	// and a forward one binds r3/model_def_lq (:63-76). CBlender_BmmD - the class
+	// the detail-texture walk above reads - has NO oBlend at all
+	// (archive_sourse/Layers/xrRender/Blender_BmmD.cpp:30-40), so it is always
+	// deferred; only the model class can send a visual forward.
+	//
+	// Property order after the IBlender base (Blender.cpp:47-56: marker "General",
+	// "Priority" integer, "Strict sorting" bool, marker "Base Texture", "Name"
+	// texture, "Transform" matrix) is blender_deffer_model.cpp:43-52:
+	//     case 1: default:
+	//         xrPREAD_PROP (fs, xrPID_BOOL,    oBlend);
+	//         xrPREAD_PROP (fs, xrPID_INTEGER, oAREF);
+	//     if (version>1) xrPREAD_PROP(fs, xrPID_TOKEN, oTessellation);
+	// xrP_Integer is {value, min, max} - three u32 (xrCore/props.h), so the
+	// value is the FIRST of the 12 bytes, which is the order bgfxWorldPropSize
+	// already accounts for (type 4 -> 12, type 6 -> 4).
+	struct WorldModelBlend
+	{
+		bool blend;        // oBlend.value
+		bool strict;       // IBlender::oStrictSorting
+		u32  aref;         // oAREF.value
+	};
+	xr_map<xr_string, WorldModelBlend> s_modelBlends;
+
 	u32 bgfxWorldPropSize(u32 type)
 	{
 		switch (type)
@@ -925,6 +958,7 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 		if (lib)
 		{
 			const u64 bmmdCls = 0x426D6D446F6C6420ull; // MK_CLSID('B','m','m','D','o','l','d',' ')
+			const u64 modelCls = 0x4D4F44454C202020ull; // MK_CLSID('M','O','D','E','L',' ',' ',' ')
 			u32 chunkId = 0;
 			IReader* ch = nullptr;
 			while ((ch = lib->open_chunk_iterator(chunkId, ch)) != nullptr)
@@ -936,6 +970,55 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 				ch->advance(32 + 4); // cComputer, cTime
 				const u16 version = ch->r_u16();
 				ch->advance(2);      // struct padding
+
+				if (cls == modelCls)
+				{
+					// IBlender::Load (Blender.cpp:47-56) then
+					// CBlender_deffer_model::Load (:43-52). "Strict sorting" is
+					// read rather than skipped here - it is half of bForward -
+					// and "Priority" stays skipped because nothing downstream
+					// reads it.
+					bgfxWorldSkipProp(ch); // marker "General"
+					bgfxWorldSkipProp(ch); // "Priority"
+					WorldModelBlend mb = { false, false, 32 };
+					// "Strict sorting" is a BOOL prop (xrPID_BOOL = 6): the same
+					// type/skip-stringZ/payload shape bgfxWorldSkipProp walks.
+					{
+						const u32 t = ch->r_u32();
+						ch->skip_stringZ();
+						if (t == 6)
+							mb.strict = ch->r_u32() != 0;
+						else
+							ch->advance(int(bgfxWorldPropSize(t)));
+					}
+					bgfxWorldSkipProp(ch); // marker "Base Texture"
+					bgfxWorldSkipProp(ch); // "Name"
+					bgfxWorldSkipProp(ch); // "Transform"
+					// oBlend (BOOL) then oAREF (Integer -> value, min, max).
+					{
+						const u32 t = ch->r_u32();
+						ch->skip_stringZ();
+						if (t == 6)
+							mb.blend = ch->r_u32() != 0;
+						else
+							ch->advance(int(bgfxWorldPropSize(t)));
+					}
+					{
+						const u32 t = ch->r_u32();
+						ch->skip_stringZ();
+						if (t == 4)
+							mb.aref = ch->r_u32();
+						else
+							ch->advance(int(bgfxWorldPropSize(t)));
+					}
+					// oTessellation (TOKEN) is written when version > 1; it does
+					// not affect bForward, so it is only stepped over.
+					if (version > 1)
+						bgfxWorldSkipProp(ch);
+					s_modelBlends[cname] = mb;
+					continue;
+				}
+
 				if (cls != bmmdCls || version < 3)
 					continue;
 
@@ -960,7 +1043,31 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 			lib->close();
 		}
 		FS.r_close(F);
-		LogInfo("WORLD blenders: BmmD materials=%u", (u32)s_bmmdDetails.size());
+		LogInfo("WORLD blenders: BmmD materials=%u model blends=%u", (u32)s_bmmdDetails.size(), (u32)s_modelBlends.size());
+	}
+
+	// blender_deffer_model.cpp:59-61 - the bForward predicate, verbatim:
+	//     if (oBlend.value && oAREF.value<16)  bForward = TRUE;
+	//     if (oStrictSorting.value)             bForward = TRUE;
+	//
+	// Returns FALSE for a shader_id that is not a MODEL blender at all, which is
+	// the right answer: only CBlender_deffer_model::Compile has a forward
+	// branch, so every other class (BmmD, tree, detail, particle, ...) is
+	// deferred by construction.
+	bool bgfxWorldModelForward(u16 shader_id)
+	{
+		const char* shaderName = bgfxLevelShaderName(shader_id);
+		if (!shaderName)
+			return false;
+		// The library key is the shader name only - the same string the level's
+		// fsL_SHADERS entry is "<shader>/<textures>", so the part before the
+		// first slash is what the blender is registered under.
+		xr_string key = bgfxLevelShaderNameOnly(shaderName);
+		auto it = s_modelBlends.find(key);
+		if (it == s_modelBlends.end())
+			return false;
+		const WorldModelBlend& mb = it->second;
+		return (mb.blend && mb.aref < 16) || mb.strict;
 	}
 
 	struct WorldTerrainLayers
@@ -2302,6 +2409,12 @@ extern "C"
 		LogInfo("SHDR preload ok=%u miss=%u", preloadOk, preloadMiss);
 
 		RImplementation.load_visuals(fs);
+
+		// AXR CPuddles::Load (r3_puddles.cpp:16) reads $level$/level.puddles at
+		// level load and returns immediately when the file is absent, which is
+		// the case for every level in the game. Called after load_visuals so the
+		// model pool that loads ogse_puddles.ogf is the same one the level uses.
+		bgfxPuddlesLoad();
 	}
 	void bgfxLoadGeometry()
 	{
@@ -2644,6 +2757,70 @@ extern "C"
 	bgfx_uniform_handle_t s_skinSampler = BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t s_hemiCubePos = BGFX_INVALID_HANDLE;
 	bgfx_uniform_handle_t s_hemiCubeNeg = BGFX_INVALID_HANDLE;
+	// Forward-pair extras (r3/model_def_lq.vs / .ps). u_fogColor, u_ambient,
+	// u_hemiColor, u_sunColor and u_sunDirW already exist in this module
+	// (bgfxSetFogUniforms at :1398-1399 and the per-frame environment block in
+	// port/bgfxHDR.cpp), so only the two with no binder here are created:
+	bgfx_uniform_handle_t s_fogPlane = BGFX_INVALID_HANDLE;
+	bgfx_uniform_handle_t s_lMaterial = BGFX_INVALID_HANDLE;
+
+	// cl_fog_plane (Blender_Recorder_StandartBinding.cpp:138-162), the binder
+	// behind calc_fogging (r2/common.h:84-85, dot(w_pos, fog_plane)). The plane
+	// is built from the full transform in VIEW space, exactly as the reference
+	// does; note that model_def_lq.vs:34 feeds it a WORLD position
+	// (calc_fogging(float4(pos_w, 1))), which is the reference's own mismatch
+	// and is reproduced rather than corrected - it is the same "Anomaly" the
+	// port records at skin_ps.sc:23 ("Forward fog removed: single fog layer in
+	// combine"), and changing it here would change the alpha the pixel stage
+	// multiplies by (model_def_lq.ps:24, I.fog*I.fog*t_base.a).
+	void bgfxBindFogPlane()
+	{
+		if (!bgfxIsValid(s_fogPlane))
+			s_fogPlane = bgfx_create_uniform("u_fogPlane", BGFX_UNIFORM_TYPE_VEC4, 1);
+		if (!bgfxIsValid(s_fogPlane))
+			return;
+		float plane[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		float result[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		Fmatrix& M = Device.mFullTransform;
+		plane[0] = -(M._14 + M._13);
+		plane[1] = -(M._24 + M._23);
+		plane[2] = -(M._34 + M._33);
+		plane[3] = -(M._44 + M._43);
+		const float denom = -1.0f / _sqrt(_sqr(plane[0]) + _sqr(plane[1]) + _sqr(plane[2]));
+		for (int i = 0; i < 4; ++i)
+			plane[i] *= denom;
+		if (g_pGamePersistent && g_pGamePersistent->Environment().CurrentEnv)
+		{
+			CEnvDescriptorMixer* env = g_pGamePersistent->Environment().CurrentEnv;
+			const float A = env->fog_near;
+			const float B = 1.0f / (env->fog_far - A);
+			result[0] = -plane[0] * B;
+			result[1] = -plane[1] * B;
+			result[2] = -plane[2] * B;
+			result[3] = 1.0f - (plane[3] - A) * B;
+		}
+		bgfx_set_uniform(s_fogPlane, result, 1);
+	}
+
+	// r4.h:264-266 / :281 - the L_material the model class applies per object:
+	//     o_hemi = 0.75f*LT.get_hemi();  o_sun = 0.75f*LT.get_sun();
+	//     RCache.hemi.set_material(o_hemi, o_sun, 0, (mtl+.5f)/4.f);
+	// CROS_impl's unscaled get_hemi()/get_sun() are 1.0, so the reference's
+	// effective weights are 0.75/0.75 - which is what calc_model_lq_lighting
+	// multiplies the hemi and the sun terms by (r2/common.h:87). The port's
+	// bgfxCROS carries the hemi CUBE only, not these two scalars, so the
+	// reference's own default light balance is bound. .w (xmaterial) is unused
+	// by this pair.
+	void bgfxBindLMaterial()
+	{
+		if (!bgfxIsValid(s_lMaterial))
+			s_lMaterial = bgfx_create_uniform("u_lMaterial", BGFX_UNIFORM_TYPE_VEC4, 1);
+		if (bgfxIsValid(s_lMaterial))
+		{
+			const float lm[4] = { 0.75f, 0.75f, 0.0f, 0.0f };
+			bgfx_set_uniform(s_lMaterial, lm, 1);
+		}
+	}
 
 	bgfx_vertex_layout_handle_t bgfxSkinLayoutGet(u32 mode)
 	{
@@ -2738,7 +2915,16 @@ extern "C"
 			return false;
 
 		bgfx_vertex_layout_handle_t layout = bgfxSkinLayoutGet(mode);
-		bgfx_program_handle_t prog = bgfxSkinProgramGet(mode);
+		// blender_deffer_model.cpp:59-61 - the bForward predicate. A model whose
+		// blender is (blend && aref < 16) || strictSorting is drawn with
+		// r3/model_def_lq into the FORWARD view over the combined LDR image,
+		// not deferred into the G-buffer:
+		//     C.r_Pass(vsname, psname, TRUE, TRUE, FALSE, TRUE,
+		//              D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, TRUE, oAREF.value);
+		// Everything else keeps the deferred deffer_model_flat / skin_ps pair.
+		const bool forward = bgfxWorldModelForward(fv->shader_id);
+		bgfx_program_handle_t prog = forward ? bgfxForwardProgramGet(mode)
+		                                     : bgfxSkinProgramGet(mode);
 		if (!bgfxIsValid(layout) || !bgfxIsValid(prog))
 			return false;
 
@@ -2810,14 +2996,32 @@ extern "C"
 		bgfx_set_vertex_buffer_with_layout(0, vbh, fv->vBase, vCount, layout);
 		bgfx_set_index_buffer(ibh, iBase, iCount);
 		bgfx_set_transform(xform, 1);
-		const uint64_t st = BGFX_STATE_WRITE_RGB
+		uint64_t st = BGFX_STATE_WRITE_RGB
 			| BGFX_STATE_WRITE_A
 			| BGFX_STATE_WRITE_Z
 			| BGFX_STATE_DEPTH_TEST_LESS
 			| BGFX_STATE_MSAA;
+		if (forward)
+		{
+			// blender_deffer_model.cpp:71 - D3DBLEND_SRCALPHA / D3DBLEND_INVSRCALPHA.
+			// R4 sets that pair through C.r_Pass and the alpha test against
+			// oAREF through the same call's last two arguments; the alpha test is
+			// NOT applied here - the port's transparent models keep the G-buffer
+			// path's ordering and the reference's forward alpha is computed in
+			// the pixel stage (model_def_lq.ps:24, I.fog*I.fog*t_base.a), which is
+			// what SRC_ALPHA/INV_SRC_SRC_ALPHA then multiplies.
+			st |= BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA, BGFX_STATE_BLEND_INV_SRC_ALPHA)
+				| BGFX_STATE_BLEND_ALPHA;
+			bgfxBindFogPlane();
+			bgfxBindLMaterial();
+		}
 		bgfx_set_state(st, 0);
 		bgfxSetFogUniforms();
-		bgfx_submit(viewId, prog, 0, BGFX_DISCARD_ALL);
+		// The forward pair draws over the combined, tone-mapped LDR image:
+		// r4_rendertarget_phase_combine.cpp:374-388 render_forward() into
+		// rt_Generic_0 with the scene depth attached, which is the port's
+		// kForwardView slot in order[] (port/bgfxHDR.h:222).
+		bgfx_submit(forward ? bgfxHDR::kForwardView : viewId, prog, 0, BGFX_DISCARD_ALL);
 		return true;
 	}
 

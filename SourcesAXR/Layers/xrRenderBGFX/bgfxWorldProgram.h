@@ -23,4 +23,14 @@ extern "C"
 
 	// Skinned (CKinematics) programs; mode: 0=1W, 1=2W, 2=3W, 3=4W weights.
 	bgfx_program_handle_t bgfxSkinProgramGet(uint32_t mode);
+
+	// FORWARD programs for blended models: r3/model_def_lq.vs + r3/model_def_lq.ps,
+	// the pair blender_deffer_model.cpp:63-76 binds for every bForward blender.
+	// The same four vertHW_1W..4W modes, for the same reason.
+	bgfx_program_handle_t bgfxForwardProgramGet(uint32_t mode);
+
+	// Rain puddles: r2/water_puddles.vs + r2/water_puddles.ps, i.e. r2/water.vs
+	// with NEED_PUDDLES against r2/waterd.ps. See port/bgfxPuddles.h for why the
+	// pass that would submit this program does not yet draw.
+	bgfx_program_handle_t bgfxPuddlesProgramGet();
 }

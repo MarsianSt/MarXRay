@@ -97,3 +97,23 @@ vec3 v_M3 : TEXCOORD13 = vec3(0.0, 0.0, 1.0);
 // reference leaves the interpolator unwritten; the port writes zeros, which is
 // the defined spelling of "not written", and no terrain pixel stage reads it.
 vec4 v_RDrops : TEXCOORD14 = vec4(0.0, 0.0, 0.0, 0.0);
+// AXR r2 v2p_water::tbase / tdist0 / tdist1 (r2/water.vs:17-19, TEXCOORD0/1/2 of
+// the "water" vertex output struct) - the three UV sets of the rain puddle
+// surface, written by water.vs:55/:66/:67
+//   o.tbase  = v.uv;                                                   (NEED_PUDDLES path)
+//   o.tnorm0 = watermove_tc(o.tbase*W_DISTORT_BASE_TILE_0, P.xz, W_DISTORT_AMP_0);
+//   o.tnorm1 = watermove_tc(o.tbase*W_DISTORT_BASE_TILE_1, P.xz, W_DISTORT_AMP_1);
+// and read back by r2/waterd.ps:18/:20/:21, the pixel stage of the water_puddles
+// pair (blender_water.cpp s_special, the puddles variant):
+//   half4 t_base = tex2D        (s_base,    I.tbase );
+//   half2 t_d0   = tex2D        (s_distort, I.tdist0);
+//   half2 t_d1   = tex2D        (s_distort, I.tdist1);
+//
+// They are NOT v_texcoord0/v_texcoord1: those two are the ordinary base tc of the
+// world classes, and the puddle pair also carries the two distortion taps that
+// follow the same v2p_water struct. TEXCOORD15..17 are the next free semantics
+// after v_RDrops's TEXCOORD14. Only water_puddles_vs.sc / water_puddles_ps.sc
+// declare them.
+vec2 v_waterTBase : TEXCOORD15 = vec2(0.0, 0.0);
+vec2 v_waterTDist0 : TEXCOORD16 = vec2(0.0, 0.0);
+vec2 v_waterTDist1 : TEXCOORD17 = vec2(0.0, 0.0);
