@@ -27,6 +27,14 @@
 // (default 0, i.e. night vision off) - the engine library this project links.
 extern ENGINE_API int ps_r__ShaderNVG;
 
+// The three screen-space blocks whose .sc files the port ships and whose C++ did
+// not call (phase_ssfx_il, phase_dof, phase_ssfx_bloom). Their console vectors,
+// xrEngine/xr_ioc_cmd.cpp:514-515 and :522-523.
+extern ENGINE_API Fvector4 ps_ssfx_il;         // Res | Int | Vibrance | Blur
+extern ENGINE_API Fvector4 ps_ssfx_il_setup1;  // Distance | HUD | Flora | -
+extern ENGINE_API Fvector4 ps_ssfx_bloom_1;   // Threshold | Exposure | - | Sky
+extern ENGINE_API Fvector4 ps_ssfx_bloom_2;   // Blur Radius | Vibrance | Lens | Dirt
+
 namespace
 {
     bgfx_frame_buffer_handle_t s_hdrFb = BGFX_INVALID_HANDLE;
@@ -536,6 +544,13 @@ namespace
     uint16_t s_fxaaWidth = 0;
     uint16_t s_fxaaHeight = 0;
     bool s_fxaaRan = false;
+
+    // Depth of field (AXR CRenderTarget::phase_dof). The target lives with the rest
+    // of that pass at the end of this file; only the two handles GetPostCombineSource
+    // needs to pick the DOF output as the new chain head are declared here, because
+    // that function sits between.
+    bgfx_texture_handle_t s_dofTex = BGFX_INVALID_HANDLE;
+    bool s_dofRan = false;
 
     // HUD effects block (AXR r4_rendertarget_phase_combine.cpp:512-541). The
     // reference rewrites rt_Generic_0 in place, one phase at a time
@@ -3939,6 +3954,16 @@ namespace bgfxHDR
 
     void DestroyDistort();
 
+    // The three screen-space blocks at the end of this file own targets and programs
+    // of their own; DestroyHDRTarget runs long before they are defined, so their
+    // teardown is declared here.
+    void DestroySsfxIl();
+    void DestroySsfxIlPrograms();
+    void DestroyDof();
+    void DestroyDofPrograms();
+    void DestroySsfxBloom();
+    void DestroySsfxBloomPrograms();
+
     void DestroyHDRTarget()
     {
         if (bgfxIsValid(s_hdrFb))
@@ -3993,6 +4018,15 @@ namespace bgfxHDR
         DestroyPp();
         DestroyShadow();
         DestroySsao();
+        // The screen-space blocks that own targets of their own: the Anomaly
+        // indirect light (with its rt_ssfx_prevPos refresh), the depth of field and
+        // the Anomaly bloom.
+        DestroySsfxIl();
+        DestroySsfxIlPrograms();
+        DestroyDof();
+        DestroyDofPrograms();
+        DestroySsfxBloom();
+        DestroySsfxBloomPrograms();
     }
 
     bool RecreateOnResize(uint16_t _width, uint16_t _height)
@@ -5652,6 +5686,12 @@ namespace bgfxHDR
 
     bgfx_texture_handle_t GetPostCombineSource()
     {
+        // The DOF sits inside the R4FLAG_SSS_ADDON block at
+        // r4_rendertarget_phase_combine.cpp:508-509, i.e. after FXAA (:454-460) and
+        // before the rain drops (:548-549), and it rewrites rt_Generic_0, so its
+        // output is what everything downstream of it in the chain reads.
+        if (s_dofRan && bgfxIsValid(s_dofTex))
+            return s_dofTex;
         // FXAA rewrites rt_Generic_0 in the reference (the CopyResource at
         // r4_rendertarget_phase_FXAA.cpp:28), so its output is the head of the chain
         // for everything that follows - the rain drops first, as in :454-460 vs :548.
@@ -7545,6 +7585,1167 @@ namespace bgfxHDR
         bgfx_set_texture(1, s_smaaBlendU, s_smaaBlend, 0);
         bgfx_submit(kSmaaResolveView, s_smaaResolveProgram, 0, BGFX_DISCARD_ALL);
         return true;
+    }
+
+    // The three screen-space blocks whose .sc files the port already ships and
+    // whose C++ did not call: the Anomaly indirect light (phase_ssfx_il), the
+    // Holger depth of field (phase_dof) and the Anomaly bloom (phase_ssfx_bloom).
+    //
+    // All three live in phase_combine, and the port's ps_r4_shaders_flags is
+    // { R4FLAG_ES_ADDON } (xrRender_console.cpp:406), so each is gated exactly as
+    // the reference gates it and is therefore off by default. Every pass returns
+    // false rather than drawing something approximate, so a missing target or
+    // program leaves the frame exactly as it was before the pass existed.
+    //
+    // All three draw the same fullscreen triangle out of stub_screen_space: the
+    // reference's own quad is four vertices through combine_1.vs (the FVF::TL
+    // pv->set() run every phase repeats), which covers the same rectangle - the
+    // same substitution SSAOPass and SubmitSunshafts already make.
+    bgfx_vertex_layout_t s_ssfxLayout;
+    bool s_ssfxLayoutReady = false;
+
+    bool EnsureSsfxLayout()
+    {
+        if (s_ssfxLayoutReady)
+            return true;
+        bgfx_vertex_layout_begin(&s_ssfxLayout, bgfx_get_renderer_type());
+        bgfx_vertex_layout_add(&s_ssfxLayout, BGFX_ATTRIB_POSITION, 3, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+        bgfx_vertex_layout_add(&s_ssfxLayout, BGFX_ATTRIB_TEXCOORD0, 2, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+        bgfx_vertex_layout_end(&s_ssfxLayout);
+        s_ssfxLayoutReady = true;
+        return true;
+    }
+
+    bool AllocSsfxTriangle(bgfx_transient_vertex_buffer_t& _tvb)
+    {
+        if (!EnsureSsfxLayout())
+            return false;
+        bgfx_alloc_transient_vertex_buffer(&_tvb, 3, &s_ssfxLayout);
+        if (!_tvb.data)
+            return false;
+        struct Vertex
+        {
+            float x, y, z, u, v;
+        };
+        const Vertex vertices[3] =
+        {
+            { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
+            {  3.0f, -1.0f, 0.0f, 2.0f, 1.0f },
+            { -1.0f,  3.0f, 0.0f, 0.0f, -1.0f },
+        };
+        std::memcpy(_tvb.data, vertices, sizeof(vertices));
+        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        bgfx_set_transient_vertex_buffer(0, &_tvb, 0, 3);
+        return true;
+    }
+
+    // Binds the target, the rect and the transform, then submits. None of the three
+    // phases clears its target: every draw of each chain overwrites the whole
+    // rectangle (the reference has no Clear in phase_ssfx_il, phase_dof or
+    // phase_ssfx_bloom either). _transform is the pair the caller wants; the three
+    // passes pass s_identity except ssfx_il, whose shaders read the predefined
+    // u_proj / u_view.
+    bool SubmitSsfxPass(bgfx_view_id_t _view, bgfx_frame_buffer_handle_t _fb,
+        bgfx_program_handle_t _program, uint16_t _width, uint16_t _height,
+        const float* _viewXform = nullptr, const float* _projXform = nullptr)
+    {
+        bgfx_set_view_frame_buffer(_view, _fb);
+        bgfx_set_view_rect(_view, 0, 0, _width, _height);
+        bgfx_set_view_clear(_view, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(_view, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(_view,
+            _viewXform ? _viewXform : s_identity,
+            _projXform ? _projXform : s_identity);
+        bgfx_touch(_view);
+        bgfx_transient_vertex_buffer_t tvb;
+        if (!AllocSsfxTriangle(tvb))
+            return false;
+        bgfx_submit(_view, _program, 0, BGFX_DISCARD_ALL);
+        return true;
+    }
+
+    // A 1x1 constant the passes fall back to when the reference's producer of a
+    // texture does not exist in this port - the same idea as GetSsaoTexture's
+    // neutral 1x1: the value has to be the one the shader itself would read on a
+    // frame where nothing wrote that target.
+    bgfx_texture_handle_t GetSsfxBlack()
+    {
+        static bgfx_texture_handle_t s_black = BGFX_INVALID_HANDLE;
+        if (!bgfxIsValid(s_black))
+        {
+            const uint64_t flags = BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP |
+                BGFX_TEXTURE_MIN_POINT | BGFX_TEXTURE_MAG_POINT | BGFX_TEXTURE_MIP_POINT;
+            const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            const uint32_t bytes = (uint32_t)sizeof(zero);
+            const bgfx_memory_t* mem = bgfx_copy(zero, bytes);
+            s_black = bgfx_create_texture_2d(1, 1, false, 1, BGFX_TEXTURE_FORMAT_RGBA8, flags, mem, 0);
+            if (!bgfxIsValid(s_black))
+            {
+                s_black = BGFX_INVALID_HANDLE;
+                return BGFX_INVALID_HANDLE;
+            }
+        }
+        return s_black;
+    }
+
+    void DestroySsfxTarget(bgfx_texture_handle_t& _tex, bgfx_frame_buffer_handle_t& _fb)
+    {
+        if (bgfxIsValid(_fb))
+            bgfx_destroy_frame_buffer(_fb);
+        _fb = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(_tex))
+            bgfx_destroy_texture(_tex);
+        _tex = BGFX_INVALID_HANDLE;
+    }
+
+    bool CreateSsfxTarget(bgfx_texture_handle_t& _tex, bgfx_frame_buffer_handle_t& _fb,
+        uint16_t _w, uint16_t _h, bgfx_texture_format_t _format)
+    {
+        const uint64_t flags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        _tex = bgfx_create_texture_2d(_w, _h, false, 1, _format, flags, nullptr, 0);
+        if (!bgfxIsValid(_tex))
+        {
+            _tex = BGFX_INVALID_HANDLE;
+            return false;
+        }
+        bgfx_texture_handle_t attachment[1] = { _tex };
+        _fb = bgfx_create_frame_buffer_from_handles(1, attachment, true);
+        if (!bgfxIsValid(_fb))
+        {
+            _fb = BGFX_INVALID_HANDLE;
+            bgfx_destroy_texture(_tex);
+            _tex = BGFX_INVALID_HANDLE;
+            return false;
+        }
+        return true;
+    }
+
+    // Row-major 4x4 multiply, the D3DXMatrixMultiply(out, a, b) convention - the
+    // shape SunMul above implements, spelled out here so this block does not reach
+    // into the sun pass's types.
+    void SsfxMul16(float* _dst, const float* _a, const float* _b)
+    {
+        float r[16];
+        for (int i = 0; i < 4; ++i)
+        {
+            for (int j = 0; j < 4; ++j)
+            {
+                float s = 0.0f;
+                for (int k = 0; k < 4; ++k)
+                    s += _a[k * 4 + j] * _b[i * 4 + k];
+                r[i * 4 + j] = s;
+            }
+        }
+        std::memcpy(_dst, r, sizeof(r));
+    }
+
+    // =====================================================================
+    // SSFX indirect light - CRenderTarget::phase_ssfx_il
+    // (r4_rendertarget_phase_ssao.cpp:163-300).
+    //
+    // The reference's five draws, in order:
+    //   :201-209  the IL itself (ssfx_il.ps, element 3 of CBlender_ssfx_ao) into
+    //             rt_ssfx_temp2 at w/ScaleFactor x h/ScaleFactor, the viewport set
+    //             to that size at :180
+    //   :210      CopyResource(rt_ssfx_temp2 -> rt_ssfx_il): the history is this
+    //             frame's UNBLURRED IL
+    //   :232-240  blur 1, element 4, rt_ssfx_temp2 -> rt_ssfx_temp3, blur_setup.y 0.25
+    //   :253-261  blur 2, element 5, rt_ssfx_temp3 -> rt_ssfx_temp2, 0.5
+    //   :274-282  blur 3, element 4, rt_ssfx_temp2 -> rt_ssfx_temp3, 0.75
+    //   :294-302  blur 4, element 5, rt_ssfx_temp3 -> rt_ssfx_temp2, 1.0
+    // so the phase ends in rt_ssfx_temp2, which blender_combine.cpp:45 binds to the
+    // combine as ssfx_il.
+    //
+    // The rt_ssfx_il history needs two textures here instead of a CopyResource:
+    // bgfx's C API in this port has no blit (bgfx_capi.h exposes none), and the IL
+    // draw both reads and writes at the same size, so the pair is double buffered -
+    // the IL reads the previous frame's slot and writes this frame's, and the index
+    // flips at the end of the phase. The value the reference copies is therefore the
+    // same one, one frame later. The blur pair is separate storage for the same
+    // reason: the history has to keep holding the UNBLURRED value while the blurs run.
+    // =====================================================================
+    bgfx_program_handle_t s_ilProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_ilBlurProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_copyProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilPosSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilGbufSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilAccumSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilHistorySampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilPrevPosSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilJitterSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilAoSetup = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilSetup2 = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilMatrixCurrent[4] =
+        { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_uniform_handle_t s_ilMatrixPrevious[4] =
+        { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_uniform_handle_t s_ilTimer = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilBlurImage = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ilBlurSetup = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_prevPosGeneric = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_ilUnb[2] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_frame_buffer_handle_t s_ilUnbFb[2] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_texture_handle_t s_ilTemp2 = BGFX_INVALID_HANDLE;
+    bgfx_frame_buffer_handle_t s_ilTemp2Fb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_ilTemp3 = BGFX_INVALID_HANDLE;
+    bgfx_frame_buffer_handle_t s_ilTemp3Fb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_ilPrevPos = BGFX_INVALID_HANDLE;
+    bgfx_frame_buffer_handle_t s_ilPrevPosFb = BGFX_INVALID_HANDLE;
+    uint16_t s_ilWidth = 0;
+    uint16_t s_ilHeight = 0;
+    u32 s_ilIndex = 0;
+    // r4_rendertarget.h:169 Matrix_previous / Matrix_current, filled at
+    // r4_rendertarget_phase_combine.cpp:106-108:
+    //   Matrix_previous.mul(m_saved_viewproj, m_invview);  // previous frame's VP
+    //   Matrix_current.set(Device.mProject);              // this frame's projection
+    //   m_saved_viewproj.set(Device.mFullTransform);
+    // The port has no Matrix_previous pair, so m_saved_viewproj is kept here and the
+    // invert is of the CURRENT view, exactly as in the reference.
+    float s_ilSavedViewProj[16] = {};
+    bool s_ilHasSavedViewProj = false;
+
+    void DestroySsfxIl()
+    {
+        for (int i = 0; i < 2; ++i)
+            DestroySsfxTarget(s_ilUnb[i], s_ilUnbFb[i]);
+        DestroySsfxTarget(s_ilTemp2, s_ilTemp2Fb);
+        DestroySsfxTarget(s_ilTemp3, s_ilTemp3Fb);
+        DestroySsfxTarget(s_ilPrevPos, s_ilPrevPosFb);
+        s_ilWidth = 0;
+        s_ilHeight = 0;
+        s_ilIndex = 0;
+        s_ilHasSavedViewProj = false;
+    }
+
+    void DestroySsfxIlPrograms()
+    {
+        if (bgfxIsValid(s_ilProgram))
+            bgfx_destroy_program(s_ilProgram);
+        s_ilProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_ilBlurProgram))
+            bgfx_destroy_program(s_ilBlurProgram);
+        s_ilBlurProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_copyProgram))
+            bgfx_destroy_program(s_copyProgram);
+        s_copyProgram = BGFX_INVALID_HANDLE;
+        bgfx_uniform_handle_t* uniforms[] =
+        {
+            &s_ilPosSampler, &s_ilGbufSampler, &s_ilAccumSampler, &s_ilHistorySampler,
+            &s_ilPrevPosSampler, &s_ilJitterSampler, &s_ilAoSetup, &s_ilSetup2,
+            &s_ilTimer, &s_ilBlurImage, &s_ilBlurSetup, &s_prevPosGeneric,
+        };
+        for (u32 i = 0; i < sizeof(uniforms) / sizeof(uniforms[0]); ++i)
+        {
+            if (bgfxIsValid(*uniforms[i]))
+                bgfx_destroy_uniform(*uniforms[i]);
+            *uniforms[i] = BGFX_INVALID_HANDLE;
+        }
+        for (int i = 0; i < 4; ++i)
+        {
+            if (bgfxIsValid(s_ilMatrixCurrent[i]))
+                bgfx_destroy_uniform(s_ilMatrixCurrent[i]);
+            s_ilMatrixCurrent[i] = BGFX_INVALID_HANDLE;
+            if (bgfxIsValid(s_ilMatrixPrevious[i]))
+                bgfx_destroy_uniform(s_ilMatrixPrevious[i]);
+            s_ilMatrixPrevious[i] = BGFX_INVALID_HANDLE;
+        }
+    }
+
+    bool EnsureSsfxIlTargets()
+    {
+        // ScaleFactor, r4_rendertarget_phase_ssao.cpp:174 -
+        // _min(_max(ps_ssfx_il.x, 1.0f), 8.0f): the resolution divisor, the same
+        // number the shader reads as ao_setup.x.
+        const float scale = _min(_max(ps_ssfx_il.x, 1.0f), 8.0f);
+        const u32 w = (u32)Device.dwWidth / (u32)scale;
+        const u32 h = (u32)Device.dwHeight / (u32)scale;
+        if (w == 0 || h == 0)
+            return false;
+        const uint16_t tw = (uint16_t)w;
+        const uint16_t th = (uint16_t)h;
+        if (bgfxIsValid(s_ilTemp2Fb) && bgfxIsValid(s_ilTemp3Fb) &&
+            bgfxIsValid(s_ilUnbFb[0]) && bgfxIsValid(s_ilUnbFb[1]) &&
+            s_ilWidth == tw && s_ilHeight == th)
+            return true;
+        DestroySsfxIl();
+        // rt_ssfx_temp2 / rt_ssfx_temp3 / rt_ssfx_il, all D3DFMT_A8R8G8B8
+        // (r4_rendertarget.cpp:541-542, :547).
+        if (!CreateSsfxTarget(s_ilUnb[0], s_ilUnbFb[0], tw, th, BGFX_TEXTURE_FORMAT_RGBA8) ||
+            !CreateSsfxTarget(s_ilUnb[1], s_ilUnbFb[1], tw, th, BGFX_TEXTURE_FORMAT_RGBA8) ||
+            !CreateSsfxTarget(s_ilTemp2, s_ilTemp2Fb, tw, th, BGFX_TEXTURE_FORMAT_RGBA8) ||
+            !CreateSsfxTarget(s_ilTemp3, s_ilTemp3Fb, tw, th, BGFX_TEXTURE_FORMAT_RGBA8))
+        {
+            LogError("[BGFX] ssfx_il target create failed");
+            DestroySsfxIl();
+            return false;
+        }
+        s_ilWidth = tw;
+        s_ilHeight = th;
+        return true;
+    }
+
+    bool EnsureSsfxPrevPosTarget()
+    {
+        // rt_ssfx_prevPos, D3DFMT_A16B16G16R16F at full resolution
+        // (r4_rendertarget.cpp:548).
+        if (bgfxIsValid(s_ilPrevPosFb))
+            return true;
+        DestroySsfxTarget(s_ilPrevPos, s_ilPrevPosFb);
+        if (!CreateSsfxTarget(s_ilPrevPos, s_ilPrevPosFb, s_width, s_height, BGFX_TEXTURE_FORMAT_RGBA16F))
+        {
+            LogError("[BGFX] ssfx_prevPos target create failed");
+            return false;
+        }
+        return true;
+    }
+
+    bool EnsureSsfxIlPrograms()
+    {
+        if (bgfxIsValid(s_ilProgram) && bgfxIsValid(s_ilBlurProgram) &&
+            bgfxIsValid(s_copyProgram) && bgfxIsValid(s_ilPosSampler))
+            return true;
+        // blender_blur.cpp:264-285 and :287-307: both IL elements are
+        // r_Pass("stub_screen_space", ...), so both take stub_screen_space_vs.sc.
+        // r3/copy.ps - which blender_light_mask.cpp drives from "stub_notransform_t" -
+        // is the same clip-space passthrough, so the shared screen-space VS runs it.
+        s_ilProgram = BuildProgram("stub_screen_space_vs.sc", "ssfx_il_ps.sc");
+        s_ilBlurProgram = BuildProgram("stub_screen_space_vs.sc", "ssfx_il_blur_ps.sc");
+        s_copyProgram = BuildProgram("stub_screen_space_vs.sc", "copy_ps.sc");
+        if (!bgfxIsValid(s_ilProgram) || !bgfxIsValid(s_ilBlurProgram) || !bgfxIsValid(s_copyProgram))
+        {
+            LogError("[BGFX] ssfx_il program build failed");
+            DestroySsfxIlPrograms();
+            return false;
+        }
+        s_ilPosSampler = bgfx_create_uniform("s_position", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ilGbufSampler = bgfx_create_uniform("s_gbuf", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ilAccumSampler = bgfx_create_uniform("s_accumulator", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ilHistorySampler = bgfx_create_uniform("ssfx_ao", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ilPrevPosSampler = bgfx_create_uniform("s_prev_pos", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ilJitterSampler = bgfx_create_uniform("jitter0", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ilAoSetup = bgfx_create_uniform("u_ao_setup", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ilSetup2 = bgfx_create_uniform("u_ssfx_il_setup2", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ilTimer = bgfx_create_uniform("u_timer", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ilBlurImage = bgfx_create_uniform("ao_image", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ilBlurSetup = bgfx_create_uniform("u_blur_setup", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_prevPosGeneric = bgfx_create_uniform("s_generic", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        static const char* kMatrixCurrent[4] = { "u_m_current0", "u_m_current1", "u_m_current2", "u_m_current3" };
+        static const char* kMatrixPrevious[4] = { "u_m_previous0", "u_m_previous1", "u_m_previous2", "u_m_previous3" };
+        for (int i = 0; i < 4; ++i)
+        {
+            s_ilMatrixCurrent[i] = bgfx_create_uniform(kMatrixCurrent[i], BGFX_UNIFORM_TYPE_VEC4, 1);
+            s_ilMatrixPrevious[i] = bgfx_create_uniform(kMatrixPrevious[i], BGFX_UNIFORM_TYPE_VEC4, 1);
+        }
+        if (!bgfxIsValid(s_ilPosSampler) || !bgfxIsValid(s_ilGbufSampler) ||
+            !bgfxIsValid(s_ilAccumSampler) || !bgfxIsValid(s_ilHistorySampler) ||
+            !bgfxIsValid(s_ilPrevPosSampler) || !bgfxIsValid(s_ilJitterSampler) ||
+            !bgfxIsValid(s_ilAoSetup) || !bgfxIsValid(s_ilSetup2) ||
+            !bgfxIsValid(s_ilTimer) || !bgfxIsValid(s_ilBlurImage) ||
+            !bgfxIsValid(s_ilBlurSetup) || !bgfxIsValid(s_prevPosGeneric))
+        {
+            LogError("[BGFX] ssfx_il uniforms create failed");
+            DestroySsfxIlPrograms();
+            return false;
+        }
+        LogInfo("[BGFX] ssfx_il programs created: il=%u blur=%u copy=%u",
+            s_ilProgram.idx, s_ilBlurProgram.idx, s_copyProgram.idx);
+        return true;
+    }
+
+    bool SsfxIlPass()
+    {
+        if (!IsReady())
+            return false;
+        // The reference gate, r4_rendertarget_phase_combine.cpp:131-135:
+        //   if (RImplementation.o.ssfx_il && ps_ssfx_il.y > 0) { ... phase_ssfx_il(); }
+        // o.ssfx_il (r4.cpp:414) is `FS.exist(r3\ssfx_il.ps)` - "the shader is
+        // installed". This port ships ssfx_il_ps.sc, which is that file's
+        // transcription, so that half of the gate is answered by the program's own
+        // build below and the console half is what is left.
+        if (!(ps_ssfx_il.y > 0.0f))
+            return false;
+        if (!EnsureSsfxIlTargets() || !EnsureSsfxIlPrograms() || !EnsureSsaoJitter())
+            return false;
+        const bgfx_texture_handle_t position = GetPositionTexture();
+        const bgfx_texture_handle_t gbuf = GetGbufTexture();
+        if (!bgfxIsValid(position) || !bgfxIsValid(gbuf) || !bgfxIsValid(s_hdrAccum))
+            return false;
+
+        const uint32_t cur = s_ilIndex;
+        const uint32_t prev = 1u - cur;
+
+        // ao_setup / ssfx_il_setup2, r4_rendertarget_phase_ssao.cpp:202-204 and
+        // xrRender_console.cpp:1413-1414 - the whole ps_ssfx_il vector, and the
+        // companion Distance / HUD / Flora vector.
+        const float aoSetup[4] = { ps_ssfx_il.x, ps_ssfx_il.y, ps_ssfx_il.z, ps_ssfx_il.w };
+        const float setup2[4] =
+        {
+            ps_ssfx_il_setup1.x, ps_ssfx_il_setup1.y, ps_ssfx_il_setup1.z, ps_ssfx_il_setup1.w,
+        };
+        // timers.xx, ssfx_il.ps:52 - binder_times' RDEVICE.fTimeGlobal.
+        const float timer[4] = { Device.fTimeGlobal, 0.0f, 0.0f, 0.0f };
+
+        // m_current / m_previous, :203-204, i.e. r4_rendertarget.h:169 as filled by
+        // r4_rendertarget_phase_combine.cpp:106-108.
+        Fmatrix invView;
+        invView.invert(Device.mView);
+        float matrixPrevious[16];
+        if (s_ilHasSavedViewProj)
+            SsfxMul16(matrixPrevious, s_ilSavedViewProj, &invView.m[0][0]);
+        else
+            std::memcpy(matrixPrevious, &invView.m[0][0], sizeof(matrixPrevious));
+        bgfx_set_uniform(s_ilAoSetup, aoSetup, 1);
+        bgfx_set_uniform(s_ilSetup2, setup2, 1);
+        bgfx_set_uniform(s_ilTimer, timer, 1);
+        for (int i = 0; i < 4; ++i)
+        {
+            bgfx_set_uniform(s_ilMatrixCurrent[i], &Device.mProject.m[i][0], 1);
+            bgfx_set_uniform(s_ilMatrixPrevious[i], &matrixPrevious[i * 4], 1);
+        }
+
+        // The IL draw (:201-209). ssfx_ao is the reference's rt_ssfx_il - the
+        // previous frame's unblurred IL - and s_prev_pos the rt_ssfx_prevPos the
+        // refresh pass writes at the end of phase_combine. SSFX_view_to_uv
+        // multiplies u_proj and the flora arm multiplies u_view (ssfx_il.ps:59,
+        // :126-130), so this view carries the real camera transform, the same
+        // Device.mView / Device.mProject the SSAO pass feeds.
+        bgfx_set_view_frame_buffer(kSsfxIlView, s_ilUnbFb[cur]);
+        bgfx_set_view_rect(kSsfxIlView, 0, 0, s_ilWidth, s_ilHeight);
+        bgfx_set_view_clear(kSsfxIlView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kSsfxIlView, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(kSsfxIlView, Device.mView.m, Device.mProject.m);
+        bgfx_touch(kSsfxIlView);
+        bgfx_transient_vertex_buffer_t tvb;
+        if (!AllocSsfxTriangle(tvb))
+            return false;
+        bgfx_set_texture(0, s_ilPosSampler, position, 0);
+        bgfx_set_texture(1, s_ilGbufSampler, gbuf, 0);
+        bgfx_set_texture(2, s_ilAccumSampler, s_hdrAccum, 0);
+        bgfx_set_texture(3, s_ilHistorySampler, s_ilUnb[prev], 0);
+        bgfx_set_texture(4, s_ilPrevPosSampler, GetSsfxPrevPosTexture(), 0);
+        bgfx_set_texture(5, s_ilJitterSampler, s_ssaoJitter, 0);
+        bgfx_submit(kSsfxIlView, s_ilProgram, 0, BGFX_DISCARD_ALL);
+
+        // The four blurs (:232-302). Element 4 reads rt_ssfx_temp2, element 5
+        // rt_ssfx_temp3 (blender_blur.cpp:290, :301) - one .sc, and the C++ binds
+        // ao_image to whichever of the two the previous step wrote. The chain starts
+        // on this frame's unblurred IL and ends back in rt_ssfx_temp2.
+        const bgfx_view_id_t blurView[4] =
+        {
+            kSsfxIlBlur1View, kSsfxIlBlur2View, kSsfxIlBlur3View, kSsfxIlBlur4View,
+        };
+        const float strength[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+        bgfx_texture_handle_t blurSrc = s_ilUnb[cur];
+        for (int i = 0; i < 4; ++i)
+        {
+            const bool toTemp3 = (i % 2) == 0;
+            // blur_setup, r4_rendertarget_phase_ssao.cpp:233, :254, :275, :295:
+            // (1, 0.25|0.5|0.75|1.0, scale_X, scale_Y), scale_X / scale_Y the IL
+            // target's pixel size.
+            const float blurSetup[4] =
+            {
+                1.0f, strength[i], float(s_ilWidth), float(s_ilHeight),
+            };
+            bgfx_set_uniform(s_ilBlurSetup, blurSetup, 1);
+            bgfx_set_uniform(s_ilAoSetup, aoSetup, 1);
+            bgfx_set_texture(0, s_ilBlurImage, blurSrc, 0);
+            if (!SubmitSsfxPass(blurView[i], toTemp3 ? s_ilTemp3Fb : s_ilTemp2Fb,
+                    s_ilBlurProgram, s_ilWidth, s_ilHeight))
+                return false;
+            blurSrc = toTemp3 ? s_ilTemp3 : s_ilTemp2;
+        }
+
+        // This frame's unblurred IL becomes next frame's history - the reference's
+        // CopyResource at :210, done by flipping the double buffer.
+        s_ilIndex ^= 1u;
+        std::memcpy(s_ilSavedViewProj, &Device.mFullTransform.m[0][0], sizeof(s_ilSavedViewProj));
+        s_ilHasSavedViewProj = true;
+        return true;
+    }
+
+    bgfx_texture_handle_t GetSsfxIlTexture()
+    {
+        // rt_ssfx_temp2 after the fourth blur.
+        if (bgfxIsValid(s_ilTemp2))
+            return s_ilTemp2;
+        return BGFX_INVALID_HANDLE;
+    }
+
+    bgfx_texture_handle_t GetSsfxIlHistory()
+    {
+        if (bgfxIsValid(s_ilUnb[0]) && bgfxIsValid(s_ilUnb[1]))
+            return s_ilUnb[s_ilIndex];
+        return BGFX_INVALID_HANDLE;
+    }
+
+    bool SsfxPrevPosPass()
+    {
+        if (!IsReady())
+            return false;
+        if (!EnsureSsfxPrevPosTarget() || !EnsureSsfxIlPrograms())
+            return false;
+        const bgfx_texture_handle_t position = GetPositionTexture();
+        if (!bgfxIsValid(position))
+            return false;
+        // r4_rendertarget_phase_combine.cpp:369:
+        //   HW.pContext->CopyResource(rt_ssfx_prevPos->pTexture->surface_get(),
+        //                             rt_Position->pTexture->surface_get());
+        // A full-screen point fetch of the position G-buffer into a target of its own
+        // is the same copy at the same resolution - bgfx has no blit in this C API,
+        // and this is what r3/copy.ps is.
+        bgfx_set_view_frame_buffer(kSsfxPrevPosView, s_ilPrevPosFb);
+        bgfx_set_view_rect(kSsfxPrevPosView, 0, 0, s_width, s_height);
+        bgfx_set_view_clear(kSsfxPrevPosView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kSsfxPrevPosView, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(kSsfxPrevPosView, s_identity, s_identity);
+        bgfx_touch(kSsfxPrevPosView);
+        bgfx_transient_vertex_buffer_t tvb;
+        if (!AllocSsfxTriangle(tvb))
+            return false;
+        bgfx_set_texture(0, s_prevPosGeneric, position, 0);
+        bgfx_submit(kSsfxPrevPosView, s_copyProgram, 0, BGFX_DISCARD_ALL);
+        return true;
+    }
+
+    bgfx_texture_handle_t GetSsfxPrevPosTexture()
+    {
+        if (bgfxIsValid(s_ilPrevPos))
+            return s_ilPrevPos;
+        // The first frame, and every frame the refresh could not run: the
+        // reference's own rt_ssfx_prevPos is a freshly created resource then, i.e.
+        // zero, and ssfx_il.ps:157's abs(1 - P.z / prev_P.z) saturates on it.
+        return GetSsfxBlack();
+    }
+
+    // =====================================================================
+    // Depth of field - CRenderTarget::phase_dof
+    // (xrRender/rendertarget_phase_dof.cpp:3-77, driven by blender_dof.cpp:12-38).
+    //
+    // Two draws in the reference: element 0 ("depth_of_field") into rt_dof, then a
+    // second quad with element 1 ("post_processing") sampling r2_RT_dof and, on
+    // DX11, a CopyResource back into rt_Generic_0 (:83). This port fuses them the
+    // way every other pass here does - the DOF result IS the published output and
+    // GetPostCombineSource() hands it to the rain drops, the flagged post block and
+    // SMAA - so one view, one draw.
+    //
+    // GATE, r4_rendertarget_phase_combine.cpp:508-509 inside the R4FLAG_SSS_ADDON
+    // block at :489:
+    //   if (ps_r2_ls_flags.test(R2FLAG_DOF)) phase_dof();
+    // Neither R4FLAG_SSS_ADDON nor R2FLAG_DOF is in the port's defaults
+    // (xrRender_console.cpp:406 ships R4FLAG_ES_ADDON only), so the pass is off by
+    // default - 1:1 with the reference build, and not forced on here.
+    //
+    // INPUT NOTE: s_blur_2 is r2_RT_blur2 (blender_dof.cpp:22), written by
+    // phase_blur (:493) - the blur pyramid this port has not built. The pass
+    // therefore samples a 1x1 black there, which is what every arm of the shader
+    // that reads it multiplies by zero anyway: blur_far only matters when the near
+    // arm (ssfx_wpn_dof_1.w) or the far arm (ssfx_wpn_dof_1.z) is above zero.
+    // =====================================================================
+    bgfx_program_handle_t s_dofProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_dofImage = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_dofBlur2 = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_dofPosition = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_dofScreenRes = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_dofWpn1 = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_dofWpn2 = BGFX_INVALID_HANDLE;
+    bgfx_frame_buffer_handle_t s_dofFb = BGFX_INVALID_HANDLE;
+    uint16_t s_dofWidth = 0;
+    uint16_t s_dofHeight = 0;
+
+    void DestroyDof()
+    {
+        DestroySsfxTarget(s_dofTex, s_dofFb);
+        s_dofWidth = 0;
+        s_dofHeight = 0;
+        s_dofRan = false;
+    }
+
+    void DestroyDofPrograms()
+    {
+        if (bgfxIsValid(s_dofProgram))
+            bgfx_destroy_program(s_dofProgram);
+        s_dofProgram = BGFX_INVALID_HANDLE;
+        bgfx_uniform_handle_t* uniforms[] =
+        {
+            &s_dofImage, &s_dofBlur2, &s_dofPosition, &s_dofScreenRes, &s_dofWpn1, &s_dofWpn2,
+        };
+        for (u32 i = 0; i < sizeof(uniforms) / sizeof(uniforms[0]); ++i)
+        {
+            if (bgfxIsValid(*uniforms[i]))
+                bgfx_destroy_uniform(*uniforms[i]);
+            *uniforms[i] = BGFX_INVALID_HANDLE;
+        }
+    }
+
+    bool EnsureDofTargets(uint16_t _width, uint16_t _height)
+    {
+        if (bgfxIsValid(s_dofFb) && s_dofWidth == _width && s_dofHeight == _height)
+            return true;
+        DestroyDof();
+        // rt_dof, D3DFMT_A8R8G8B8 at main resolution (r4_rendertarget.cpp:494).
+        if (!CreateSsfxTarget(s_dofTex, s_dofFb, _width, _height, BGFX_TEXTURE_FORMAT_RGBA8))
+        {
+            LogError("[BGFX] DOF target create failed");
+            return false;
+        }
+        s_dofWidth = _width;
+        s_dofHeight = _height;
+        return true;
+    }
+
+    bool EnsureDofPrograms()
+    {
+        if (bgfxIsValid(s_dofProgram) && bgfxIsValid(s_dofImage))
+            return true;
+        // blender_dof.cpp:19 - r_Pass("stub_screen_space", "depth_of_field", ...).
+        s_dofProgram = BuildProgram("stub_screen_space_vs.sc", "depth_of_field_ps.sc");
+        if (!bgfxIsValid(s_dofProgram))
+        {
+            LogError("[BGFX] DOF program build failed");
+            DestroyDofPrograms();
+            return false;
+        }
+        s_dofImage = bgfx_create_uniform("s_image", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_dofBlur2 = bgfx_create_uniform("s_blur_2", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_dofPosition = bgfx_create_uniform("s_position", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_dofScreenRes = bgfx_create_uniform("u_screenRes", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_dofWpn1 = bgfx_create_uniform("u_ssfxWpnDof1", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_dofWpn2 = bgfx_create_uniform("u_ssfxWpnDof2", BGFX_UNIFORM_TYPE_VEC4, 1);
+        if (!bgfxIsValid(s_dofImage) || !bgfxIsValid(s_dofBlur2) || !bgfxIsValid(s_dofPosition) ||
+            !bgfxIsValid(s_dofScreenRes) || !bgfxIsValid(s_dofWpn1) || !bgfxIsValid(s_dofWpn2))
+        {
+            LogError("[BGFX] DOF uniforms create failed");
+            DestroyDofPrograms();
+            return false;
+        }
+        LogInfo("[BGFX] DOF program created: %u", s_dofProgram.idx);
+        return true;
+    }
+
+    bool DofPass(uint16_t _width, uint16_t _height)
+    {
+        s_dofRan = false;
+        if (!IsReady() || _width == 0 || _height == 0)
+            return false;
+        // The reference gate, r4_rendertarget_phase_combine.cpp:489 / :508-509.
+        // ps_r4_shaders_flags is declared in xrRender, which this layer does not
+        // link, so the R4FLAG_SSS_ADDON conjunct is read off kPortR4ShaderFlags -
+        // the port's mirror of the reference default (see the note on that constant
+        // above): R4FLAG_SSS_ADDON is off, so the block never runs, exactly as in the
+        // reference build. R2FLAG_DOF IS in the port's own ps_r2_ls_flags mirror
+        // (bgfxRenderCompat.cpp:77, i.e. xrRender_console.cpp:257), so that half of
+        // the gate is live and would fire on its own.
+        if ((kPortR4ShaderFlags & R4FLAG_SSS_ADDON) == 0)
+            return false;
+        if (!ps_r2_ls_flags.test(R2FLAG_DOF))
+            return false;
+        if (!EnsureDofTargets(_width, _height) || !EnsureDofPrograms())
+            return false;
+        const bgfx_texture_handle_t source = GetPostCombineSource();
+        const bgfx_texture_handle_t position = GetPositionTexture();
+        if (!bgfxIsValid(source) || !bgfxIsValid(position))
+            return false;
+
+        // screen_res, r_Constant("screen_res"): .xy the pixel size the CA vector
+        // and ssfx_pixel_size read, .y/.x the aspect ratio at screenspace_dof.h:43.
+        const float screenRes[4] =
+        {
+            float(_width), float(_height), 1.0f / float(_width), 1.0f / float(_height),
+        };
+        // ssfx_wpn_dof_1 / ssfx_wpn_dof_2, r_Constant("ssfx_wpn_dof_1"/"_2")
+        // (Blender_Recorder_StandartBinding.cpp:607-621): the depth thresholds, the
+        // near / far amounts and the peripheral-vision amount. Engine-side they are
+        // the ps_ssfx_wpn_dof_* pair x_ray.h:82-83 declares, both zero by default
+        // (x_ray.cpp:93-94) - i.e. every DOF arm off, the reference's own default.
+        const float wpn1[4] =
+        {
+            ps_ssfx_wpn_dof_1.x, ps_ssfx_wpn_dof_1.y, ps_ssfx_wpn_dof_1.z, ps_ssfx_wpn_dof_1.w,
+        };
+        const float wpn2[4] = { ps_ssfx_wpn_dof_2, 0.0f, 0.0f, 0.0f };
+        bgfx_set_uniform(s_dofScreenRes, screenRes, 1);
+        bgfx_set_uniform(s_dofWpn1, wpn1, 1);
+        bgfx_set_uniform(s_dofWpn2, wpn2, 1);
+
+        // r2_RT_generic0 as s_image (blender_dof.cpp:21) - the head of the chain at
+        // this point of the reference's phase_combine - r2_RT_P as s_position (:20)
+        // and r2_RT_blur2 as s_blur_2 (:22); the last has no producer here, see the
+        // block note above.
+        bgfx_set_view_frame_buffer(kDofView, s_dofFb);
+        bgfx_set_view_rect(kDofView, 0, 0, _width, _height);
+        bgfx_set_view_clear(kDofView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kDofView, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(kDofView, s_identity, s_identity);
+        bgfx_touch(kDofView);
+        bgfx_transient_vertex_buffer_t tvb;
+        if (!AllocSsfxTriangle(tvb))
+            return false;
+        bgfx_set_texture(0, s_dofImage, source, 0);
+        bgfx_set_texture(1, s_dofBlur2, GetSsfxBlack(), 0);
+        bgfx_set_texture(2, s_dofPosition, position, 0);
+        bgfx_submit(kDofView, s_dofProgram, 0, BGFX_DISCARD_ALL);
+        s_dofRan = true;
+        return true;
+    }
+
+    bgfx_texture_handle_t GetDofOutput()
+    {
+        if (s_dofRan && bgfxIsValid(s_dofTex))
+            return s_dofTex;
+        return GetPostCombineSource();
+    }
+
+    // =====================================================================
+    // Anomaly bloom - CRenderTarget::phase_ssfx_bloom
+    // (r4_rendertarget_phase_bloom.cpp:342-509).
+    //
+    // Sixteen draws, all of them r_Pass("stub_screen_space", ...)
+    // (blender_bloom_build.cpp:149, :164, :199, :212, :225, :253, :262, :272,
+    // :280, :289, :298, :322, :332, :342, :352, :362), so all sixteen take
+    // stub_screen_space_vs.sc. There is no ssfx_bloom_vs in the reference - the five
+    // pixel stages are the whole set (game_unpacked/shaders/r3/ssfx_bloom*), and the
+    // port's copy of that name is a ten-line duplicate of stub_screen_space_vs.sc -
+    // so nothing here references it.
+    //
+    //   :355-370  build            -> rt_ssfx_bloom1                    (w/2)
+    //   :377-392  lens build       -> rt_ssfx_bloom_tmp4                (w/4)
+    //   :397-416  lens blur 0      -> rt_ssfx_bloom_tmp4_2              (w/4)
+    //   :397-416  lens blur 1      -> rt_ssfx_bloom_lens                (w/4)
+    //   :427-450  downsample 0..5  -> tmp2 / tmp4 / tmp8 / tmp16 / tmp32 / tmp64
+    //   :458-481  upsample 0..4    -> tmp32_2 / tmp16_2 / tmp8_2 / tmp4_2 / tmp2
+    //   :486-504  combine          -> rt_ssfx_bloom1                    (w/2)
+    //
+    // GATE, r4_rendertarget_phase_combine.cpp:496-502: o.ssfx_bloom (the FS.exist
+    // test of r4.cpp:415, answered by the five shipped .sc files) and
+    // o.dx11_ss_bloom = ps_r4_shaders_flags.test(R4FLAG_SS_BLOOM) (r4.cpp:369),
+    // MAIN_VIEWPORT only. R4FLAG_SS_BLOOM is not in the port's defaults
+    // (xrRender_console.cpp:406 ships R4FLAG_ES_ADDON only), so the block is off by
+    // default and is not forced on here.
+    //
+    // INPUT NOTE: s_scene is r2_RT_blur_2 (blender_bloom_build.cpp:152), the output
+    // of phase_blur - the blur pyramid this port has not built. The build pass
+    // samples the chain head in its place, i.e. the same image before the pyramid
+    // has blurred it; that is the one input this block cannot reproduce and it is
+    // called out rather than papered over. s_emissive is rt_ssfx_bloom_emissive,
+    // which no pass here writes, so it reads the 1x1 black - the value that target
+    // holds on a frame with no emissive geometry, which is every frame here.
+    // =====================================================================
+    enum
+    {
+        kSsfxBlBloom1 = 0,
+        kSsfxBlLens,
+        kSsfxBlTmp2,
+        kSsfxBlTmp4,
+        kSsfxBlTmp8,
+        kSsfxBlTmp16,
+        kSsfxBlTmp32,
+        kSsfxBlTmp64,
+        kSsfxBlTmp4_2,
+        kSsfxBlTmp8_2,
+        kSsfxBlTmp16_2,
+        kSsfxBlTmp32_2,
+        kSsfxBlTargetCount,
+    };
+
+    bgfx_program_handle_t s_ssfxBloomProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_ssfxBloomCombineProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_ssfxBloomDownProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_ssfxBloomUpProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_ssfxBloomFlaresProgram = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomPosition = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomScene = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomEmissive = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomLensColors = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomResult = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomStarburst = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomLens = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomLensDirt = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomDown = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomUp = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomBlurSetup = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomSetup1 = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomSetup2 = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomMaskControl = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomScreenRes = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxBloomCamAngle = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_ssfxBlTex[kSsfxBlTargetCount] =
+    {
+        BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+        BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+        BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+    };
+    bgfx_frame_buffer_handle_t s_ssfxBlFb[kSsfxBlTargetCount] =
+    {
+        BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+        BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+        BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+    };
+    bgfx_texture_handle_t s_ssfxBlStarburstTex = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_ssfxBlLensDirtTex = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_ssfxBlLensColorsTex = BGFX_INVALID_HANDLE;
+    uint16_t s_ssfxBlWidth = 0;
+    uint16_t s_ssfxBlHeight = 0;
+    bool s_ssfxBloomRan = false;
+
+    // The 13 targets and their divisors, r4_rendertarget.cpp:553-565: bloom1 and the
+    // tmp2..tmp64 chain are A16B16G16R16F, the lens target is A8R8G8B8, and the
+    // divisor is the RtCreationParams scale.
+    static const u32 kSsfxBlDivisor[kSsfxBlTargetCount] =
+    {
+        2,  // bloom1
+        4,  // lens
+        2,  // tmp2
+        4,  // tmp4
+        8,  // tmp8
+        16, // tmp16
+        32, // tmp32
+        64, // tmp64
+        4,  // tmp4_2
+        8,  // tmp8_2
+        16, // tmp16_2
+        32, // tmp32_2
+    };
+
+    bool SsfxBlFormat(int _target, bgfx_texture_format_t& _format)
+    {
+        _format = (_target == kSsfxBlLens)
+            ? BGFX_TEXTURE_FORMAT_RGBA8
+            : BGFX_TEXTURE_FORMAT_RGBA16F;
+        return IsTextureSupported(_format);
+    }
+
+    void DestroySsfxBloom()
+    {
+        for (int i = 0; i < kSsfxBlTargetCount; ++i)
+            DestroySsfxTarget(s_ssfxBlTex[i], s_ssfxBlFb[i]);
+        if (bgfxIsValid(s_ssfxBlStarburstTex))
+            bgfx_destroy_texture(s_ssfxBlStarburstTex);
+        s_ssfxBlStarburstTex = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_ssfxBlLensDirtTex))
+            bgfx_destroy_texture(s_ssfxBlLensDirtTex);
+        s_ssfxBlLensDirtTex = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_ssfxBlLensColorsTex))
+            bgfx_destroy_texture(s_ssfxBlLensColorsTex);
+        s_ssfxBlLensColorsTex = BGFX_INVALID_HANDLE;
+        s_ssfxBlWidth = 0;
+        s_ssfxBlHeight = 0;
+        s_ssfxBloomRan = false;
+    }
+
+    void DestroySsfxBloomPrograms()
+    {
+        bgfx_program_handle_t* programs[] =
+        {
+            &s_ssfxBloomProgram, &s_ssfxBloomCombineProgram, &s_ssfxBloomDownProgram,
+            &s_ssfxBloomUpProgram, &s_ssfxBloomFlaresProgram,
+        };
+        for (u32 i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i)
+        {
+            if (bgfxIsValid(*programs[i]))
+                bgfx_destroy_program(*programs[i]);
+            *programs[i] = BGFX_INVALID_HANDLE;
+        }
+        bgfx_uniform_handle_t* uniforms[] =
+        {
+            &s_ssfxBloomPosition, &s_ssfxBloomScene, &s_ssfxBloomEmissive,
+            &s_ssfxBloomLensColors, &s_ssfxBloomResult, &s_ssfxBloomStarburst,
+            &s_ssfxBloomLens, &s_ssfxBloomLensDirt, &s_ssfxBloomDown, &s_ssfxBloomUp,
+            &s_ssfxBloomBlurSetup, &s_ssfxBloomSetup1, &s_ssfxBloomSetup2,
+            &s_ssfxBloomMaskControl, &s_ssfxBloomScreenRes, &s_ssfxBloomCamAngle,
+        };
+        for (u32 i = 0; i < sizeof(uniforms) / sizeof(uniforms[0]); ++i)
+        {
+            if (bgfxIsValid(*uniforms[i]))
+                bgfx_destroy_uniform(*uniforms[i]);
+            *uniforms[i] = BGFX_INVALID_HANDLE;
+        }
+    }
+
+    bool EnsureSsfxBloomTargets(uint16_t _width, uint16_t _height)
+    {
+        if (bgfxIsValid(s_ssfxBlFb[kSsfxBlBloom1]) && s_ssfxBlWidth == _width &&
+            s_ssfxBlHeight == _height && bgfxIsValid(s_ssfxBlStarburstTex) &&
+            bgfxIsValid(s_ssfxBlLensDirtTex) && bgfxIsValid(s_ssfxBlLensColorsTex))
+            return true;
+        DestroySsfxBloom();
+        if (_width == 0 || _height == 0)
+            return false;
+        for (u32 i = 0; i < kSsfxBlTargetCount; ++i)
+        {
+            const u32 divisor = kSsfxBlDivisor[i];
+            const uint16_t tw = (uint16_t)(_width / divisor);
+            const uint16_t th = (uint16_t)(_height / divisor);
+            if (tw == 0 || th == 0)
+            {
+                DestroySsfxBloom();
+                return false;
+            }
+            bgfx_texture_format_t format;
+            if (!SsfxBlFormat((int)i, format))
+            {
+                LogError("[BGFX] ssfx_bloom: target format %d unavailable", (int)format);
+                DestroySsfxBloom();
+                return false;
+            }
+            if (!CreateSsfxTarget(s_ssfxBlTex[i], s_ssfxBlFb[i], tw, th, format))
+            {
+                LogError("[BGFX] ssfx_bloom target %d create failed", (int)i);
+                DestroySsfxBloom();
+                return false;
+            }
+        }
+        // The three overlay sheets, blender_bloom_build.cpp:169-172 and :202-203 -
+        // the same gamedata/textures/shaders/*.dds the LUT atlas comes from.
+        unsigned int lw = 0, lh = 0;
+        if (!bgfxLoadWorldTexture("shaders\\starburst", s_ssfxBlStarburstTex, lw, lh) ||
+            !bgfxLoadWorldTexture("shaders\\lens_dirt", s_ssfxBlLensDirtTex, lw, lh) ||
+            !bgfxLoadWorldTexture("shaders\\lens_colors", s_ssfxBlLensColorsTex, lw, lh) ||
+            !bgfxIsValid(s_ssfxBlStarburstTex) || !bgfxIsValid(s_ssfxBlLensDirtTex) ||
+            !bgfxIsValid(s_ssfxBlLensColorsTex))
+        {
+            LogError("[BGFX] ssfx_bloom: starburst / lens_dirt / lens_colors missing");
+            DestroySsfxBloom();
+            return false;
+        }
+        s_ssfxBlWidth = _width;
+        s_ssfxBlHeight = _height;
+        return true;
+    }
+
+    bool EnsureSsfxBloomPrograms()
+    {
+        if (bgfxIsValid(s_ssfxBloomProgram) && bgfxIsValid(s_ssfxBloomCombineProgram) &&
+            bgfxIsValid(s_ssfxBloomDownProgram) && bgfxIsValid(s_ssfxBloomUpProgram) &&
+            bgfxIsValid(s_ssfxBloomFlaresProgram))
+            return true;
+        // Every one of the sixteen elements is r_Pass("stub_screen_space", ...), so
+        // every one of the five programs takes stub_screen_space_vs.sc. There is no
+        // ssfx_bloom_vs in R4 to take instead.
+        s_ssfxBloomProgram = BuildProgram("stub_screen_space_vs.sc", "ssfx_bloom_ps.sc");
+        s_ssfxBloomCombineProgram = BuildProgram("stub_screen_space_vs.sc", "ssfx_bloom_combine_ps.sc");
+        s_ssfxBloomDownProgram = BuildProgram("stub_screen_space_vs.sc", "ssfx_bloom_downsample_ps.sc");
+        s_ssfxBloomUpProgram = BuildProgram("stub_screen_space_vs.sc", "ssfx_bloom_upsample_ps.sc");
+        s_ssfxBloomFlaresProgram = BuildProgram("stub_screen_space_vs.sc", "ssfx_bloom_flares_ps.sc");
+        if (!bgfxIsValid(s_ssfxBloomProgram) || !bgfxIsValid(s_ssfxBloomCombineProgram) ||
+            !bgfxIsValid(s_ssfxBloomDownProgram) || !bgfxIsValid(s_ssfxBloomUpProgram) ||
+            !bgfxIsValid(s_ssfxBloomFlaresProgram))
+        {
+            LogError("[BGFX] ssfx_bloom program build failed");
+            DestroySsfxBloomPrograms();
+            return false;
+        }
+        s_ssfxBloomPosition = bgfx_create_uniform("s_position", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxBloomScene = bgfx_create_uniform("s_scene", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxBloomEmissive = bgfx_create_uniform("s_emissive", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxBloomLensColors = bgfx_create_uniform("s_lenscolors", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxBloomResult = bgfx_create_uniform("s_ssfx_bloom", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxBloomStarburst = bgfx_create_uniform("s_starburst", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxBloomLens = bgfx_create_uniform("s_bloom_lens", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxBloomLensDirt = bgfx_create_uniform("s_ssfx_lensdirt", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxBloomDown = bgfx_create_uniform("s_downsample", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxBloomUp = bgfx_create_uniform("s_bloom", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxBloomBlurSetup = bgfx_create_uniform("blur_setup", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ssfxBloomSetup1 = bgfx_create_uniform("ssfx_bloom_1", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ssfxBloomSetup2 = bgfx_create_uniform("ssfx_bloom_2", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ssfxBloomMaskControl = bgfx_create_uniform("mask_control", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ssfxBloomScreenRes = bgfx_create_uniform("screen_res", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_ssfxBloomCamAngle = bgfx_create_uniform("u_camAngle", BGFX_UNIFORM_TYPE_VEC4, 1);
+        if (!bgfxIsValid(s_ssfxBloomPosition) || !bgfxIsValid(s_ssfxBloomScene) ||
+            !bgfxIsValid(s_ssfxBloomEmissive) || !bgfxIsValid(s_ssfxBloomLensColors) ||
+            !bgfxIsValid(s_ssfxBloomResult) || !bgfxIsValid(s_ssfxBloomStarburst) ||
+            !bgfxIsValid(s_ssfxBloomLens) || !bgfxIsValid(s_ssfxBloomLensDirt) ||
+            !bgfxIsValid(s_ssfxBloomDown) || !bgfxIsValid(s_ssfxBloomUp) ||
+            !bgfxIsValid(s_ssfxBloomBlurSetup) || !bgfxIsValid(s_ssfxBloomSetup1) ||
+            !bgfxIsValid(s_ssfxBloomSetup2) || !bgfxIsValid(s_ssfxBloomMaskControl) ||
+            !bgfxIsValid(s_ssfxBloomScreenRes) || !bgfxIsValid(s_ssfxBloomCamAngle))
+        {
+            LogError("[BGFX] ssfx_bloom uniforms create failed");
+            DestroySsfxBloomPrograms();
+            return false;
+        }
+        LogInfo("[BGFX] ssfx_bloom programs created: build=%u combine=%u down=%u up=%u flares=%u",
+            s_ssfxBloomProgram.idx, s_ssfxBloomCombineProgram.idx,
+            s_ssfxBloomDownProgram.idx, s_ssfxBloomUpProgram.idx,
+            s_ssfxBloomFlaresProgram.idx);
+        return true;
+    }
+
+    bool SsfxBloomPass(uint16_t _width, uint16_t _height)
+    {
+        s_ssfxBloomRan = false;
+        if (!IsReady() || _width == 0 || _height == 0)
+            return false;
+        // The reference gate, r4_rendertarget_phase_combine.cpp:496-502.
+        // o.dx11_ss_bloom = ps_r4_shaders_flags.test(R4FLAG_SS_BLOOM) (r4.cpp:369);
+        // ps_r4_shaders_flags is declared in xrRender, which this layer does not
+        // link, so the flag is read off kPortR4ShaderFlags - the port's mirror of the
+        // reference default, where R4FLAG_SS_BLOOM is off. The block therefore never
+        // runs here, which is 1:1 with the reference build and is not forced on.
+        if ((kPortR4ShaderFlags & R4FLAG_SS_BLOOM) == 0)
+            return false;
+        if (RImplementation.currentViewPort != MAIN_VIEWPORT)
+            return false;
+        if (!EnsureSsfxBloomTargets(_width, _height) || !EnsureSsfxBloomPrograms())
+            return false;
+        const bgfx_texture_handle_t position = GetPositionTexture();
+        const bgfx_texture_handle_t source = GetPostCombineSource();
+        if (!bgfxIsValid(position) || !bgfxIsValid(source))
+            return false;
+
+        const bgfx_texture_handle_t black = GetSsfxBlack();
+        const float screenRes[4] =
+        {
+            float(_width), float(_height), 1.0f / float(_width), 1.0f / float(_height),
+        };
+        const float setup1[4] =
+        {
+            ps_ssfx_bloom_1.x, ps_ssfx_bloom_1.y, ps_ssfx_bloom_1.z, ps_ssfx_bloom_1.w,
+        };
+        const float setup2[4] =
+        {
+            ps_ssfx_bloom_2.x, ps_ssfx_bloom_2.y, ps_ssfx_bloom_2.z, ps_ssfx_bloom_2.w,
+        };
+        // mask_control, r4_rendertarget_phase_bloom.cpp:498-502: the lens-dirt mask
+        // is the HUD glass AND R4FLAG_SS_BLOOM_MASK_DIRT AND R_FLAG_HUD_MASK.
+        const float dirt = (g_pGamePersistent && g_pGamePersistent->GetHudGlassEnabled() &&
+            (kPortR4ShaderFlags & R4FLAG_SS_BLOOM_MASK_DIRT) != 0 &&
+            ps_r2_postscreen_flags.test(R_FLAG_HUD_MASK)) ? 1.0f : 0.0f;
+        const float maskControl[4] = { dirt, 0.0f, 0.0f, 0.0f };
+        // u_camAngle: the reference's ssfx_bloom_combine.ps has no such input at all
+        // (its shader_param_6 is commented out at :20), so the starburst is sampled
+        // at (radial, radial) with no scroll - which is exactly what the shader's
+        // `+ sOffset` / `- sOffset` pair reduces to at zero.
+        const float camAngle[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+        const uint16_t halfW = (uint16_t)(_width / 2);
+        const uint16_t halfH = (uint16_t)(_height / 2);
+        const uint16_t quarterW = (uint16_t)(_width / 4);
+        const uint16_t quarterH = (uint16_t)(_height / 4);
+
+        // Build (:355-370): s_position, s_scene (r2_RT_blur_2) and s_emissive.
+        bgfx_set_uniform(s_ssfxBloomSetup1, setup1, 1);
+        bgfx_set_texture(0, s_ssfxBloomPosition, position, 0);
+        bgfx_set_texture(1, s_ssfxBloomScene, source, 0);
+        bgfx_set_texture(2, s_ssfxBloomEmissive, black, 0);
+        if (!SubmitSsfxPass(kSsfxBloomBuildView, s_ssfxBlFb[kSsfxBlBloom1],
+                s_ssfxBloomProgram, halfW, halfH))
+            return false;
+
+        // Lens build (:377-392, element 0 of CBlender_ssfx_bloom_lens):
+        // s_emissive + s_lenscolors.
+        bgfx_set_uniform(s_ssfxBloomScreenRes, screenRes, 1);
+        bgfx_set_texture(0, s_ssfxBloomEmissive, black, 0);
+        bgfx_set_texture(1, s_ssfxBloomLensColors, s_ssfxBlLensColorsTex, 0);
+        if (!SubmitSsfxPass(kSsfxBloomLensView, s_ssfxBlFb[kSsfxBlTmp4],
+                s_ssfxBloomFlaresProgram, quarterW, quarterH))
+            return false;
+
+        // The two lens blurs (:395-416): element 1 then element 2, both the upsample
+        // program, both reading rt_ssfx_bloom_tmp4 / _tmp4_2, with
+        // blur_setup = (w/4, h/4, 0, 2.0 + 3.0 * step).
+        const bgfx_view_id_t lensBlurView[2] = { kSsfxBloomLensBlurAView, kSsfxBloomLensBlurBView };
+        const int lensBlurDst[2] = { kSsfxBlTmp4_2, kSsfxBlLens };
+        const int lensBlurSrc[2] = { kSsfxBlTmp4, kSsfxBlTmp4_2 };
+        for (int i = 0; i < 2; ++i)
+        {
+            const float blurSetup[4] =
+            {
+                float(quarterW), float(quarterH), 0.0f, 2.0f + 3.0f * float(i),
+            };
+            bgfx_set_uniform(s_ssfxBloomBlurSetup, blurSetup, 1);
+            bgfx_set_texture(0, s_ssfxBloomUp, s_ssfxBlTex[lensBlurSrc[i]], 0);
+            bgfx_set_texture(1, s_ssfxBloomDown, s_ssfxBlTex[lensBlurSrc[i]], 0);
+            if (!SubmitSsfxPass(lensBlurView[i], s_ssfxBlFb[lensBlurDst[i]],
+                    s_ssfxBloomUpProgram, quarterW, quarterH))
+                return false;
+        }
+
+        // Downsample (:427-450): six halving steps, blur_setup.w is
+        // ps_ssfx_bloom_2.x (the blur radius) throughout, and the source of each is
+        // the previous step's target (blender_bloom_build.cpp:255, :264, :274, :283,
+        // :291, :300).
+        const bgfx_view_id_t downView[6] =
+        {
+            kSsfxBloomDown2View, kSsfxBloomDown4View, kSsfxBloomDown8View,
+            kSsfxBloomDown16View, kSsfxBloomDown32View, kSsfxBloomDown64View,
+        };
+        const int downSrc[6] =
+        {
+            kSsfxBlBloom1, kSsfxBlTmp2, kSsfxBlTmp4, kSsfxBlTmp8, kSsfxBlTmp16, kSsfxBlTmp32,
+        };
+        for (int i = 0; i < 6; ++i)
+        {
+            const u32 sampleScale = 1u << (i + 1);
+            const uint16_t dw = (uint16_t)(_width / sampleScale);
+            const uint16_t dh = (uint16_t)(_height / sampleScale);
+            if (dw == 0 || dh == 0)
+                return false;
+            const float blurSetup[4] = { float(dw), float(dh), 0.0f, ps_ssfx_bloom_2.x };
+            bgfx_set_uniform(s_ssfxBloomBlurSetup, blurSetup, 1);
+            bgfx_set_texture(0, s_ssfxBloomUp, s_ssfxBlTex[downSrc[i]], 0);
+            if (!SubmitSsfxPass(downView[i], s_ssfxBlFb[downSrc[i] + 1],
+                    s_ssfxBloomDownProgram, dw, dh))
+                return false;
+        }
+
+        // Upsample (:458-481): five steps back up, ending in rt_ssfx_bloom_tmp2. The
+        // source pairings are the blender's own - tmp64/tmp64, tmp32/tmp32_2,
+        // tmp16/tmp16_2, tmp8/tmp8_2, tmp4/tmp4_2 (blender_bloom_build.cpp:324-325,
+        // :334-335, :344-345, :354-355, :364-365) - s_downsample then s_bloom.
+        const bgfx_view_id_t upView[5] =
+        {
+            kSsfxBloomUp32View, kSsfxBloomUp16View, kSsfxBloomUp8View,
+            kSsfxBloomUp4View, kSsfxBloomUp2View,
+        };
+        const int upDown[5] = { kSsfxBlTmp64, kSsfxBlTmp32, kSsfxBlTmp16, kSsfxBlTmp8, kSsfxBlTmp4 };
+        const int upBloom[5] =
+        {
+            kSsfxBlTmp64, kSsfxBlTmp32_2, kSsfxBlTmp16_2, kSsfxBlTmp8_2, kSsfxBlTmp4_2,
+        };
+        const int upDst[5] =
+        {
+            kSsfxBlTmp32_2, kSsfxBlTmp16_2, kSsfxBlTmp8_2, kSsfxBlTmp4_2, kSsfxBlTmp2,
+        };
+        for (int i = 0; i < 5; ++i)
+        {
+            const u32 sampleScale = 1u << (5 - i);
+            const uint16_t uw = (uint16_t)(_width / sampleScale);
+            const uint16_t uh = (uint16_t)(_height / sampleScale);
+            if (uw == 0 || uh == 0)
+                return false;
+            const float blurSetup[4] = { float(uw), float(uh), 0.0f, ps_ssfx_bloom_2.x };
+            bgfx_set_uniform(s_ssfxBloomBlurSetup, blurSetup, 1);
+            bgfx_set_texture(0, s_ssfxBloomUp, s_ssfxBlTex[upBloom[i]], 0);
+            bgfx_set_texture(1, s_ssfxBloomDown, s_ssfxBlTex[upDown[i]], 0);
+            if (!SubmitSsfxPass(upView[i], s_ssfxBlFb[upDst[i]],
+                    s_ssfxBloomUpProgram, uw, uh))
+                return false;
+        }
+
+        // Combine (:486-504): rt_ssfx_bloom_tmp2 as s_ssfx_bloom plus the three sheets
+        // and rt_ssfx_bloom_lens, back into rt_ssfx_bloom1 - the same target the
+        // build wrote, which is why this draw needs its own view.
+        bgfx_set_uniform(s_ssfxBloomSetup1, setup1, 1);
+        bgfx_set_uniform(s_ssfxBloomSetup2, setup2, 1);
+        bgfx_set_uniform(s_ssfxBloomMaskControl, maskControl, 1);
+        bgfx_set_uniform(s_ssfxBloomScreenRes, screenRes, 1);
+        bgfx_set_uniform(s_ssfxBloomCamAngle, camAngle, 1);
+        bgfx_set_texture(0, s_ssfxBloomResult, s_ssfxBlTex[kSsfxBlTmp2], 0);
+        bgfx_set_texture(1, s_ssfxBloomStarburst, s_ssfxBlStarburstTex, 0);
+        bgfx_set_texture(2, s_ssfxBloomLens, s_ssfxBlTex[kSsfxBlLens], 0);
+        bgfx_set_texture(3, s_ssfxBloomLensDirt, s_ssfxBlLensDirtTex, 0);
+        if (!SubmitSsfxPass(kSsfxBloomCombineView, s_ssfxBlFb[kSsfxBlBloom1],
+                s_ssfxBloomCombineProgram, halfW, halfH))
+            return false;
+
+        s_ssfxBloomRan = true;
+        return true;
+    }
+
+    bgfx_texture_handle_t GetSsfxBloomTexture()
+    {
+        if (s_ssfxBloomRan && bgfxIsValid(s_ssfxBlTex[kSsfxBlBloom1]))
+            return s_ssfxBlTex[kSsfxBlBloom1];
+        return BGFX_INVALID_HANDLE;
     }
 
     bgfx_texture_handle_t GetBloomTexture()
