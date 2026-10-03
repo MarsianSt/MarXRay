@@ -219,10 +219,21 @@ namespace
     // reference draws one volume per light and adds it into rt_Accumulator; bgfx has
     // neither stencil nor a per-light pass, so the resolve reads the light list as
     // three vec4 per light and evaluates the same volumes per pixel
-    // (accum_base_ps.sc). Capacity is the only place this port is not 1:1: the
-    // reference has no per-frame cap, so a level with more lights than this loses
-    // the tail and says so in the log rather than silently.
-    const u32 kMaxDynamicLights = 32;
+    // (accum_base_ps.sc).
+    //
+    // Two numbers, not one. accum_base_ps.sc:37 hardcodes
+    // `#define MAX_DYN_LIGHTS 32`, and the shaders are read-only, so 32 is the
+    // batch: SetDynamicLightUniforms/SubmitDynamicLights feed the list in
+    // batches of that size, each its own additive submit into the same
+    // rt_Accumulator, which sums the per-light terms - so batching is
+    // arithmetically the same single accumulation, and the reference's
+    // per-frame ceiling is reachable without touching the shader.
+    //
+    // That ceiling is 127: r4_rendertarget_accum_point.cpp:48-51, the stencil
+    // mask comment - the light id IS the stencil value and 0x01 is the scene
+    // mask, so ids stop fitting in a byte at 127.
+    const u32 kLightBatch = 32;    // accum_base_ps.sc:37 MAX_DYN_LIGHTS
+    const u32 kMaxDynamicLights = 128;   // the reference's 127-light stencil range
     bgfx_uniform_handle_t s_lightCount = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_lights = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_lightParams = BGFX_INVALID_HANDLE;
@@ -1384,12 +1395,17 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
     // shadow_pcss() directly (shadow.h:283-294); the shader reads the same value
     // through u_shadowParams, so the two cannot disagree.
     const u32   kSunQuality           = 1;
-    // Spot depth range/bias, ps_r2_ls_depth_scale / ps_r2_ls_depth_bias
-    // (xrRender_console.cpp:300-301, defaults 1.0 / -0.0001). Same story as the
-    // sun constants above: read at runtime by r4_rendertarget_accum_spot.cpp:87-88,
-    // repeated here verbatim.
-    const float kSpotDepthScale       = 1.0f;
-    const float kSpotDepthBias        = -0.0001f;
+    // Spot depth range/bias, ps_r2_ls_depth_scale / ps_r2_ls_depth_bias - the fRange /
+    // fBias of r4_rendertarget_accum_spot.cpp:95 and :101, i.e. the _33 and _43 rows of
+    // m_TexelAdjust (the light-space Z remap and the depth offset of the spot shadow
+    // projection). Read live so the r2_ls_depth_scale / r2_ls_depth_bias console
+    // commands (xrRender_console.cpp:1220-1221) reach the spot atlas as they reach the
+    // reference. The reference defaults are 1.00001f / -0.0003f
+    // (xrRender_console.cpp:298-299) - not the 1.0f / -0.0001f quoted in
+    // xrRender_console.h:121-122 and not what this port hardcoded. Defined in
+    // bgfxRenderCompat.cpp; spot map size stays kSpotLsSquality-driven, see above.
+    #define kSpotDepthScale       ps_r2_ls_depth_scale
+    #define kSpotDepthBias        ps_r2_ls_depth_bias
 
     void DestroyShadow()
     {
@@ -2660,20 +2676,69 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
             lowland[2] = g_discord.LowlandFogBaseHeight;
             lowland[3] = 0.0f;
 
+            // CLight_DB::Update, SourcesAXR/Layers/xrRender/Light_DB.cpp:259-303 -
+            // the sun_adapted object every accumulator and the combine read
+            // (r4_rendertarget_accum_direct.cpp:46, :60-63 and
+            // r4_rendertarget_phase_combine.cpp:245-253).
+            //
+            // Direction. `sun_adapted->set_rotation` gets OD (OD = normalize(E.sun_dir))
+            // when the sun is dynamic, and AD when it is static; AD is OD itself unless
+            // the static/SoC branch tilts it, "for some reason E.sun_dir can point-up"
+            // (Light_DB.cpp:263-279): AD = (0,-0.75,0) + E.sun_dir, normalized, retried
+            // while it degenerates. accum_direct reads fuckingsun->direction, i.e. that
+            // same field, so the two arms have to be told apart here.
+            Fvector OD, AD;
+            OD.set(env->sun_dir).normalize();
+            if (!::r2_sun_static && !ShadowOfChernobylMode)
+                AD.set(env->sun_dir).normalize();
+            else
+            {
+                AD.set(0.0f, -0.75f, 0.0f).add(env->sun_dir);
+                u32 counter = 0;
+                while (AD.magnitude() < 0.001f && counter < 10)
+                {
+                    AD.add(env->sun_dir);
+                    ++counter;
+                }
+                AD.normalize();
+            }
+            const Fvector& sun_adapted_dir = ::r2_sun_static ? AD : OD;
+
             Fvector vd;
-            Device.mView.transform_dir(vd, env->sun_dir);
-            vd.normalize_safe();
+            Device.mView.transform_dir(vd, sun_adapted_dir);
+            vd.normalize();
             sunDir[0] = vd.x;
             sunDir[1] = vd.y;
             sunDir[2] = vd.z;
             sunDir[3] = 0.0f;
 
-    sunColor[0] = env->sun_color.x;
-    sunColor[1] = env->sun_color.y;
-    sunColor[2] = env->sun_color.z;
-    sunColor[3] = 0.0f;
+            // Colour. Light_DB.cpp:281-296:
+            //     sun_lumscale  = ps_r2_sun_lumscale;
+            //     if (bWeatherSunLumscale) sun_lumscale += current_env->sun_lumscale;
+            //     sun_adapted->set_color(E.sun_color * sun_lumscale);
+            // ps_r2_sun_lumscale is an xrRender console variable
+            // (xrRender_console.cpp:312, default 1.0f, r2_sun_lumscale in
+            // :1190) and is defined by this layer in bgfxRenderCompat.cpp, so it is
+            // read here - the same reason kSunLumscaleAmb above is not.
+            float sun_lumscale = ps_r2_sun_lumscale;
+            if (bWeatherSunLumscale)
+                sun_lumscale += env->sun_lumscale;
+            // Fcolor(float,float,float) is not a ctor of _color<float> (xrCore/_color.h:
+            // it takes four floats or a u32), so the adapted colour is spelled out as
+            // the three components Light_DB.cpp:296 passes to set_color.
+            const float sun_adapted_r = env->sun_color.x * sun_lumscale;
+            const float sun_adapted_g = env->sun_color.y * sun_lumscale;
+            const float sun_adapted_b = env->sun_color.z * sun_lumscale;
 
-    sunSpec[0] = u_diffuse2s(env->sun_color.x, env->sun_color.y, env->sun_color.z);
+            sunColor[0] = sun_adapted_r;
+            sunColor[1] = sun_adapted_g;
+            sunColor[2] = sun_adapted_b;
+            sunColor[3] = 0.0f;
+
+    // u_diffuse2s(L_clr) on the SAME adapted colour, r4_rendertarget_phase_combine.cpp:247-248
+    // and r4_rendertarget_accum_direct.cpp:60-61 - L_spec is derived after the
+    // lumscale, not from the raw descriptor value.
+    sunSpec[0] = u_diffuse2s(sun_adapted_r, sun_adapted_g, sun_adapted_b);
     sunSpec[1] = 0.0f;
     sunSpec[2] = 0.0f;
     sunSpec[3] = 0.0f;
@@ -2887,6 +2952,7 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         u32 n_static_skip = 0;
         u32 n_type_skip = 0;
         u32 n_dist_skip = 0;
+        u32 n_occq_skip = 0;
         for (u32 i = 0; i < RImplementation.lstSpatial.size(); ++i)
         {
             if (count >= _capacity)
@@ -2913,6 +2979,32 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
             if (L->flags.type != IRender_Light::POINT && L->flags.type != IRender_Light::SPOT)
             {
                 ++n_type_skip;
+                continue;
+            }
+
+            // r2_R_lights.cpp:193 and :204, `if (L->vis.visible)` in front of
+            // accum_point / accum_spot (and :251 / :264 in the leftovers loop). The
+            // state behind it is light::vis_prepare / light::vis_update
+            // (port/light_vis.cpp, the R4 light_vis.cpp 1:1), driven once per light
+            // per frame by light_Package::vis_prepare / vis_update from
+            // r4_R_render.cpp:427 and :555 - the package walks its three vectors,
+            // this loop is the merged equivalent.
+            //
+            // Three things come out of that call:
+            //   - gi_generate (light_vis.cpp:13), the ONLY producer of light::indirect,
+            //     which AccumIndirectPass / render_indirect then consume. It is not
+            //     behind R2FLAG_GI: with the flag off it sets indirect_photons to 0
+            //     (light_GI.cpp:14) and traces no rays, exactly as in the reference.
+            //   - skiptest for an unshadowed light - R2FLAG_EXP_DONT_TEST_UNSHADOWED
+            //     is in the default set (light_vis.cpp:36, :45).
+            //   - the OCCQ state: the safe_area early-out when the camera is inside
+            //     the volume (:45), the 1..3 frame reschedule it takes, and the query
+            //     for a shadowed light that is outside it.
+            L->vis_prepare();
+            L->vis_update();
+            if (!L->vis.visible)
+            {
+                ++n_occq_skip;
                 continue;
             }
 
@@ -2969,14 +3061,18 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
             p[2] = L_pos.z;
             p[3] = 1.f / (range * range);   // accum_point.cpp:104 / accum_spot.cpp:149-150
 
-            // L_clr: accum_point.cpp:36 / accum_spot.cpp:123. accum_spot multiplies it
-            // by get_LOD() at :124, which is 1 for an unshadowed light (light.cpp:384),
-            // so both accumulators see the colour as it is here.
+            // L_clr: accum_spot.cpp:123-125 - `L_clr.set(L->color.r,g,b)` then
+            // `L_clr.mul(L->get_LOD())` and only THEN `L_spec = u_diffuse2s(L_clr)`.
+            // get_LOD() (light.cpp:382-389) returns 1 for an unshadowed light, so
+            // accum_point.cpp:36-37, which has no get_LOD() call, sees the same
+            // colour - but the SPOT arm of this merged loop does not, and the
+            // distance fade ps_r2_slight_fade (r_ssaGLOD_start/end) belongs to it.
             // accum_point.cpp:105 / accum_spot.cpp:151, "Ldynamic_color" = (L_clr.rgb, L_spec)
-            const float spec = u_diffuse2s(L->color.r, L->color.g, L->color.b);
-            p[4] = L->color.r;
-            p[5] = L->color.g;
-            p[6] = L->color.b;
+            const float lod = L->get_LOD();
+            const float spec = u_diffuse2s(L->color.r * lod, L->color.g * lod, L->color.b * lod);
+            p[4] = L->color.r * lod;
+            p[5] = L->color.g * lod;
+            p[6] = L->color.b * lod;
             p[7] = spec;                    // L_spec = u_diffuse2s(L_clr)
 
             // accum_spot.cpp:126-129, the view-space axis of the cone (transform_dir +
@@ -3061,16 +3157,23 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         if (s_accdiag < 5)
         {
             ++s_accdiag;
-            LogInfo("[BGFX][diag] accum walk: spatial=%u count=%u skip_static=%u skip_type=%u skip_dist=%u",
-                (u32)RImplementation.lstSpatial.size(), count, n_static_skip, n_type_skip, n_dist_skip);
+            LogInfo("[BGFX][diag] accum walk: spatial=%u count=%u skip_static=%u skip_type=%u skip_occq=%u skip_dist=%u",
+                (u32)RImplementation.lstSpatial.size(), count, n_static_skip, n_type_skip, n_occq_skip, n_dist_skip);
         }
         return count;
     }
 
-    // Feeds accum_base_ps.sc with this frame's dynamic lights. Called from
-    // ResolvePass, i.e. once per frame, right before the submit that reads them.
+    // This frame's dynamic light count, filled by SetDynamicLightUniforms.
+    u32 s_dynLightCount = 0;
+
+    // Walks this frame's dynamic lights into the staging arrays. Called from
+    // AccumPass, i.e. once per frame, right before the submits that read them.
+    // The count lands in s_dynLightCount; the batched uniform feeds that follow
+    // are SubmitDynamicLights(), because accum_base_ps.sc only has room for
+    // kLightBatch lights at a time (see the constant).
     void SetDynamicLightUniforms()
     {
+        s_dynLightCount = 0;
         if (!bgfxIsValid(s_lightCount) || !bgfxIsValid(s_lights) || !bgfxIsValid(s_lightParams))
             return;
 
@@ -3082,13 +3185,7 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
             s_lightParamData.data(),
             s_spotShadowData.data(),
             kMaxDynamicLights);
-
-        const float count4[4] = { (float)count, 0.f, 0.f, 0.f };
-        bgfx_set_uniform(s_lightCount, count4, 1);
-        bgfx_set_uniform(s_lights, s_lightData.data(), 3 * kMaxDynamicLights);
-        bgfx_set_uniform(s_lightParams, s_lightParamData.data(), kMaxDynamicLights);
-        if (bgfxIsValid(s_spotShadowMat))
-            bgfx_set_uniform(s_spotShadowMat, s_spotShadowData.data(), kMaxDynamicLights);
+        s_dynLightCount = count;
 
         // One line, the first frame that has lights: the only visible evidence that
         // the accumulators are fed, since from inside the resolve they are just a sum.
@@ -3101,6 +3198,30 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
                 s_lightData[0], s_lightData[1], s_lightData[2],
                 sqrtf(1.f / s_lightData[3]) / 0.95f,
                 atanf(s_lightParamData[1]) * 2.f);
+        }
+    }
+
+    // The accum_base draw, in kLightBatch-sized batches. accum_base.ps:88 returns
+    // Ldynamic_color * light * s * lightmap and every one of those terms is added to
+    // rt_Accumulator with src ONE / dst ONE, so a batch is the same sum the single
+    // draw would have produced for those 32 lights - the batching is a capacity
+    // mechanism, not an approximation. The reference needs none of this: it draws
+    // one volume per light, capped only by the stencil id range (accum_point.cpp:48).
+    void SubmitDynamicLights()
+    {
+        if (!bgfxIsValid(s_accumBaseProgram) || !bgfxIsValid(s_lightCount))
+            return;
+        const u32 count = s_dynLightCount;
+        for (u32 base = 0; base < count; base += kLightBatch)
+        {
+            const u32 n = (count - base) < kLightBatch ? (count - base) : kLightBatch;
+            const float count4[4] = { (float)n, 0.f, 0.f, 0.f };
+            bgfx_set_uniform(s_lightCount, count4, 1);
+            bgfx_set_uniform(s_lights, &s_lightData[base * 12], 3 * kLightBatch);
+            bgfx_set_uniform(s_lightParams, &s_lightParamData[base * 4], kLightBatch);
+            if (bgfxIsValid(s_spotShadowMat))
+                bgfx_set_uniform(s_spotShadowMat, &s_spotShadowData[base * 16], kLightBatch);
+            bgfx_submit(bgfxHDR::kAccumView, s_accumBaseProgram, 0, BGFX_DISCARD_ALL);
         }
     }
 
@@ -4206,6 +4327,10 @@ namespace bgfxHDR
         return true;
     }
 
+    // The reflected / indirect element of rt_Accumulator, defined below the
+    // accum pass that submits it.
+    void AccumIndirectPass();
+
     // rt_Accumulator, the AXR r2_RT_accum. Two draws, one target, additive -
     // exactly the pair of accumulations the reference makes into it:
     //   accum_sun_near_ps.sc  the sun lobe, blender_light_direct.cpp:24
@@ -4285,34 +4410,53 @@ namespace bgfxHDR
         // renders into it - the shader only reads it for u_lightParams.z.
         if (bgfxIsValid(s_spotSmapSampler) && bgfxIsValid(s_spotSmap))
             bgfx_set_texture(7, s_spotSmapSampler, s_spotSmap, 0);
-        bgfx_submit(kAccumView, s_accumBaseProgram, 0, BGFX_DISCARD_ALL);
+        SubmitDynamicLights();
+
+        // The reflected / indirect element, the last of the writes rt_Accumulator
+        // takes (blender_light_reflected.cpp:15). In the reference it is not a pass
+        // but render_indirect, called right after each accum_point / accum_spot
+        // (r2_R_lights.cpp:194-195, :206-207, :219-220, :252-253, :266-267), i.e.
+        // interleaved per light; here it is one batched draw over the photon list
+        // CollectIndirectLights() builds, which is the same per-photon term and the
+        // same additive target.
+        AccumIndirectPass();
         return true;
     }
 
     // The reflected / indirect element, accum_indirect.ps through
     // CBlender_accum_reflected (blender_light_reflected.cpp:15), the fourth and
-    // last of the writes rt_Accumulator takes. Deliberately NOT submitted from
-    // AccumPass above. The shader and its uniforms exist and are created and
-    // destroyed, so the element is ported and bound; the draw is held back because
-    // its source data does not exist in this build:
+    // last of the writes rt_Accumulator takes. Submitted from AccumPass above.
     //
-    //   - R2FLAG_GI (xrRender_console.h:204, = 1<<6) is not in the ps_r2_ls_flags
-    //     initialiser (bgfxRenderCompat.cpp:69-89, the xrRender_console.cpp:247-264
-    //     copy), so the r2_gi console var is 0 and no config in gamedata/configs
-    //     sets it. The reference's only caller, CRender::render_indirect, returns on
-    //     exactly that test (r2_R_lights.cpp:277) and is never reached.
-    //   - light::gi_generate() (light_GI.cpp:9), the only producer of
-    //     light::indirect, has no caller in this layer, so indirect is empty even
-    //     with the flag forced on - and r2_R_lights.cpp:281-282 returns on that too.
+    // The data exists now: light::gi_generate (light_GI.cpp:9) - the only producer
+    // of light::indirect - is reached through light::vis_prepare (light_vis.cpp:13,
+    // `if (int(indirect_photons)!=ps_r2_GI_photons) gi_generate()`), which
+    // light_Package::vis_prepare calls for every light every frame. The guard stays
+    // the reference's own: R2FLAG_GI (r2_R_lights.cpp:277) is not in the
+    // ps_r2_ls_flags initialiser (bgfxRenderCompat.cpp:69-89, the
+    // xrRender_console.cpp:247-265 copy), so in the shipped configuration both the
+    // reference and this port collect no photons and the pass contributes nothing -
+    // gi_generate itself sets indirect_photons to 0 when the flag is off
+    // (light_GI.cpp:14) and clears the vector.
     //
-    // Wiring the submit would therefore be dead code that runs once per frame to
-    // discover there is nothing to draw. When the GI path is ported, this is the
-    // submit that goes into AccumPass after the accum_base draw above, with
-    // SetIndirectUniforms() feeding u_indirect / u_indirectCount and the same
-    // G-buffer stages (1 and 2) and additive state - see CollectIndirectLights()
-    // for the reference's own per-photon construction.
+    // So the submit is unconditional and empty-by-default rather than dropped:
+    // turning r2_gi on is then all it takes for the reference's own terms to appear.
+    // Same G-buffer stages (1 and 2) and additive state as the draw above, same
+    // batching reason (accum_indirect_ps.sc's own array cap), see
+    // CollectIndirectLights() for the per-photon construction.
     void AccumIndirectPass()
     {
+        if (!bgfxIsValid(s_accumIndirectProgram) || !bgfxIsValid(s_indirectCount))
+            return;
+        u32 count = 0;
+        SetIndirectUniforms(count);
+        for (u32 base = 0; base < count; base += kMaxIndirectLights)
+        {
+            const u32 n = (count - base) < kMaxIndirectLights ? (count - base) : kMaxIndirectLights;
+            const float count4[4] = { (float)n, 0.f, 0.f, 0.f };
+            bgfx_set_uniform(s_indirectCount, count4, 1);
+            bgfx_set_uniform(s_indirect, &s_indirectData[base * 12], 3 * kMaxIndirectLights);
+            bgfx_submit(kAccumView, s_accumIndirectProgram, 0, BGFX_DISCARD_ALL);
+        }
     }
 
     // The ambient half: hdiffuse, i.e. what hmodel() produces (combine_1.ps:166) and

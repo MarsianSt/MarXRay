@@ -166,7 +166,27 @@ public:
 
 	// debug draw (inert)
 	void dbg_DrawOBB			(Fmatrix& T, Fvector& half_dim, u32 C)	{}
-	void dbg_DrawLINE			(Fmatrix& T, Fvector& p1, Fvector& p2, u32 C)	{}
+	void dbg_DrawLINE		(Fmatrix& T, Fvector& p1, Fvector& p2, u32 C)	{}
+
+	// Stencil. r4.h's CBackend::set_Stencil, the overload pair light_vis.cpp:64-66
+	// (light::vis_prepare) and r4_rendertarget_accum_point.cpp:59-69 (the light mask)
+	// use. bgfx has no stencil buffer, so the state is inert - but the call sites
+	// stay, exactly like every other RCache.* in the ported files.
+	struct _Stencil
+	{
+		BOOL		enable;
+		BOOL		less_equal;	// D3DCMP_LESSEQUAL
+		u32			ref;
+		u32			mask;
+		u32			writemask;
+	};
+	IC void						set_Stencil			(BOOL enable)	{}
+	IC void						set_Stencil			(BOOL enable, BOOL less_equal, u32 ref, u32 mask, u32 writemask)	{}
+	IC void						set_Stencil			(BOOL enable, BOOL less_equal, u32 ref, u32 mask, u32 writemask,
+									u32 op_keep, u32 op_keep2, u32 op_replace)	{}
+	IC void						set_Stencil			(const _Stencil& S)	{}
+	IC void						set_ColorWriteEnable	()	{}
+	IC void						set_ColorWriteEnable	(BOOL)	{}
 };
 
 extern CBackend		RCache;

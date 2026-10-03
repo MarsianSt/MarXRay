@@ -344,6 +344,9 @@
     <ClCompile Include="port/light_GI.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="port/light_vis.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="port/Light_Render_Direct_ComputeXFS.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

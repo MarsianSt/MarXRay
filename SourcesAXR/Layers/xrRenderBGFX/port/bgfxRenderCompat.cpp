@@ -87,6 +87,15 @@ int			ps_r2_GI_photons = 16;											// xrRender_console.cpp:295
 float		ps_r2_GI_clip = EPS_L;											// xrRender_console.cpp:296
 float		ps_r2_GI_refl = .9f;											// xrRender_console.cpp:297
 float		ps_r2_slight_fade = 0.5f;										// xrRender_console.cpp:325
+// Spot shadow-map depth range and bias - the fRange / fBias of
+// r4_rendertarget_accum_spot.cpp:95 and :101, i.e. the _33 and _43 rows of
+// m_TexelAdjust. bgfxHDR::SpotShadowMatrix reads these two live, so the
+// r2_ls_depth_scale / r2_ls_depth_bias console commands (xrRender_console.cpp:1220-1221)
+// reach the port exactly as they reach the reference. The reference's defaults are
+// 1.00001f / -0.0003f (xrRender_console.cpp:298-299), NOT the 1.0f / -0.0001f its
+// own header comments quote (xrRender_console.h:121-122).
+float		ps_r2_ls_depth_scale = 1.00001f;								// xrRender_console.cpp:298
+float		ps_r2_ls_depth_bias = -0.0003f;								// xrRender_console.cpp:299
 float		ps_r2_sun_lumscale = 1.0f;	// xrRender_console.cpp:312 fallback ("start_settings"/"sun_lumscale", no advanced_settings in this layer)
 float		ps_r2_aref_strength = 300.f;	// xrRender_console.cpp (READ_IF_EXISTS "start_settings"/"r2_aref_strength", 300.f)
 BOOL		r2_sun_static = FALSE;	// xrRender_console.cpp (no CCC_Mask command; R2FLAG_SUN_STATIC half of o.sunstatic in r4.cpp:279 deliberately dropped, see bgfxRenderInterface.h:169-182)
@@ -125,14 +134,85 @@ void CRender::LoadLights(IReader* fs)
 }
 
 // light_Package::clear вЂ” SourcesAXR/Layers/xrRender/Light_Package.cpp:4-9, verbatim.
-// Only clear() is defined here: sort/vis_prepare/vis_update need
-// light::vis_prepare/vis_update (light_vis.cpp, not ported), and nothing in
-// this layer calls them (CLight_DB::Update calls clear() only).
 void	light_Package::clear()
 {
 	v_point.clear();
 	v_spot.clear();
 	v_shadowed.clear();
+}
+
+// SourcesAXR/Layers/xrRender/Light_Package.cpp:12-71, verbatim. sort / vis_prepare /
+// vis_update used to be absent from this layer for want of light::vis_prepare /
+// light::vis_update (light_vis.cpp, not ported); port/light_vis.cpp is the R4
+// light_vis.cpp 1:1, so the whole package interface is here now.
+//
+// vis_prepare / vis_update are the OCCQ half of the frame: r4_R_render.cpp:427 calls
+// vis_prepare right after the shadow maps are packed, r4_R_render.cpp:555 calls
+// vis_update, and render_lights - the function that tests vis.visible before every
+// accum_point / accum_spot (r2_R_lights.cpp:193, :204, :251, :264) - runs right after.
+IC bool pred_light_cmp(light* _1, light* _2)
+{
+	return _1->range > _2->range; // sort by range
+}
+
+void	light_Package::sort		()
+{
+	// resort lights (pending -> at the end), maintain stable order
+	std::stable_sort	(v_point.begin(),	v_point.end(),		pred_light_cmp);
+	std::stable_sort	(v_spot.begin(),	v_spot.end(),		pred_light_cmp);
+	std::stable_sort	(v_shadowed.begin(),v_shadowed.end(),	pred_light_cmp);
+}
+
+void light_Package::vis_prepare()
+{
+    for (light* L : v_point)
+        L->vis_prepare();
+    for (light* L : v_shadowed)
+        L->vis_prepare();
+    for (light* L : v_spot)
+        L->vis_prepare();
+}
+
+void light_Package::vis_update()
+{
+    if (!v_spot.empty())
+    {
+        for (int it = v_spot.size() - 1; it >= 0; it--)
+        {
+            light* L = v_spot[it];
+            L->vis_update();
+        }
+    }
+
+    if (!v_shadowed.empty())
+    {
+        for (int it = v_shadowed.size() - 1; it >= 0; it--)
+        {
+            light* L = v_shadowed[it];
+            L->vis_update();
+        }
+    }
+
+    if (!v_point.empty())
+    {
+        for (int it = v_point.size() - 1; it >= 0; it--)
+        {
+            light* L = v_point[it];
+            L->vis_update();
+        }
+    }
+}
+
+// CRenderTarget::draw_volume (r4_rendertarget.cpp), the volume draw light::vis_prepare
+// issues between occq_begin and occq_end (light_vis.cpp:67). The reference counts the
+// fragments that draw survives against the 0x01 scene stencil in the HW occlusion
+// query. This port has no stencil mask pass and no per-light geometry - accum_base_ps.sc
+// evaluates the volumes per pixel instead - so there is nothing to draw here, and the
+// query primitive stays the "always visible" stub CRender::occq_get returns
+// (bgfxRenderCompat.h). The call site is kept so the shape of the reference survives.
+void CLightTarget::draw_volume(light* L)
+{
+	(void)L;
 }
 
 // Submits one particle visual. CParticleEffect::Render feeds its live PAPI

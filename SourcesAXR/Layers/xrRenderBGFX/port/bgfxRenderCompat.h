@@ -47,6 +47,11 @@ struct CLightTarget
 	IBlender*	b_accum_spot = nullptr;
 	IBlender*	b_accum_spot_msaa[8] = {};
 	IBlender*	b_accum_volumetric_msaa[8] = {};
+
+	// CRenderTarget::draw_volume (r4_rendertarget.cpp), the one call light::vis_prepare
+	// makes between occq_begin and occq_end (light_vis.cpp:67) - the volume draw whose
+	// surviving fragments the occlusion query counts. See the note on CRender::occq_begin.
+	void	draw_volume(light* L);
 };
 
 class CRender
@@ -102,11 +107,22 @@ public:
 	void				set_Feedback(R_feedback* V, u32 id) { val_feedback_breakp = id; val_feedback = V; }
 	void				get_Counters(u32& s, u32& d) { s = counter_S; d = counter_D; }
 	void				clear_Counters() { counter_S = counter_D = 0; }
-	// occq: bgfx has no HW occlusion queries; no-op keeps smapvis state
+	// occq: bgfx has no HW occlusion queries, so no-op keeps the smapvis state
 	// machine compiling (smapvis.cpp:65,70,84) and treats casters as visible.
+	//
+	// The reported fragment count is deliberately LARGE, not 1. Both readers read it
+	// as "big = visible" and only the zero end means "culled":
+	//   smapvis::flushoccq   light_smapvis.cpp:84-93  `if (0==fragments) invisible`
+	//   light::vis_update    light_vis.cpp:82-84      `visible = (fragments > 4)`
+	// Returning 1 satisfies the first and fails the second, which would cull every
+	// shadowed light in the frame. The value here is the reference's own worst case
+	// for a fully visible volume: the whole screen.
+	// STILL A STUB - a real query needs the 0x01 scene stencil
+	// (r4_rendertarget_phase_accumulator.cpp:53) plus a per-light volume draw, which
+	// this port's per-pixel accumulator (accum_base_ps.sc) does not have.
 	u32					occq_begin(u32& ID) { (void)ID; return 0; }	// r4.h:253
 	void				occq_end(u32& ID) { (void)ID; }				// r4.h:254
-	u64					occq_get(u32& ID) { (void)ID; return 1; }	// r4.h:255
+	u64					occq_get(u32& ID) { (void)ID; return 0xFFFFFFFFull; }	// r4.h:255
 	void				occq_free(u32 ID) { (void)ID; }				// r4.h:256, light.cpp:63
 	void				r_dsgraph_insert_static(dxRender_Visual* p) { (void)p; }	// smapvis.cpp:67
 	void				r_dsgraph_render_graph(u32 prio, bool clr = true) { (void)prio; (void)clr; } // smapvis.cpp:68
