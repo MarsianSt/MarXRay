@@ -542,23 +542,23 @@ void bgfxRenderDeviceRender::Begin()
     // Sky and clouds (AXR skybox_2t.ps / clouds.ps, drawn by
     // CEnvDescriptorMixerRender into rt_Generic_0 / rt_Generic_1 at
     // r4_rendertarget_phase_combine.cpp:143-145, :166, :170 with CULL_NONE and no
-    // stencil). This port keeps them where the reference-order comment below says
-    // they have to stay for now - inside the G-buffer block, before the resolve -
-    // so the target is the albedo framebuffer: attachment 0 is the rt_Color surface
-    // the reference writes the low channel into, and it carries the scene depth, so
-    // the LEQUAL test in RenderSky keeps the sky behind the geometry. The high
-    // channel needs no target here: the resolve passes the sky radiance through
-    // untouched (the P == 0 early-out of combine_1_nomsaa_ps.sc), so the combine_1
-    // view's second attachment picks the sky up like any other pixel - the same value
-    // sky2.ps:60 writes itself, from the same rgb.
+    // stencil). The target is therefore the split-HDR pair plus the scene depth -
+    // GetSkyFrameBuffer(), the twin of u_setrt(rt_Generic_0, rt_Generic_1, 0,
+    // HW.pBaseZB) at :145 - and the view clears it to {0,0,0,0} first, which is
+    // the reference's own ClearRenderTargetView pair at :143-144. combine_1 then
+    // blends over this content with the reference's stencil mask and
+    // D3DBLEND_INVSRCALPHA / D3DBLEND_SRCALPHA pair (blender_combine.cpp:16-18),
+    // so the sky survives at the pixels no G-buffer writer covered.
     //
     // This view has to be bound once per frame, like every other one in the order:
     // bgfx drops the submits of a view that was never given a framebuffer, which is
     // what made the sky black - the cube, the clouds and the program were all
     // loaded and the sky was simply never rasterized.
-    bgfx_set_view_frame_buffer(bgfxHDR::kSkyView, bgfxHDR::GetWallmarkFrameBuffer());
+    bgfx_set_view_frame_buffer(bgfxHDR::kSkyView, bgfxHDR::GetSkyFrameBuffer());
     bgfx_set_view_rect(bgfxHDR::kSkyView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
-    bgfx_set_view_clear(bgfxHDR::kSkyView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    // BGFX_CLEAR_COLOR only: :143-144 clears the two colour render targets and
+    // leaves HW.pBaseZB (and its stencil plane, the accumulator's ">= 1" mask) alone.
+    bgfx_set_view_clear(bgfxHDR::kSkyView, BGFX_CLEAR_COLOR, 0x00000000, 1.0f, 0);
     bgfx_set_view_mode(bgfxHDR::kSkyView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kSkyView);
 
@@ -785,16 +785,13 @@ void bgfxRenderDeviceRender::Begin()
     //     0, because the caster pass has to run before the geometry so the map
     //     exists by the time the resolve samples it (r2_R_sun.cpp:722-741 is drawn
     //     before r4_R_render.cpp:392-397).
-    //   * kSkyView runs inside the G-buffer block, before SSAO and the resolve,
-    //     which is NOT its id 8 slot. The reference draws the sky into rt_Generic_0
-    //     / rt_Generic_1 (r4_rendertarget_phase_combine.cpp:143-145, :166, :170)
-    //     and blends it in combine_1, because there the accumulator is a target of
-    //     its own (r4_rendertarget_accum_direct.cpp:685 rt_Accumulator). This port
-    //     has the opposite shape: the resolve writes the lit image in place, so a
-    //     sky drawn after it would be overwritten. Until the sky moves to the low
-    //     and high targets it therefore has to stay a G-buffer writer, and its id
-    //     8 slot becomes correct as soon as that move lands. TODO: move the submit
-    //     to the low/high targets, then restore the ascending order.
+    //   * kSkyView runs immediately in front of kCombineView, which is its id 8 slot
+    //     relative to id 7 (kCombine2View) but the reference's position in the frame:
+    //     the sky and the clouds go into rt_Generic_0 / rt_Generic_1 at :166 / :170,
+    //     between the clear at :143-144 and combine_1 at :316, and combine_1 preserves
+    //     them with the stencil mask at :178 and the blend of blender_combine.cpp:16.
+    //     The id is the reference's; only the ascending order had to be broken while
+    //     the sky was still a G-buffer writer, which it no longer is.
     //   * kAccumView and kAmbientView are the two new slots between SSAO and the
     //     resolve. They are rt_Accumulator (r2_RT_accum, the BLEND ADD target of
     //     the whole accum family) and the ambient hdiffuse, and they are here - not
@@ -809,7 +806,7 @@ void bgfxRenderDeviceRender::Begin()
     //     bgfx binds per view, copied once per frame (bgfx.cpp:2951). They keep
     //     the reference draw order here.
     const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSpotSmapView, bgfxHDR::kSunMinmaxView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
-        bgfxHDR::kWallmarkView, bgfxHDR::kSkyView,
+        bgfxHDR::kWallmarkView,
         bgfxHDR::kSsaoView, bgfxHDR::kAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
         // SSFX indirect light (AXR CRenderTarget::phase_ssfx_il, reached from
         // r4_rendertarget_phase_combine.cpp:131-135): the IL and its four blurs, one
@@ -818,6 +815,10 @@ void bgfxRenderDeviceRender::Begin()
         // reference binds its result to the combine as ssfx_il (blender_combine.cpp:45).
         bgfxHDR::kSsfxIlView, bgfxHDR::kSsfxIlBlur1View, bgfxHDR::kSsfxIlBlur2View,
         bgfxHDR::kSsfxIlBlur3View, bgfxHDR::kSsfxIlBlur4View,
+        // Sky + clouds into rt_Generic_0 / rt_Generic_1 (r4_rendertarget_phase_combine.cpp:166,
+        // :170), then combine_1 blending over them: the reference's own sequence, with the
+        // clear at :143-144 folded into the sky view's clear.
+        bgfxHDR::kSkyView,
         bgfxHDR::kCombineView,
         bgfxHDR::kBloomBuildView,
         bgfxHDR::kLuminance64View, bgfxHDR::kLuminance8View, bgfxHDR::kLuminance1View,

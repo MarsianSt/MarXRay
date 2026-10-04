@@ -45,13 +45,14 @@ namespace bgfxHDR
     //     phases and it is not among them) and its factor is applied inside
     //     combine_1 (combine_1.ps:183). It reads the G-buffer, so it sits between
     //     the last G-buffer writer and the resolve.
-    //   * The resolve stands in for the whole accum family - accum_direct_blend
-    //     (r4_rendertarget_accum_direct.cpp:685, rt_Accumulator), the emissive
-    //     pass and the point / spot lights, which the reference sums in
-    //     combine_1.ps:114-166. In the reference the accumulator is a target of
-    //     its own, so phase_combine can clear rt_Generic_0/1 and draw the sky
-    //     over the lit result; here the accumulator IS the lit target, which is
-    //     why the sky has to run after the resolve.
+//   * The resolve stands in for the whole accum family - accum_direct_blend
+//     (r4_rendertarget_accum_direct.cpp:685, rt_Accumulator), the emissive
+//     pass and the point / spot lights, which the reference sums in
+//     combine_1.ps:114-166. It is three passes here (accumulator, ambient,
+//     resolve) and it writes its own target, s_hdrLit, so it cannot be the
+//     surface phase_combine draws into: that pair is rt_Generic_0/1
+//     (s_hdrGeneric0/s_hdrHigh) and combine_1 blends the sky over the lit
+//     image with the reference's own blend and stencil mask.
     //   * combine_1 is one pass here and needs tm_scale and the bloom texture, so
     //     it runs after the luminance chain and the gauss passes instead of
     //     before them: the measurement is r4_rendertarget_phase_bloom.cpp:131
@@ -137,14 +138,18 @@ namespace bgfxHDR
     const bgfx_view_id_t kAmbientView = 37;
     // Lighting resolve. See the note at the top: it replaces the reference's
     // rt_Accumulator (r4_rendertarget_accum_direct.cpp:685) and produces the lit
-    // image that sky2.ps, the bright pass and combine_1 all sample. It sits after
-    // the last G-buffer writer and before the luminance chain, whose middle-grey
-    // measurement has to see the lit image. Writes its own full-res RGBA16F
-    // target: attachment 0 cannot be read and written in the same pass.
+    // image that combine_1 samples. It sits after the last G-buffer writer and
+    // before the luminance chain, whose middle-grey measurement has to see the lit
+    // image. Writes its own full-res RGBA16F target (s_hdrLit): attachment 0 cannot
+    // be read and written in the same pass, and the reference has the same shape -
+    // the accumulator is a target of its own there too, which is why the sky can be
+    // drawn into rt_Generic_0/1 afterwards.
     //
     // The pass is combine_1.ps's pre-tonemap half (combine_1_nomsaa_ps.sc): the
     // accumulator tap, the static sun and the sum, i.e. what the reference does
-    // between its G-buffer read (:83) and the fog (:192).
+    // between its G-buffer read (:83) and the fog (:192). Like the reference's
+    // accumulators it is masked with the ">= 1" stencil plane, so the sky pixels it
+    // never touches are simply not lit - the sky is not in the G-buffer to light.
     const bgfx_view_id_t kResolveView = 6;
     // Split-HDR high channel (AXR r2_RT_generic1, D3DFMT_A8R8G8B8,
     // r4_rendertarget.cpp:490): the /9 encoding of the pre-tonemap image that
@@ -155,7 +160,8 @@ namespace bgfxHDR
     // of u_setrt(rt_Generic_0, rt_Generic_1, 0, HW.pBaseZB)
     // (r4_rendertarget_phase_combine.cpp:143-145). Its only reader is the bloom
     // bright pass (blender_bloom_build.cpp:18 s_image = r2_RT_generic1), which is
-    // why the combine has to run BEFORE the bloom chain.
+    // why the combine has to run BEFORE the bloom chain. sky2.ps:60 is its second
+    // writer, through kSkyView on the same pair.
     // combine_2_naa (AXR r4_rendertarget_phase_combine.cpp:557-657,
     // blender_combine.cpp:63-160): the LATER of the two reference combine passes and
     // the consumer of everything phase_combine produced between them. It reads the low
@@ -172,17 +178,17 @@ namespace bgfxHDR
     // Sky and clouds (AXR r4_rendertarget_phase_combine.cpp:166 RenderSky and
     // :170 RenderClouds, both after the clear of rt_Generic_0/1 at :143-144, with
     // CULL_NONE at :153 and no stencil at :154). They are drawn into the low and
-    // high HDR targets and combine_1 blends them over the lit image by the stencil
-    // mask at :178, so the reference slot is after the resolve and after the high
-    // channel - which is id 8 below.
+    // high HDR targets - rt_Generic_0 / rt_Generic_1, the pair bound at :145 - and
+    // combine_1 blends them over the lit image by the stencil mask at :178 and the
+    // D3DBLEND_INVSRCALPHA / D3DBLEND_SRCALPHA pair of blender_combine.cpp:16, so
+    // the reference slot is after the resolve and immediately before combine_1 -
+    // which is id 8 below.
     //
-    // The port still draws them into G-buffer attachment 0
-    // (bgfxEnvironmentRender.cpp), and that forces a different ORDER: the resolve
-    // writes the lit image in place, where the reference's accumulator is a target
-    // of its own (r4_rendertarget_accum_direct.cpp:685), so a sky drawn after it
-    // would be overwritten. order[] therefore keeps kSkyView inside the G-buffer
-    // block; the id becomes the reference's again when the sky moves to the low
-    // and high targets.
+    // order[] therefore keeps kSkyView right in front of kCombineView. The sky was
+    // a G-buffer attachment-0 writer until this moved: with the combine opaque there
+    // was nothing left to preserve it, and the reference's own data flow (the
+    // accumulator is a target of its own, r4_rendertarget_accum_direct.cpp:685) is
+    // what makes the pair + blend + mask necessary rather than optional.
     const bgfx_view_id_t kSkyView = 8;
     // Bloom bright pass (the first block of AXR phase_bloom,
     // r4_rendertarget_phase_bloom.cpp:74-127, driven by blender_bloom_build.cpp,
@@ -391,7 +397,12 @@ namespace bgfxHDR
     // rt_Generic_1 as the second attachment of one MRT pass
     // (common_functions.h:23-33, r4_rendertarget_phase_combine.cpp:143-145), which is
     // why it runs before the bloom chain - the bright pass reads the high attachment
-    // (blender_bloom_build.cpp:18). Returns false (drawing nothing) when the pair or
+    // (blender_bloom_build.cpp:18). It BLENDS over that pair rather than replacing it:
+    // the reference draws the sky and the clouds into the same two targets (:166 /
+    // :170) and preserves them with the ">= 1" stencil mask (:178) plus the
+    // D3DBLEND_INVSRCALPHA / D3DBLEND_SRCALPHA pair of blender_combine.cpp:16-18,
+    // weighted by the skyblend the shader writes into o.low.a / o.high.a
+    // (combine_1.ps:204 / :214-215). Returns false (drawing nothing) when the pair or
     // the program is unavailable; GetGeneric0Texture() then hands out an invalid
     // handle, CombinePass2 draws nothing and BloomPass skips instead of reading an
     // unscaled image, so the frame stays intact.
@@ -429,6 +440,12 @@ namespace bgfxHDR
     // (r4_rendertarget_phase_combine.cpp:794-799). Invalid when the HDR target is
     // not up, in which case the wallmark pass draws nothing.
     bgfx_frame_buffer_handle_t GetWallmarkFrameBuffer();
+    // Sky and clouds target: rt_Generic_0 + rt_Generic_1 + HW.pBaseZB, i.e.
+    // u_setrt(rt_Generic_0, rt_Generic_1, 0, HW.pBaseZB)
+    // (r4_rendertarget_phase_combine.cpp:145) - the same binding combine_1 blends
+    // over. Invalid when the HDR target is not up, in which case the sky draws
+    // nothing and the combine has no image to blend against.
+    bgfx_frame_buffer_handle_t GetSkyFrameBuffer();
     // Distortion mask target: the full-res 8-bit target the distort pass clears
     // to the neutral 127,127,0,127 every frame
     // (r4_rendertarget_phase_combine.cpp:419-423) and the particle_distort
