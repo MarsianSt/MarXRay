@@ -464,7 +464,15 @@ namespace
     // pair is the one place where AXR stores 8-bit, and the /9 encoding exists
     // for exactly that reason (common_functions.h:23-33). See CreateHDRTarget.
     bgfx_texture_format_t s_genericFormat = BGFX_TEXTURE_FORMAT_RGBA8;
-    bgfx_texture_format_t s_depthFormat = BGFX_TEXTURE_FORMAT_D24;
+    // The sun and spot shadow maps' depth attachment. The reference uses
+    // D3DFMT_D32F_LOCKABLE (r4.cpp:221, o.HW_smap_FORMAT, read back in
+    // r4_rendertarget.cpp:628 as the depth_format of every rt_smap_ZB), so the
+    // port wants plain 32-bit float depth - not D24, which is 24 bits and is
+    // rejected outright as a render target on the Vulkan backend
+    // (bgfx_is_texture_valid(..., D24, BGFX_TEXTURE_RT) returns false, which is
+    // why the first cascade map of the frame failed to create). D24S8 and D32F
+    // are the fallbacks, in that order, for a backend that refuses D32F.
+    bgfx_texture_format_t s_depthFormat = BGFX_TEXTURE_FORMAT_D32F;
     // The G-buffer's own depth-stencil format, and whether it really carries the
     // stencil plane. AXR's rt_DepthStencil is D24S8 (r4_R_render_target.cpp) and the
     // reference leans on that plane: the G-buffer pass stamps 0x01 per lit pixel
@@ -4181,6 +4189,24 @@ namespace bgfxHDR
         {
             LogInfo("[BGFX] Generic LDR: RGBA8 unavailable, using s_colorFormat");
             s_genericFormat = s_colorFormat;
+        }
+
+        // The shadow maps' depth attachment, picked per backend. D32F is the
+        // reference's own (D3DFMT_D32F_LOCKABLE, r4.cpp:221); the two fallbacks
+        // only exist for a backend that cannot depth-render to it, and they are
+        // checked with the RT flag because that is how the maps use them.
+        if (!bgfx_is_texture_valid(0, false, 1, s_depthFormat, BGFX_TEXTURE_RT))
+        {
+            const bgfx_texture_format_t fallbacks[] = { BGFX_TEXTURE_FORMAT_D24S8, BGFX_TEXTURE_FORMAT_D32FS8 };
+            for (u32 i = 0; i < 2; ++i)
+            {
+                if (bgfx_is_texture_valid(0, false, 1, fallbacks[i], BGFX_TEXTURE_RT))
+                {
+                    LogInfo("[BGFX] Shadow depth: D32F unavailable, using format %d", (int)fallbacks[i]);
+                    s_depthFormat = fallbacks[i];
+                    break;
+                }
+            }
         }
 
         // Position G-buffer: the AXR gbuf position pass (combine_1.ps:194-201 reads
