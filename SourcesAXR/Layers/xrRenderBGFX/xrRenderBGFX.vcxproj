@@ -142,6 +142,7 @@
     <ClInclude Include="port\bgfxD3DX.h" />
     <ClInclude Include="port\bgfxDetails.h" />
     <ClInclude Include="port\bgfxHDR.h" />
+    <ClInclude Include="port\bgfxSunCascades.h" />
     <ClInclude Include="port\bgfxWallMarks.h" />
     <ClInclude Include="port\bgfxPuddles.h" />
     <ClInclude Include="port\DetailFormat.h" />

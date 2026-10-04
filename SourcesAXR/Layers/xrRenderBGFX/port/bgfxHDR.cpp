@@ -2,6 +2,7 @@
 #pragma hdrstop
 
 #include "bgfxHDR.h"
+#include "bgfxSunCascades.h"
 #include "Light_Render_Direct.h"
 #include "SMAP_Allocator.h"
 #include "../bgfxShaderCompiler.h"
@@ -117,6 +118,55 @@ namespace
     bgfx_frame_buffer_handle_t s_shadowFb = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_shadowDepth = BGFX_INVALID_HANDLE;
     bgfx_texture_handle_t s_shadowMap = BGFX_INVALID_HANDLE;
+    // The three cascade targets. r4_R_render.cpp:509-514 takes the
+    // render_sun_cascades() arm, so there are three maps per frame with three
+    // different caster fits (r2_R_sun.cpp:1030 render_sun_cascade, called once per
+    // cascade from :1023-1024); the reference reuses one r2_RT_smap_depth and clears
+    // it per cascade, which bgfx cannot do between sub-passes of one world walk, so
+    // each cascade keeps its own target and the walk fills all three at once.
+    // s_shadowMap / s_shadowFb above are element 0 (NEAR) and stay the names the
+    // spot atlas and the min/max reduction already use.
+    bgfx_frame_buffer_handle_t s_sunSmapFb[3] =
+        { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_texture_handle_t s_sunSmapDepth[3] =
+        { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    bgfx_texture_handle_t s_sunSmap[3] =
+        { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    // The cascade fits themselves, r2_R_sun.cpp:1003-1014 init_cacades +
+    // :1327-1357 init_cascades, and the per-frame xform of r2_R_sun.cpp:1242.
+    sun::cascade s_sunCascade[3];
+    bool s_sunCascadeValid[3] = { false, false, false };
+    bool s_sunCascadeInitDone = false;
+    // accum_direct_cascade's own geometry: r4_rendertarget_accum_direct.cpp:8-29.
+    // The eight corners are the cube the cascade volume is, in cascade NDC (x/y +-1,
+    // z 0.7 at the cut face and +1 at the far one), and the twelve triangles are that
+    // cube's hull - which is what limits the accumulation to the cascade. The reference
+    // transforms them by inv(m_sun_cascades[i].xform) (accum_direct.cpp:515-528) and
+    // lets mProject * mView do the rest; here the same product is the view transform,
+    // so the vertices go in untransformed and bgfx applies inverse(cull_xform) first.
+    static const float s_sunCuboidVerts[bgfxHDR::kSunCuboidNumVerts * 3] =
+    {
+        -1.0f, -1.0f,  0.7f,    -1.0f, -1.0f,  1.0f,
+        -1.0f,  1.0f,  1.0f,    -1.0f,  1.0f,  0.7f,
+         1.0f,  1.0f,  1.0f,     1.0f,  1.0f,  0.7f,
+         1.0f, -1.0f,  1.0f,     1.0f, -1.0f,  0.7f,
+    };
+    static const u16 s_sunCuboidIdx[bgfxHDR::kSunCuboidNumIdx] =
+    {
+        3, 2, 1,    3, 1, 0,    7, 6, 5,    5, 6, 4,
+        3, 5, 2,    4, 2, 5,    1, 6, 7,    7, 0, 1,
+        5, 3, 0,    7, 5, 0,    1, 4, 6,    2, 4, 1,
+    };
+    // The cascade accumulation pair: accumulation_sun.vs (the world-space volume stage,
+    // r4_rendertarget_accum_direct.cpp:511-529) with accum_sun_near.ps. The full-screen
+    // variant of the same pass is combine_1_vs.sc + accum_sun_near_ps.sc, which is what
+    // the single-map arm used; this one is the volume.
+    bgfx_program_handle_t s_accumSunCascadeProgram = BGFX_INVALID_HANDLE;
+    bgfx_vertex_buffer_handle_t s_sunCuboidVb = BGFX_INVALID_HANDLE;
+    bgfx_index_buffer_handle_t s_sunCuboidIb = BGFX_INVALID_HANDLE;
+    bgfx_vertex_layout_handle_t s_sunCuboidLayout = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_texgen = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_texgenJ = BGFX_INVALID_HANDLE;
     bgfx_program_handle_t s_shadowProgram = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_smapSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_shadowMat = BGFX_INVALID_HANDLE;
@@ -1816,8 +1866,11 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
     // in its place.
     bool EnsureShadowTargets()
     {
-        if (bgfxIsValid(s_shadowFb) && bgfxIsValid(s_shadowMap) && bgfxIsValid(s_shadowDepth))
-            return true;
+        if (!bgfxIsValid(s_shadowFb) || !bgfxIsValid(s_shadowMap) || !bgfxIsValid(s_shadowDepth))
+            return false;
+        for (u32 i = 1; i < 3; ++i)
+            if (!bgfxIsValid(s_sunSmapFb[i]) || !bgfxIsValid(s_sunSmap[i]) || !bgfxIsValid(s_sunSmapDepth[i]))
+                return false;
 
         const u32 size = kSunSmapSize;
         if (!IsTextureSupported(BGFX_TEXTURE_FORMAT_R32F))
@@ -1829,23 +1882,24 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         // (accum_sun_near_ps.sc, shadow_smap_pcss), and AXR's SampleCmpLevelZero
         // is a point compare as well (shadow.h:48).
         const uint64_t colorFlags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
-        s_shadowMap = bgfx_create_texture_2d(size, size, false, 1, BGFX_TEXTURE_FORMAT_R32F, colorFlags, nullptr, 0);
-        s_shadowDepth = bgfx_create_texture_2d(size, size, false, 1, s_depthFormat, BGFX_TEXTURE_RT, nullptr, 0);
-        if (!bgfxIsValid(s_shadowMap) || !bgfxIsValid(s_shadowDepth))
+        for (u32 i = 1; i < 3; ++i)
         {
-            LogError("[BGFX] Shadow map texture create failed (%ux%u)", size, size);
-            DestroyShadow();
-            return false;
+            s_sunSmap[i] = bgfx_create_texture_2d(size, size, false, 1, BGFX_TEXTURE_FORMAT_R32F, colorFlags, nullptr, 0);
+            s_sunSmapDepth[i] = bgfx_create_texture_2d(size, size, false, 1, s_depthFormat, BGFX_TEXTURE_RT, nullptr, 0);
+            if (!bgfxIsValid(s_sunSmap[i]) || !bgfxIsValid(s_sunSmapDepth[i]))
+            {
+                LogError("[BGFX] Sun cascade %u map texture create failed (%ux%u)", i, size, size);
+                return false;
+            }
+            bgfx_texture_handle_t attachments[2] = { s_sunSmap[i], s_sunSmapDepth[i] };
+            s_sunSmapFb[i] = bgfx_create_frame_buffer_from_handles(2, attachments, true);
+            if (!bgfxIsValid(s_sunSmapFb[i]))
+            {
+                LogError("[BGFX] Sun cascade %u map framebuffer create failed (%ux%u)", i, size, size);
+                return false;
+            }
         }
-        bgfx_texture_handle_t attachments[2] = { s_shadowMap, s_shadowDepth };
-        s_shadowFb = bgfx_create_frame_buffer_from_handles(2, attachments, true);
-        if (!bgfxIsValid(s_shadowFb))
-        {
-            LogError("[BGFX] Shadow map framebuffer create failed (%ux%u)", size, size);
-            DestroyShadow();
-            return false;
-        }
-        LogInfo("[BGFX] Shadow map created: %ux%u (AXR r2_RT_smap_depth, r4_rendertarget.cpp:636)", size, size);
+        LogInfo("[BGFX] Sun cascade maps created: 3 x %ux%u (AXR r2_R_sun.cpp:1274 phase_smap_direct per cascade)", size, size);
         return true;
     }
 
@@ -2251,10 +2305,22 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
     // own matrices to, so every literal below can be compared with the original
     // element for element. Fmatrix/D3DXMATRIX are row-major with m[i][j]; the
     // literals here are the same rows, and m[i] is the i-th column here.
-    struct SunMatrix
+struct SunMatrix
+{
+    float m[16];
+};
+
+    // SunMatrix is the flat float[16] the reference's D3DXMATRIX casts to; Fmatrix
+    // keeps m[i][j]. Same sixteen numbers, so a cascade fit is handed over as-is
+    // (r2_R_sun.cpp:1266 fuckingsun->X.D.combine is an Fmatrix there too).
+    static SunMatrix SunFromFmatrix(const Fmatrix& _m)
     {
-        float m[16];
-    };
+        SunMatrix r;
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+                r.m[i*4 + j] = _m.m[i][j];
+        return r;
+    }
 
     static void SunMul(SunMatrix& _dst, const SunMatrix& _a, const SunMatrix& _b)
     {
@@ -4474,15 +4540,271 @@ namespace bgfxHDR
     // fuckingsun->X.D.combine), so the two halves of the pass can never disagree.
     static SunMatrix s_sunMatrix = {};
     static bool s_sunMatrixValid = false;
+    // The three cascade matrices, written by ComputeSunCascade and read back by the
+    // accumulator - the reference reads fuckingsun->X.D.combine, which
+    // render_sun_cascade overwrites per cascade (r2_R_sun.cpp:1266/:1242) exactly the
+    // same way.
+    static SunMatrix s_sunCascadeMatrix[3];
+    static const SunMatrix& s_sunCascadeMatrixOf(u32 _cascade)
+    {
+        return s_sunCascadeMatrix[_cascade < 3 ? _cascade : 2];
+    }
 
-    // Builds the sun matrix and binds the shadow view. The caller then re-walks the
-    // world (bgfxRenderCompat.cpp, pass 0 of bgfxRenderWorld) and every mesh it
-    // reaches is submitted into kShadowView with shadow_vs.sc / shadow_ps.sc,
-    // which is r2_R_sun.cpp:727-740.
+    // =========================================================================
+    // The three-cascade arm: r4_R_render.cpp:509-514 picks render_sun_cascades()
+    // (r2_R_sun.cpp:1016-1028, once per cascade over m_sun_cascades), which is the
+    // arm the shipped configuration takes - the other one, :517-518
+    // render_sun_near() + render_sun(), needs R2FLAGEXT_SUN_OLD, and
+    // ps_r2_ls_flags_ext does not set it.
+    // =========================================================================
+
+    // r2_R_sun.cpp:21-32. The two tables the fit walks. note the z of these eight
+    // corners is 0 / +1 - not the accumulator volume's 0.7
+    // (r4_rendertarget_accum_direct.cpp:9) - because here z selects the near plane
+    // face (facetable[4] = {0,3,5,7}) against the far one (facetable[5]).
+    static const Fvector3 kSunCascadeCorners[8] =
+    {
+        { -1, -1,  0 },    { -1, -1, +1 },
+        { -1, +1, +1 },    { -1, +1,  0 },
+        { +1, +1, +1 },    { +1, +1,  0 },
+        { +1, -1, +1 },    { +1, -1,  0 },
+    };
+    static const int kSunCascadeFacetable[6][4] =
+    {
+        { 6, 7, 5, 4 },    { 1, 0, 7, 6 },
+        { 1, 2, 3, 0 },    { 3, 2, 4, 5 },
+        // near and far planes
+        { 0, 3, 5, 7 },    { 1, 6, 4, 2 },
+    };
+
+    // r2_R_sun.cpp:192-203 wform: v * M with the perspective divide. Fmatrix::transform
+    // is the same product, but written out so the port's numbers are visibly the
+    // reference's.
+    static void SunCascadeWform(Fmatrix& _m, Fvector3 const& _v, Fvector3& _out)
+    {
+        Fvector4 r;
+        r.x = _v.x*_m._11 + _v.y*_m._21 + _v.z*_m._31 + _m._41;
+        r.y = _v.x*_m._12 + _v.y*_m._22 + _v.z*_m._32 + _m._42;
+        r.z = _v.x*_m._13 + _v.y*_m._23 + _v.z*_m._33 + _m._43;
+        r.w = _v.x*_m._14 + _v.y*_m._24 + _v.z*_m._34 + _m._44;
+        const float invW = 1.0f/r.w;
+        _out.set(r.x*invW, r.y*invW, r.z*invW);
+    }
+
+    // r2_R_sun.cpp:1327-1357 init_cascades, with the else arm - the reference's other
+    // arm reads ps_ssfx_shadow_cascades under R4FLAG_SSS_ADDON, and the port has no
+    // ps_r4_shaders_flags. The numbers are the same ones it would read: the shipped
+    // ps_ssfx_shadow_cascades default is (20, 40, 160) (xr_ioc_cmd.cpp:482), i.e. the
+    // literal table of the else arm.
+    static void InitSunCascades()
+    {
+        if (s_sunCascadeInitDone)
+            return;
+        s_sunCascadeInitDone = true;
+        const float sizes[3] = { 20.f, 40.f, 160.f };
+        const float fBias = -0.0000025f;    // r2_R_sun.cpp:1331
+        for (u32 i = 0; i < 3; ++i)
+        {
+            s_sunCascade[i].size = sizes[i];
+            s_sunCascade[i].bias = s_sunCascade[i].size*fBias;
+        }
+        // r2_R_sun.cpp:1347 - only the first cascade seeds the ray chain; the two
+        // after it inherit rays from their predecessor (:1182-1183).
+        s_sunCascade[0].reset_chain = true;
+    }
+
+    // r2_R_sun.cpp:1030-1249 render_sun_cascade, up to and including :1242 where the
+    // reference stores the result in m_sun_cascades[cascade_ind].xform. What is NOT
+    // here and why:
+    //   * cull_sector / cull_COP (:1063-1078) and the r_dsgraph_render_subspace call
+    //     (:1263). They fill the per-cascade cull frustum from the caster hull; bgfx
+    //     has no per-view cull frustum to hand a walk, so the port's caster pass is
+    //     the ortho box of the cascade itself - each caster view clips on its own
+    //     pyramid, which is what r2_R_sun.cpp:1205-1207 builds the cull_frustum for.
+    //     A caster that R4 drops as outside cull_planes but that still projects into
+    //     the cascade's box reaches the map here; it can only add depth, and only for
+    //     receivers the reference would have kept lit.
+    //   * the Details follow-up (:1280-1284) and phase_smap_direct_tsh (:1287-1291),
+    //     which belong to the graph walk, not to the matrix.
+    // fuckingsun->position is Device.vCameraPosition here: the port has no adapted
+    // sun light, and AXR's own infinite light is camera-anchored in the same way
+    // (r4_R_rain.cpp:54 for the rain light). L_pos only offsets mdir_View along L_dir
+    // and the far plane of the ortho (:1131-1136), both of which a directional light's
+    // position is free to choose.
+    static bool ComputeSunCascade(u32 _ind, SunMatrix& _out)
+    {
+        CEnvDescriptorMixer* env = g_pGamePersistent
+            ? g_pGamePersistent->Environment().CurrentEnv
+            : nullptr;
+        if (!env)
+            return false;
+        InitSunCascades();
+        sun::cascade& casc = s_sunCascade[_ind];
+
+        // r2_R_sun.cpp:1037-1042, the view frustum in world space.
+        Fmatrix ex_full;
+        ex_full.mul(Device.mProject, Device.mView);
+        Fmatrix ex_full_inverse;
+        ex_full_inverse.invert(ex_full);
+
+        // r2_R_sun.cpp:1083-1089, the light basis.
+        Fvector L_pos, L_dir, L_up, L_right;
+        L_pos.set(Device.vCameraPosition);
+        L_dir.set(env->sun_dir);
+        L_dir.normalize();
+        L_right.set(1, 0, 0);
+        if (_abs(L_right.dotproduct(L_dir)) > .99f)
+            L_right.set(0, 0, 1);
+        L_up.crossproduct(L_dir, L_right).normalize();
+        L_right.crossproduct(L_up, L_dir).normalize();
+
+        Fmatrix mdir_View;
+        mdir_View.build_camera_dir(L_pos, L_dir, L_up);
+
+        // r2_R_sun.cpp:1100-1128, the cuboid and its rays.
+        FixedConvexVolume<false> light_cuboid;
+        {
+            if (_ind == 0 || casc.reset_chain)
+            {
+                Fvector3 near_p, edge_vec;
+                for (int p = 0; p < 4; p++)
+                {
+                    SunCascadeWform(ex_full_inverse, kSunCascadeCorners[kSunCascadeFacetable[4][p]], near_p);
+                    SunCascadeWform(ex_full_inverse, kSunCascadeCorners[kSunCascadeFacetable[5][p]], edge_vec);
+                    edge_vec.sub(near_p);
+                    edge_vec.normalize();
+                    light_cuboid.view_frustum_rays.push_back(sun::ray(near_p, edge_vec));
+                }
+            }
+            else
+                light_cuboid.view_frustum_rays = casc.rays;
+
+            light_cuboid.view_ray.P = Device.vCameraPosition;
+            light_cuboid.view_ray.D = Device.vCameraDirection;
+            light_cuboid.light_ray.P = L_pos;
+            light_cuboid.light_ray.D = L_dir;
+        }
+
+        // r2_R_sun.cpp:1131-1136, the ortho and the plane that sets its far clip.
+        Fplane light_top_plane;
+        light_top_plane.build_unit_normal(L_pos, L_dir);
+        const float dist = light_top_plane.classify(Device.vCameraPosition);
+        const float map_size = casc.size;
+        Fmatrix mdir_Project;
+        {
+            const SunMatrix ortho = SunOrthoOffCenterLH(-map_size*0.5f, map_size*0.5f,
+                                                      -map_size*0.5f, map_size*0.5f,
+                                                      0.1f, dist + /*sqrt(2)*/1.41421f*map_size);
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j)
+                    mdir_Project.m[i][j] = ortho.m[i*4 + j];
+        }
+
+        // r2_R_sun.cpp:1143-1152, the viewport matrix the snap-to-pixel of :1209-1240
+        // works in. RImplementation.o.smapsize is the port's kSunSmapSize.
+        const float view_dim = float(kSunSmapSize);
+        Fmatrix m_viewport;
+        {
+            m_viewport.m[0][0] =  view_dim/2.f;  m_viewport.m[0][1] =  0.f;          m_viewport.m[0][2] =  0.f; m_viewport.m[0][3] = 0.f;
+            m_viewport.m[1][0] =  0.f;           m_viewport.m[1][1] = -view_dim/2.f; m_viewport.m[1][2] =  0.f; m_viewport.m[1][3] = 0.f;
+            m_viewport.m[2][0] =  0.f;           m_viewport.m[2][1] =  0.f;          m_viewport.m[2][2] = 1.f; m_viewport.m[2][3] = 0.f;
+            m_viewport.m[3][0] =  view_dim/2.f;  m_viewport.m[3][1] =  view_dim/2.f; m_viewport.m[3][2] =  0.f; m_viewport.m[3][3] = 1.f;
+        }
+        Fmatrix m_viewport_inv;
+        m_viewport_inv.invert(m_viewport);
+
+        // r2_R_sun.cpp:1155-1156 and :1160-1171.
+        Fmatrix cull_xform;
+        cull_xform.mul(mdir_Project, mdir_View);
+        Fmatrix cull_xform_inv;
+        cull_xform_inv.invert(cull_xform);
+
+        for (int p = 0; p < 8; ++p)
+            SunCascadeWform(cull_xform_inv, kSunCascadeCorners[p], light_cuboid.light_cuboid_points[p]);
+
+        for (int plane = 0; plane < 4; ++plane)
+            for (int pt = 0; pt < 4; ++pt)
+                light_cuboid.light_cuboid_polys[plane].points[pt] = kSunCascadeFacetable[plane][pt];
+
+        // r2_R_sun.cpp:1175, the fit itself, and :1182-1183, the ray hand-off.
+        xr_vector<Fplane> cull_planes;
+        Fvector3 lightXZshift;
+        light_cuboid.compute_caster_model_fixed(cull_planes, lightXZshift, casc.size, casc.reset_chain);
+        if (_ind < 2)
+            s_sunCascade[_ind + 1].rays = light_cuboid.view_frustum_rays;
+
+        // r2_R_sun.cpp:1193-1201, the view rebuilt around the shift.
+        Fvector cam_shifted;
+        cam_shifted.set(L_pos);
+        cam_shifted.add(lightXZshift);
+        mdir_View.identity();
+        mdir_View.build_camera_dir(cam_shifted, L_dir, L_up);
+        cull_xform.identity();
+        cull_xform.mul(mdir_Project, mdir_View);
+        cull_xform_inv.invert(cull_xform);
+
+        // r2_R_sun.cpp:1209-1240, the aim snapped to whole texels. This is what keeps
+        // the map from crawling when the camera moves, so it is not optional.
+        {
+            Fvector cam_proj = Device.vCameraPosition;
+            const float align_aim_step_coef = 4.f;
+            cam_proj.set(floorf(cam_proj.x/align_aim_step_coef)+align_aim_step_coef/2,
+                         floorf(cam_proj.y/align_aim_step_coef)+align_aim_step_coef/2,
+                         floorf(cam_proj.z/align_aim_step_coef)+align_aim_step_coef/2);
+            cam_proj.mul(align_aim_step_coef);
+            Fvector3 cam_pixel;
+            SunCascadeWform(cull_xform, cam_proj, cam_pixel);
+            Fvector3 cam_pixel_vp;
+            SunCascadeWform(m_viewport, cam_pixel, cam_pixel_vp);
+            cam_pixel = cam_pixel_vp;
+            Fvector shift_proj = lightXZshift;
+            cull_xform.transform_dir(shift_proj);
+            m_viewport.transform_dir(shift_proj);
+
+            const float align_granularity = 4.f;
+            shift_proj.x = shift_proj.x > 0 ? align_granularity : -align_granularity;
+            shift_proj.y = shift_proj.y > 0 ? align_granularity : -align_granularity;
+            shift_proj.z = 0;
+
+            cam_pixel.x = cam_pixel.x/align_granularity - floorf(cam_pixel.x/align_granularity);
+            cam_pixel.y = cam_pixel.y/align_granularity - floorf(cam_pixel.y/align_granularity);
+            cam_pixel.x *= align_granularity;
+            cam_pixel.y *= align_granularity;
+            cam_pixel.z = 0;
+
+            cam_pixel.sub(shift_proj);
+
+            m_viewport_inv.transform_dir(cam_pixel);
+            cull_xform_inv.transform_dir(cam_pixel);
+            Fvector diff = cam_pixel;
+            static float sign_test = -1.f;
+            diff.mul(sign_test);
+            Fmatrix adjust;
+            adjust.translate(diff);
+            cull_xform.mulB_44(adjust);
+        }
+
+        // r2_R_sun.cpp:1242.
+        casc.xform = cull_xform;
+        s_sunCascadeValid[_ind] = true;
+        _out = SunFromFmatrix(cull_xform);
+        return true;
+    }
+
+    // Fits the three cascades and binds their caster views. The caller then re-walks
+    // the world (bgfxRenderCompat.cpp, pass 0 of bgfxRenderWorld) and every mesh it
+    // reaches is submitted into all three with shadow_vs.sc / shadow_ps.sc, which is
+    // r2_R_sun.cpp:727-740 once per cascade (r2_R_sun.cpp:1023-1024).
+    //
+    // The reference renders the three maps into the one r2_RT_smap_depth, one after the
+    // other, and accumulates each before the next clear. bgfx submits the whole frame
+    // before any of it runs, so the port keeps the maps side by side instead: same
+    // three fits, same three maps, all three survive to the accumulation.
     bool ShadowBegin()
     {
         s_shadowMapValid = false;
         s_sunMatrixValid = false;
+        s_sunCascadeValid[0] = s_sunCascadeValid[1] = s_sunCascadeValid[2] = false;
         if (!EnsureShadowTargets() || !EnsureShadowProgram())
             return false;
 
@@ -4492,33 +4814,26 @@ namespace bgfxHDR
         if (!env)
             return false;
 
-        // The sun's light-travel direction in world space. CEnvDescriptor::sun_dir
-        // is what Ldynamic_dir is derived from (accum_sun_near_ps.sc:53-61 negates the
-        // view-space copy), so it is the same vector the reference's
-        // fuckingsun->direction holds.
-        Fvector sunDir = env->sun_dir;
-        sunDir.normalize_safe();
-        float farPlane = env->far_plane;
-        if (farPlane > OLES_SUN_LIMIT_27_01_07)
-            farPlane = OLES_SUN_LIMIT_27_01_07;
-        if (farPlane <= VIEWPORT_NEAR)
-            farPlane = OLES_SUN_LIMIT_27_01_07;
+        // The three fits. r2_R_sun.cpp:1023-1024 walks the three in order and each one
+        // hands its rays to the next (:1182-1183), which is why they cannot be computed
+        // out of order - or in parallel.
+        for (u32 i = 0; i < 3; ++i)
+            if (!ComputeSunCascade(i, s_sunCascadeMatrix[i]))
+                return false;
 
-        if (!BuildSunMatrix(s_sunMatrix, &sunDir.x, Device.mView, deg2rad(Device.fFOV),
-                            Device.fASPECT, farPlane))
-            return false;
+        // The view each cascade's caster pass goes into. Element 0 keeps the reference's
+        // own target (s_shadowFb / s_shadowMap, NEAR).
+        const bgfx_view_id_t cascadeViews[3] = { kShadowView, kShadowMidView, kShadowFarView };
+        const bgfx_frame_buffer_handle_t cascadeFbs[3] =
+        {
+            s_shadowFb, s_sunSmapFb[1], s_sunSmapFb[2],
+        };
 
-        // r2_R_sun.cpp:744-747 closes the SMAP render with r_pmask, and
-        // phase_smap_direct (r2_R_sun.cpp:728) targets r2_RT_smap_depth. The clear is
-        // the far value so that everything the walk does not reach reads as "nothing
-        // between it and the light", which is what the depth compare then reports.
-        bgfx_set_view_frame_buffer(kShadowView, s_shadowFb);
-        bgfx_set_view_rect(kShadowView, 0, 0, (int)kSunSmapSize, (int)kSunSmapSize);
-        bgfx_set_view_clear(kShadowView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0xffffffff, 1.0f, 0);
-        bgfx_set_view_mode(kShadowView, BGFX_VIEW_MODE_SEQUENTIAL);
         // r2_R_sun.cpp:729-731: xform_world = identity, xform_view = identity,
         // xform_project = fuckingsun->X.D.combine. bgfx splits view and projection,
-        // so the view half is the identity and the projection half is the sun matrix.
+        // so the view half is the identity and the projection half is the cascade
+        // matrix - the one ComputeSunCascade just wrote into m_sun_cascades[i].xform
+        // (r2_R_sun.cpp:1242) and the accumulator will read back (:1314-1319).
         static const float s_identity[16] =
         {
             1.0f, 0.0f, 0.0f, 0.0f,
@@ -4526,8 +4841,19 @@ namespace bgfxHDR
             0.0f, 0.0f, 1.0f, 0.0f,
             0.0f, 0.0f, 0.0f, 1.0f,
         };
-        bgfx_set_view_transform(kShadowView, s_identity, s_sunMatrix.m);
-        bgfx_touch(kShadowView);
+        // r2_R_sun.cpp:744-747 closes the SMAP render with r_pmask, and
+        // phase_smap_direct (r2_R_sun.cpp:728) targets r2_RT_smap_depth. The clear is
+        // the far value so that everything the walk does not reach reads as "nothing
+        // between it and the light", which is what the depth compare then reports.
+        for (u32 i = 0; i < 3; ++i)
+        {
+            bgfx_set_view_frame_buffer(cascadeViews[i], cascadeFbs[i]);
+            bgfx_set_view_rect(cascadeViews[i], 0, 0, (int)kSunSmapSize, (int)kSunSmapSize);
+            bgfx_set_view_clear(cascadeViews[i], BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0xffffffff, 1.0f, 0);
+            bgfx_set_view_mode(cascadeViews[i], BGFX_VIEW_MODE_SEQUENTIAL);
+            bgfx_set_view_transform(cascadeViews[i], s_identity, s_sunCascadeMatrix[i].m);
+            bgfx_touch(cascadeViews[i]);
+        }
         // r2_R_sun.cpp:729 has no stencil here (phase_smap_D.cpp:45 and
         // phase_smap_S.cpp:27 both say set_Stencil(FALSE)), and the map's own
         // attachment is plain D24 - the scene plane must stay untouched, since the
@@ -4548,6 +4874,12 @@ namespace bgfxHDR
     bool ShadowPassActive()
     {
         return s_shadowPassActive;
+    }
+
+    bool SunCascadesActive()
+    {
+        return s_shadowPassActive && s_sunCascadeValid[0] && s_sunCascadeValid[1] &&
+            s_sunCascadeValid[2];
     }
 
     bgfx_program_handle_t GetShadowProgram()
@@ -4869,21 +5201,29 @@ namespace bgfxHDR
     //      sets would double-count the sun over the near field.
     // Both are left out rather than approximated. A three-map draw without them is
     // strictly worse than the single SE_SUN_FAR map this port renders.
-    void SetShadowUniforms()
+    // _cascade is the NEAR / MIDDLE / FAR index (0 / 1 / 2 - the sub_phase numbering of
+    // r2_R_sun.cpp:1313-1319), because the bias and the matrix are per cascade:
+    // r4_rendertarget_accum_direct.cpp:435 / :439-445 reads
+    // m_sun_cascades[cascade_ind].bias and the cascade's own combine, and
+    // r2_R_sun.cpp:1314-1319 hands each accumulation its own pair of them.
+    void SetShadowUniforms(u32 _cascade = kSunSubPhaseFar)
     {
         if (!bgfxIsValid(s_shadowMat) || !bgfxIsValid(s_shadowParams) || !s_sunMatrixValid)
+            return;
+        if (_cascade > 2 || !s_sunCascadeValid[_cascade])
             return;
 
         Fmatrix invView;
         invView.invert(Device.mView);
 
-        // r4_rendertarget_accum_direct.cpp:152-155. The sub_phase is fixed at
-        // SE_SUN_FAR: it is the one the map this port renders is accumulated under, and
-        // the cascade arm's own per-cascade bias cannot be applied to a map that was not
-        // fitted for it.
-        const u32 sub_phase = kSunSubPhaseFar;
+        // r4_rendertarget_accum_direct.cpp:435 - fRange per sub_phase; the bias is the
+        // argument accum_direct_cascade is called with, i.e.
+        // m_sun_cascades[cascade_ind].bias (r2_R_sun.cpp:1337/:1340/:1343), NOT the
+        // pre-cascade -ps_r2_sun_depth_near_bias of :436-438, which only the non-cascade
+        // accum_direct of :152-155 uses.
+        const u32 sub_phase = _cascade;
         const float fRange = (sub_phase == kSunSubPhaseNear) ? kSunDepthNearScale : kSunDepthFarScale;
-        const float fBias  = (sub_phase == kSunSubPhaseNear) ? -kSunDepthNearBias : kSunDepthFarBias;
+        const float fBias  = s_sunCascade[_cascade].bias;
         // r4_rendertarget_accum_direct.cpp:156-162, m_TexelAdjust, column-major.
         const SunMatrix texelAdjust =
         {
@@ -4896,7 +5236,7 @@ namespace bgfxHDR
         };
 
         SunMatrix proj;
-        SunMul(proj, texelAdjust, s_sunMatrix);
+        SunMul(proj, texelAdjust, s_sunCascadeMatrixOf(_cascade));
 
         // r4_rendertarget_accum_direct.cpp:174-179, the tsm bias along L_dir.
         // L_dir is the view-space light direction accum_sun_near.ps:23 reads, i.e. the
@@ -5181,7 +5521,11 @@ namespace bgfxHDR
         // s_smap = r2_RT_smap_depth at stage 0, SMAP_size through u_shadowParams.x,
         // exactly as every other consumer of the sun map sees it.
         bgfx_set_texture(0, s_smapSampler, s_shadowMap, 0);
-        SetShadowUniforms();
+        // SE_SUN_NEAR_MINMAX is the NEAR cascade's own element
+        // (r4_rendertarget_accum_direct.cpp:324-325) and r2_R_sun.cpp:1305-1309 makes
+        // the reduction for cascade 0 inside render_sun_cascade, so the reduction reads
+        // the NEAR map - s_shadowMap, which is element 0 - under the NEAR bias.
+        SetShadowUniforms(kSunSubPhaseNear);
         bgfx_submit(kSunMinmaxView, s_minmaxProgram, 0, BGFX_DISCARD_ALL);
         return true;
     }
@@ -5225,6 +5569,134 @@ namespace bgfxHDR
     };
     const u32 kOccqCubeNumVerts = 8;
     const u32 kOccqCubeNumIdx = 36;
+
+    // The cascade accumulation pair. accumulation_sun.vs takes the volume's world
+    // position and derives both the clip position (m_texgen is the world matrix; the
+    // projection is the one the reference binds, mProject * mView) and the screen
+    // texcoord (m_texgen, r4_rendertarget_accum_direct.cpp:485-491
+    // u_compute_texgen_screen), which is what accum_sun_near.ps then samples the
+    // G-buffer with.
+    bool EnsureSunCascadeAccum()
+    {
+        if (bgfxIsValid(s_accumSunCascadeProgram) && bgfxIsValid(s_sunCuboidVb) &&
+            bgfxIsValid(s_sunCuboidIb) && bgfxIsValid(s_sunCuboidLayout) &&
+            bgfxIsValid(s_texgen) && bgfxIsValid(s_texgenJ))
+            return true;
+
+        s_accumSunCascadeProgram = BuildProgram("accum_sun_vs.sc", "accum_sun_near_ps.sc");
+        if (!bgfxIsValid(s_accumSunCascadeProgram))
+            return false;
+
+        const bgfx_caps_t* caps = bgfx_get_caps();
+        if (!caps)
+            return false;
+        bgfx_vertex_layout_t layoutDesc;
+        bgfx_vertex_layout_begin(&layoutDesc, caps->rendererType);
+        bgfx_vertex_layout_add(&layoutDesc, BGFX_ATTRIB_POSITION, 3, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+        bgfx_vertex_layout_end(&layoutDesc);
+        s_sunCuboidLayout = bgfx_create_vertex_layout(&layoutDesc);
+        if (!bgfxIsValid(s_sunCuboidLayout))
+            return false;
+        s_sunCuboidVb = bgfx_create_vertex_buffer(bgfx_copy(s_sunCuboidVerts, sizeof(s_sunCuboidVerts)),
+            &layoutDesc, 0);
+        if (!bgfxIsValid(s_sunCuboidVb))
+            return false;
+        s_sunCuboidIb = bgfx_create_index_buffer(bgfx_copy(s_sunCuboidIdx, sizeof(s_sunCuboidIdx)), 0);
+        if (!bgfxIsValid(s_sunCuboidIb))
+            return false;
+
+        s_texgen = bgfx_create_uniform("u_texgen", BGFX_UNIFORM_TYPE_MAT4, 1);
+        s_texgenJ = bgfx_create_uniform("u_texgen_J", BGFX_UNIFORM_TYPE_MAT4, 1);
+        if (!bgfxIsValid(s_texgen) || !bgfxIsValid(s_texgenJ))
+            return false;
+        LogInfo("[BGFX] Sun cascade accumulation created: program %u, volume %u verts / %u indices",
+            s_accumSunCascadeProgram.idx, kSunCuboidNumVerts, kSunCuboidNumIdx);
+        return true;
+    }
+
+    // u_compute_texgen_screen, r4_rendertarget_accum_direct.cpp:485-491: world -> [0..1]
+    // screen texcoord. The jitter copy is the same matrix - accum_sun.vs hands it to
+    // v_texcoord1 and nothing in the cascade chain reads it, but the stage declares it.
+    static void SunCascadeTexgen(Fmatrix& _out)
+    {
+        _out.mul(Device.mProject, Device.mView);
+        _out.mulA_44(Fmatrix().scale(0.5f, 0.5f, 0.5f));
+        _out.mulA_44(Fmatrix().translate(-1.0f, -1.0f, 0.0f));
+        _out.mulA_44(Fmatrix().scale(1.0f/float(s_width), 1.0f/float(s_height), 1.0f));
+    }
+
+    // The three sun cascades, r2_R_sun.cpp:1313-1319 + :1303-1319's calls into
+    // accum_direct_cascade. One draw per cascade, each with its own view (so its own
+    // inverse cascade matrix), its own m_shadow and its own map, all additive into the
+    // same rt_Accumulator. The coverage split is the volume: the reference also puts a
+    // Z test (D3DCMP_GREATEREQUAL, :586-587) and a light-marker stencil (:608) on
+    // NEAR / MIDDLE, but those are the D3D-side guards for the same boundary the volume
+    // already draws - a pixel outside this cascade's cube is not rasterised at all here.
+    bool SunCascadeAccumPass(bool _minmax)
+    {
+        if (!bgfxIsValid(s_hdrAccumFb) || !EnsureSunCascadeAccum())
+            return false;
+        if (!s_sunCascadeValid[0] || !s_sunCascadeValid[1] || !s_sunCascadeValid[2])
+            return false;
+
+        const bgfx_view_id_t accumViews[3] = { kAccumNearView, kAccumMidView, kAccumFarView };
+        const bgfx_texture_handle_t cascadeMaps[3] =
+        {
+            s_shadowMap, s_sunSmap[1], s_sunSmap[2],
+        };
+
+        Fmatrix texgen;
+        SunCascadeTexgen(texgen);
+
+        for (u32 i = 0; i < 3; ++i)
+        {
+            // r4_rendertarget_accum_direct.cpp:516-519 - NEAR and MIDDLE invert their
+            // own cascade matrix, FAR the previous cascade's, so the far map is allowed
+            // to reach into the middle one's volume instead of leaving a seam.
+            const u32 src = (i == kSunSubPhaseFar) ? (i - 1) : i;
+            Fmatrix inv_cascade;
+            inv_cascade.invert(s_sunCascade[src].xform);
+            // The reference's MVP here is mProject * mView * inv(cull_xform)
+            // (RCache xform_world/view/project at accum_direct.cpp:1049-1053 and the
+            // set_xform pair the caller restores at :1322-1324), which is what the
+            // volume vertices are drawn with.
+            Fmatrix view;
+            view.mul(Device.mView, inv_cascade);
+
+            const u32 clear = (i == 0) ? BGFX_CLEAR_COLOR : BGFX_CLEAR_NONE;
+            BindLightingView(accumViews[i], s_hdrAccumFb, clear);
+            // Overrides the camera transform BindLightingView bound: the volume is drawn
+            // through inverse(cull_xform), which is what RCache.set_xform_world held for
+            // this accumulation (r4_rendertarget_accum_direct.cpp:515-528).
+            bgfx_set_view_transform(accumViews[i], view.m, Device.mProject.m);
+
+            // Addditive, the D3DBLEND_ONE/D3DBLEND_ONE pair of the sun blender
+            // (blender_light_direct.cpp:24/:110).
+            bgfx_set_state(BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_ONE, BGFX_STATE_BLEND_ONE) |
+                BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+            bgfx_set_vertex_buffer_with_layout(0, s_sunCuboidVb, 0, kSunCuboidNumVerts, s_sunCuboidLayout);
+            bgfx_set_index_buffer(s_sunCuboidIb, 0, kSunCuboidNumIdx);
+
+            // The same bindings the full-screen variant used, with this cascade's map.
+            SetEnvironmentUniforms();
+            SetShadowUniforms(i);
+            BindLightingTextures();
+            if (bgfxIsValid(s_smapSampler))
+                bgfx_set_texture(5, s_smapSampler, cascadeMaps[i], 0);
+            // r4_rendertarget_accum_direct.cpp:323-325 - only SE_SUN_NEAR takes the
+            // min/max element.
+            if (_minmax && i == kSunSubPhaseNear && bgfxIsValid(s_smapMinmaxSampler))
+                bgfx_set_texture(6, s_smapMinmaxSampler, s_smapMinmax, 0);
+            bgfx_set_uniform(s_texgen, texgen.m, 1);
+            bgfx_set_uniform(s_texgenJ, texgen.m, 1);
+
+            bgfx_submit(accumViews[i],
+                (_minmax && i == kSunSubPhaseNear && bgfxIsValid(s_accumSunMinmaxProgram))
+                    ? s_accumSunMinmaxProgram : s_accumSunCascadeProgram,
+                0, BGFX_DISCARD_ALL);
+        }
+        return true;
+    }
 
     const float* bgfxOccqCubeVertices(u32& _numVertices)
     {
@@ -5403,30 +5875,17 @@ namespace bgfxHDR
         // hands the combine, and the accumulators read from the same cbuffer), and
         // SetShadowUniforms the m_shadow and the map size accum_sun_near.ps:69-72
         // applies to the whole lobe.
-        SetEnvironmentUniforms();
-        SetShadowUniforms();
-        BindLightingTextures();
-        if (bgfxIsValid(s_smapSampler))
-            bgfx_set_texture(5, s_smapSampler, s_shadowMap, 0);
-        // o.sunstatic (r4.cpp:279). With it set, r4_R_render.cpp:303 kills the
-        // dynamic sun and combine_1.ps:108-119 adds the static lobe instead - the
-        // two arms are the reference's #ifdef USE_R2_STATIC_SUN pair and exactly one
-        // of them runs, so this draw is skipped rather than zeroed.
+        //
+        // Three draws, one per cascade: r2_R_sun.cpp:1313-1319 calls accum_direct_cascade
+        // once for NEAR, once for MIDDLE and once for FAR, each with its own volume, its
+        // own map and its own per-cascade bias, all of them additive into the one
+        // rt_Accumulator (r4_rendertarget_accum_direct.cpp:313 / :435). o.sunstatic
+        // (r4.cpp:279) still removes all three together: with it set,
+        // r4_R_render.cpp:303 kills the dynamic sun and combine_1.ps:108-119 adds the
+        // static lobe instead - the reference's USE_R2_STATIC_SUN pair, exactly one of
+        // which runs, so the draws are skipped rather than zeroed.
         if (!::r2_sun_static)
-        {
-            // SE_SUN_NEAR_MINMAX (blender_light_direct.cpp:110) instead of
-            // SE_SUN_NEAR (:24). Both read s_smap at stage 5; the min/max element
-            // additionally reads the reduction SunMinmaxPass() just wrote, at
-            // s_smap_minmax = r2_RT_smap_depth_minmax (blender_light_direct.cpp:121),
-            // stage 6 - the only stage this pass adds.
-            if (sunMinmax)
-            {
-                bgfx_set_texture(6, s_smapMinmaxSampler, s_smapMinmax, 0);
-                bgfx_submit(kAccumView, s_accumSunMinmaxProgram, 0, BGFX_DISCARD_ALL);
-            }
-            else
-                bgfx_submit(kAccumView, s_accumSunProgram, 0, BGFX_DISCARD_ALL);
-        }
+            SunCascadeAccumPass(sunMinmax);
 
         // The local sources, i.e. accum_omni_unshadowed.ps / accum_spot_unshadowed.ps
         // over the volumes accum_point / accum_spot would have drawn. Same target,
@@ -6276,7 +6735,7 @@ namespace bgfxHDR
         // m_shadow, SMAP_size, Ldynamic_dir, Ldynamic_color and fog_params - the same
         // five the sun accumulator above already binds for accum_sun_near, off the same
         // two setters (accum_direct.cpp:1154-1155 and :1177 here).
-        SetShadowUniforms();
+        SetShadowUniforms(kSunSubPhaseFar);
         SetEnvironmentUniforms();
 
         // sun_shafts_intensity (accum_volumetric_sun.ps:72, max_density). R4 binds it
@@ -6324,7 +6783,10 @@ namespace bgfxHDR
         // smp_nofilter / smp_jitter.
         const uint64_t pointFlags =
             BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT;
-        bgfx_set_texture(0, s_volSmapSampler, s_shadowMap, pointFlags);
+        // accum_direct_volumetric is called under sub_phase == SE_SUN_FAR only
+        // (r4_rendertarget_accum_direct.cpp:673), so the shaft reads the FAR cascade's map.
+        bgfx_set_texture(0, s_volSmapSampler, bgfxIsValid(s_sunSmap[kSunSubPhaseFar])
+                ? s_sunSmap[kSunSubPhaseFar] : s_shadowMap, pointFlags);
         bgfx_set_texture(1, s_volPositionSampler, position, pointFlags);
         bgfx_set_texture(2, s_volJitterSampler, s_ssaoJitter, pointFlags);
 
