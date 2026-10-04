@@ -106,17 +106,6 @@ void FProgressive::Render	(float LOD)
 #endif
 }
 
-bool FProgressive::GetCurrentSlideWindow(FSlideWindow& out) const
-{
-	if (!nSWI.sw || nSWI.count == 0)
-		return false;
-	u32 lod_id = last_lod;
-	if (lod_id >= nSWI.count)
-		lod_id = 0;
-	out = nSWI.sw[lod_id];
-	return true;
-}
-
 #define PCOPY(a)	a = pFrom->a
 void	FProgressive::Copy	(dxRender_Visual *pSrc)
 {

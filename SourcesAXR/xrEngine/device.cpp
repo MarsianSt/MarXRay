@@ -29,9 +29,6 @@
 
 #include "../build_config_defines.h"
 
-#include "backends\imgui_impl_win32.h"
-#include "backends\imgui_impl_dx11.h"
-#include <imgui.h>
 //#include <addons/ImGuizmo/ImGuizmo.h>
 
 
@@ -142,8 +139,6 @@ void CRenderDevice::End		(void)
 		g_SASH.DisplayFrame(Device.fTimeGlobal);
 
 	extern BOOL g_appLoaded;
-	if (g_appLoaded)
-		ImGui::Render();
 
 	m_pRender->End();
 	//RCache.OnFrameEnd	();
@@ -212,48 +207,7 @@ void ImGui_NewFrame()
 {
 	ZoneScoped;
 
-	ImGuiIO& io = ImGui::GetIO();
-
-	// Setup display size (every frame to accommodate for window resizing)
-	RECT rect;
-	GetClientRect(Device.m_hWnd, &rect);
-	io.DisplaySize = ImVec2((float)(rect.right - rect.left), (float)(rect.bottom - rect.top));
-
-	if (g_TicksPerSecond == 0) {
-		QueryPerformanceFrequency((LARGE_INTEGER *)&g_TicksPerSecond);
-		QueryPerformanceCounter((LARGE_INTEGER *)&g_Time);
-	}
-	// Setup time step
-	INT64 current_time;
-	QueryPerformanceCounter((LARGE_INTEGER *)&current_time);
-	io.DeltaTime = (float)(current_time - g_Time) / g_TicksPerSecond;
-	g_Time = current_time;
-
-	// Read keyboard modifiers inputs
-	//io.KeyCtrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-	//io.KeyShift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-	//io.KeyAlt =  (GetKeyState(VK_MENU) & 0x8000) != 0;
-	//io.KeySuper = false;
-	// io.KeysDown : filled by WM_KEYDOWN/WM_KEYUP events
-	// io.MousePos : filled by WM_MOUSEMOVE events
-	// io.MouseDown : filled by WM_*BUTTON* events
-	// io.MouseWheel : filled by WM_MOUSEWHEEL events
-
-	// Hide OS mouse cursor if ImGui is drawing it
-	//if (io.MouseDrawCursor)
-	//	SetCursor(NULL);
-
-	// Start the frame
-	ImGui_ImplWin32_NewFrame();
-
-	// The renderer backend must be updated before ImGui::NewFrame() - on the
-	// first frame it is what builds the font atlas the new frame reads.
-	ImGui_ImplDX11_NewFrame();
-
 	g_pGamePersistent->EditorOnFrame();
-
-	ImGui::NewFrame();
-	//ImGuizmo::BeginFrame(); //For HUD Editor
 }
 
 ENGINE_API void GetMonitorResolution(u32& horizontal, u32& vertical)
@@ -308,8 +262,6 @@ void CRenderDevice::on_idle		()
 
 	if ((!Device.dwPrecacheFrame) && (!g_SASH.IsBenchmarkRunning()) && g_bLoaded)
 		g_SASH.StartBenchmark();
-
-	ImGui_NewFrame();
 
 	FrameMove();
 
@@ -467,8 +419,6 @@ void CRenderDevice::on_idle		()
 	}
 
 	m_pRender->PresentFrame();
-
-	ImGui::EndFrame();
 
 	CTaskManager::WaitAll(); // wait until the MT frame task finishes its job
 

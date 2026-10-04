@@ -1,4 +1,4 @@
-﻿#include "stdafx.h"
+#include "stdafx.h"
 #include "dxEnvironmentRender.h"
 
 #include "dxRenderDeviceRender.h"
@@ -174,7 +174,7 @@ void dxEnvDescriptorRender::OnDeviceDestroy()
 
 void dxEnvDescriptorRender::OnPrepare(CEnvDescriptor& owner)
 {
-	LogInfo("dxEnvDescriptorRender::OnPrepare call");
+	Msg("dxEnvDescriptorRender::OnPrepare call");
 	if (b_textures_loaded)
 		return;
 

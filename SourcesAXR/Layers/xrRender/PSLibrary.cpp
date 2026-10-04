@@ -1,4 +1,4 @@
-﻿//----------------------------------------------------
+//----------------------------------------------------
 // file: PSLibrary.cpp
 //----------------------------------------------------
 #include "stdafx.h"
@@ -140,20 +140,6 @@ bool CPSLibrary::Load2()
 
 	FS.file_list				(files, _path, FS_ListFiles, "*.pe,*.pg");
 
-	// Parallel warm-up: decode all particle bodies into the VFS cache before
-	// the serial CInifile parse loop below.
-	{
-		xr_vector<shared_str> pe_paths;
-		pe_paths.reserve(files.size());
-		for (FS_FileSet::iterator it = files.begin(); it != files.end(); ++it)
-		{
-			string_path pe_fn;
-			FS.update_path(pe_fn, "$game_particles$", it->name.c_str());
-			pe_paths.push_back(shared_str(pe_fn));
-		}
-		FS.prefetch_zdb(pe_paths);
-	}
-
 #ifdef _EDITOR
 	SPBItem* pb = NULL;
 	if(UI->m_bReady)
@@ -207,7 +193,7 @@ bool CPSLibrary::Load2()
 #ifdef _EDITOR
     if(pb) UI->ProgressEnd		(pb);
 #endif
-	LogInfo("Loaded particles :%d", files.size());
+	Msg				("Loaded particles :%d", files.size());
 	return true;
 }
 
@@ -216,7 +202,7 @@ bool CPSLibrary::Load(const char* nm)
 {
     if (!FS.exist(nm))
     {
-        LogInfo("Can't find file: '%s'",nm);
+        Msg("Can't find file: '%s'",nm);
         return 				false;
     }
     
@@ -271,7 +257,7 @@ void CPSLibrary::Reload()
 {
 	OnDestroy();
     OnCreate();
-	LogInfo( "PS Library was succesfully reloaded." );
+	Msg( "PS Library was succesfully reloaded." );
 }
 //----------------------------------------------------
 

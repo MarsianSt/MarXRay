@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #ifdef USE_DX11
 
@@ -145,7 +145,7 @@
 			sh_map.erase(I);
 			return;
 		}
-		LogInfo("! ERROR: Failed to find compiled geometry shader '%s'", *sh->cName);
+		Msg	("! ERROR: Failed to find compiled geometry shader '%s'", *sh->cName);
 	}
 
 #endif

@@ -6,9 +6,6 @@
 #include "render.h"
 #include "../xrcdb/xrxrc.h"
 
-#include <imgui.h>
-#include "backends\imgui_impl_win32.h"
-
 extern XRCDB_API BOOL *cdb_bDebug;
 extern ENGINE_API float psSVPImageSizeK;
 
@@ -48,22 +45,6 @@ void CRenderDevice::_SetupStates()
 void CRenderDevice::_Create	(LPCSTR shName)
 {
 	Memory.mem_compact			();
-
-	// The context must exist before the renderer binds its device-specific ImGui
-	// backend (ImGui_ImplDX11_Init from its OnDeviceCreate).
-	ImGuiContext* imgui_ctx = ImGui::GetCurrentContext();
-
-	if (!imgui_ctx)
-	{
-		ImGui::CreateContext();
-		ImGui_ImplWin32_Init(m_hWnd);
-	}
-	else if (ImGui::GetIO().Fonts->Fonts.empty())
-	{
-		// A context that came up without a font makes ImGui::NewFrame crash on
-		// Fonts[0]; this ImGui version no longer pushes the default font.
-		ImGui::GetIO().Fonts->AddFontDefault();
-	}
 
 	// after creation
 	b_is_Ready					= TRUE;
@@ -122,22 +103,4 @@ cdb_bDebug		= &bDebug;
 	_Create				(fname);
 
 	PreCache			(0, false, false);
-
-	std::string userDir = FS.get_path("$app_data_root$")->m_Path, fileToWrite = "\\imgui.ini";
-	std::size_t lastSlashPos = userDir.find_last_of("/\\");
-
-	if (lastSlashPos != std::string::npos)
-	{
-		std::size_t secondLastSlashPos = userDir.find_last_of("/\\", lastSlashPos - 1);
-
-		if (secondLastSlashPos != std::string::npos)
-		{
-			std::string secondLastFolder = userDir.substr(secondLastSlashPos + 1, lastSlashPos - secondLastSlashPos - 1);
-			userDir = secondLastFolder;
-		}
-	}
-
-	std::string path = userDir + fileToWrite;
-
-	ImGui::GetIO().IniFilename = xr_strdup(path.c_str());//path.c_str();
 }

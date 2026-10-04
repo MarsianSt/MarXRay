@@ -1,10 +1,7 @@
-﻿#include "stdafx.h"
+#include "stdafx.h"
 #include "dxRenderDeviceRender.h"
 
 #include "ResourceManager.h"
-
-#include <imgui.h>
-#include "backends/imgui_impl_dx11.h"
 
 #define USE_RENDERDOC
 
@@ -46,9 +43,6 @@ void dxRenderDeviceRender::updateGamma()
 
 void dxRenderDeviceRender::OnDeviceDestroy( BOOL bKeepTextures)
 {
-	if (ImGui::GetCurrentContext())
-		ImGui_ImplDX11_Shutdown();
-
 	m_WireShader.destroy();
 	m_SelectionShader.destroy();
 
@@ -167,11 +161,6 @@ void dxRenderDeviceRender::OnDeviceCreate(LPCSTR shName)
 	::Render->create			();
 	Device.Statistic->OnDeviceCreate	();
 
-#ifdef	USE_DX11
-	if (ImGui::GetCurrentContext() && HW.pDevice)
-		ImGui_ImplDX11_Init(HW.pDevice, HW.pContext);
-#endif	//	USE_DX11
-
 	{
 		m_WireShader.create			("editor\\wire");
 		m_SelectionShader.create	("editor\\selection");
@@ -202,7 +191,7 @@ void dxRenderDeviceRender::Create( HWND hWnd, u32 &dwWidth, u32 &dwHeight, float
 				FS.update_path(FolderName, "$app_data_root$", "renderdoc_captures\\");
 				VerifyPath(FolderName);
 				g_renderdoc_api->SetCaptureFilePathTemplate(FolderName);
-				LogInfo("~~[%s] RenderDoc folder: [%s]", __FUNCTION__, FolderName);
+				Msg("~~[%s] RenderDoc folder: [%s]", __FUNCTION__, FolderName);
 
 				RENDERDOC_InputButton CaptureButton[] = { eRENDERDOC_Key_Home };
 				g_renderdoc_api->SetCaptureKeys(CaptureButton, std::size(CaptureButton));
@@ -412,11 +401,6 @@ void dxRenderDeviceRender::End()
 
 	if (RImplementation.currentViewPort == MAIN_VIEWPORT)
 		DoAsyncScreenshot();
-
-	// ImGui::Render() has already been called by the engine this frame;
-	// ImGui_ImplDX11_NewFrame() ran before ImGui::NewFrame().
-	if (ImGui::GetCurrentContext() && ImGui::GetDrawData())
-		ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
 #ifdef USE_DX11
 	if (RImplementation.needPresenting) //--#SM+#-- +SecondVP+        

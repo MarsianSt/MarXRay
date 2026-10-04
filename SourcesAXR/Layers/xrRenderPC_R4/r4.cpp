@@ -8,8 +8,10 @@
 #include "../xrRender/SkeletonCustom.h"
 #include "../xrRender/LightTrack.h"
 #include "../xrRender/dxRenderDeviceRender.h"
+#include "../xrRender/ResourceManager.h"
 #include "../xrRender/dxWallMarkArray.h"
 #include "../xrRender/dxUIShader.h"
+#include "blender_ui.h"
 #include "../xrRenderDX10/3DFluid/dx103DFluidManager.h"
 #include "../xrRender/ShaderResourceTraits.h"
 #include "../../xrEngine/x_ray.h"
@@ -435,6 +437,19 @@ void					CRender::create					()
 	dxRenderDeviceRender::Instance().Resources->RegisterConstantSetup	("pos_decompression_params",	&binder_pos_decompress_params);
 	dxRenderDeviceRender::Instance().Resources->RegisterConstantSetup	("pos_decompression_params2",	&binder_pos_decompress_params2);
 	dxRenderDeviceRender::Instance().Resources->RegisterConstantSetup	("triLOD",	&binder_LOD);
+
+	// The AXR UI asks for these two shaders by name, but the shader library has
+	// no blender for them, so resptrcode_shader::create used to return null and
+	// the UI draw calls dereferenced it. Register them against the FVF::TL
+	// shaders in gamedata/shaders/r3/hud.
+	{
+		auto&	blenders	= dxRenderDeviceRender::Instance().Resources->_GetBlenders();
+		for (LPCSTR name : { "hud\\default", "hud_default", "font" })
+		{
+			if (blenders.find(name) == blenders.end())
+				blenders.emplace(xr_strdup(name), xr_new<CBlender_UI>());
+		}
+	}
 
 	c_lmaterial					= "L_material";
 	c_sbase						= "s_base";
@@ -1525,7 +1540,7 @@ HRESULT	CRender::shader_compile			(
 	}
 	sh_name[len] = '0' + char(o.dx11_sss_addon_enabled); ++len;
 
-	// Тип низинного тумана
+	// пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ
 	if (o.dx11_sss_addon_enabled && o.dx11_ss_fog)
 	{
 		sprintf_s(c_low_fog_type, "%d", ps_lowland_fog_type);

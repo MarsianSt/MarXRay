@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 //------------------------------------------------------------------------------
 // calculate
 //------------------------------------------------------------------------------
@@ -190,11 +190,11 @@ IC void MixInterlerp( CKey &Result, const CKey	*R, const CBlend* const BA[MAX_BL
 		Result			= R[0];
 		/*
 		if(Result.T.y>10000){
-		LogInfo("%s", "1");
-		LogInfo("%s", "BLEND_INST",BLEND_INST.Blend.size());
-		LogInfo("%s", "Bone",LL_BoneName_dbg(SelfID));
-		LogInfo("Result.Q %f,%f,%f,%f",Result.Q.x,Result.Q.y,Result.Q.z,Result.Q.w);
-		LogInfo("%s", "Result.T",Result.T);
+		Log("1");
+		Log("BLEND_INST",BLEND_INST.Blend.size());
+		Log("Bone",LL_BoneName_dbg(SelfID));
+		Msg("Result.Q %f,%f,%f,%f",Result.Q.x,Result.Q.y,Result.Q.z,Result.Q.w);
+		Log("Result.T",Result.T);
 		VERIFY(0);
 		}
 		*/
@@ -215,12 +215,12 @@ IC void MixInterlerp( CKey &Result, const CKey	*R, const CBlend* const BA[MAX_BL
 			KEY_Interp	(Result,R[0],R[1], clampr(w,0.f,1.f));
 			/*
 			if(Result.T.y>10000){
-			LogInfo("%s", "2");
-			LogInfo("%s", "BLEND_INST",BLEND_INST.Blend.size());
-			LogInfo("%s", "Bone",LL_BoneName_dbg(SelfID));
-			LogInfo("Result.Q %f,%f,%f,%f",Result.Q.x,Result.Q.y,Result.Q.z,Result.Q.w);
-			LogInfo("%s", "Result.T",Result.T);
-			LogInfo("%s", "parent",*parent);
+			Log("2");
+			Log("BLEND_INST",BLEND_INST.Blend.size());
+			Log("Bone",LL_BoneName_dbg(SelfID));
+			Msg("Result.Q %f,%f,%f,%f",Result.Q.x,Result.Q.y,Result.Q.z,Result.Q.w);
+			Log("Result.T",Result.T);
+			Log("parent",*parent);
 			VERIFY(0);
 			}
 			*/

@@ -1,4 +1,4 @@
-﻿#ifndef R_BACKEND_RUNTIMEH
+#ifndef R_BACKEND_RUNTIMEH
 #define R_BACKEND_RUNTIMEH
 #pragma once
 
@@ -57,7 +57,7 @@ ICF void	CBackend::set_States		(ID3DState* _state)
 	if (state!=_state)
 #endif	//	USE_DX11
 	{
-		PGO				(LogInfo("PGO:state_block"));
+		PGO				(Msg("PGO:state_block"));
 #ifdef DEBUG
 		stat.states		++;
 #endif

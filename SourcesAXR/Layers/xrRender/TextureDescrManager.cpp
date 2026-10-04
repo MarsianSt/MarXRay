@@ -1,4 +1,4 @@
-﻿#include "stdafx.h"
+#include "stdafx.h"
 #pragma hdrstop
 #include "TextureDescrManager.h"
 #include "ETextureParams.h"
@@ -126,22 +126,8 @@ void CTextureDescrMngr::LoadTHM(LPCSTR initial)
 		}
 	}
 
-	// Parallel warm-up: decode every .thm body into the VFS cache before the
-	// serial parse loop, so r_open() below becomes a memcpy from memory.
-	{
-		xr_vector<shared_str> thm_paths;
-		thm_paths.reserve(flist.size());
-		string_path thm_fn;
-		for (FS_FileSetIt it = flist.begin(); it != flist.end(); ++it)
-		{
-			FS.update_path(thm_fn, initial, it->name.c_str());
-			thm_paths.push_back(shared_str(thm_fn));
-		}
-		FS.prefetch_zdb(thm_paths);
-	}
-
 #ifdef DEBUG
-	LogInfo("count of .thm files=%d", flist.size());
+	Msg						("count of .thm files=%d", flist.size());
 #endif // #ifdef DEBUG
 	FS_FileSetIt It			= flist.begin();
 	FS_FileSetIt It_e		= flist.end();
@@ -225,21 +211,7 @@ void CTextureDescrMngr::LoadTHM()
 		}
 	}
 
-	// Parallel warm-up: decode every .thm body into the VFS cache before the
-	// serial parse loop, so r_open() below becomes a memcpy from memory.
-	{
-		xr_vector<shared_str> thm_paths;
-		thm_paths.reserve(flist.size());
-		string_path thm_fn;
-		for (FS_FileSetIt it = flist.begin(); it != flist.end(); ++it)
-		{
-			FS.update_path(thm_fn, "$game_textures$", it->name.c_str());
-			thm_paths.push_back(shared_str(thm_fn));
-		}
-		FS.prefetch_zdb(thm_paths);
-	}
-
-	LogInfo("count of .thm files=%d", flist.size());
+	Msg						("count of .thm files=%d", flist.size());
 	FS_FileSetIt It			= flist.begin();
 	FS_FileSetIt It_e		= flist.end();
 	STextureParams			tp;
@@ -327,7 +299,7 @@ void CTextureDescrMngr::Load()
 	}
 
 #ifdef DEBUG
-	LogInfo("load time=%d ms",TT.GetElapsed_ms());
+	Msg("load time=%d ms",TT.GetElapsed_ms());
 #endif // #ifdef DEBUG
 }
 
