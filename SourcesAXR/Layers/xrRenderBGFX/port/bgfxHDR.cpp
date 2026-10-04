@@ -1901,11 +1901,18 @@ s_spotSmapSampler = BGFX_INVALID_HANDLE;
     // in its place.
     bool EnsureShadowTargets()
     {
-        if (!bgfxIsValid(s_shadowFb) || !bgfxIsValid(s_shadowMap) || !bgfxIsValid(s_shadowDepth))
-            return false;
-        for (u32 i = 1; i < 3; ++i)
-            if (!bgfxIsValid(s_sunSmapFb[i]) || !bgfxIsValid(s_sunSmap[i]) || !bgfxIsValid(s_sunSmapDepth[i]))
-                return false;
+        // Element 0 is the NEAR cascade (r2_R_sun.cpp:728-731 renders into
+        // r2_RT_smap_depth, size ps_r2_smapsize, default 2048 -
+        // r4_rendertarget.cpp:635 / xrRender_console.cpp:45). It keeps the names
+        // s_shadowMap / s_shadowDepth / s_shadowFb; elements 1 and 2 are MIDDLE and
+        // FAR in s_sunSmap[]. All three are one target each, so an early out is only
+        // correct when every one of them is already live.
+        bool allValid = bgfxIsValid(s_shadowFb) && bgfxIsValid(s_shadowMap) && bgfxIsValid(s_shadowDepth);
+        for (u32 i = 1; i < 3 && allValid; ++i)
+            allValid = allValid && bgfxIsValid(s_sunSmapFb[i]) && bgfxIsValid(s_sunSmap[i]) &&
+                bgfxIsValid(s_sunSmapDepth[i]);
+        if (allValid)
+            return true;
 
         const u32 size = kSunSmapSize;
         if (!IsTextureSupported(BGFX_TEXTURE_FORMAT_R32F))
@@ -1917,8 +1924,29 @@ s_spotSmapSampler = BGFX_INVALID_HANDLE;
         // (accum_sun_near_ps.sc, shadow_smap_pcss), and AXR's SampleCmpLevelZero
         // is a point compare as well (shadow.h:48).
         const uint64_t colorFlags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        if (!bgfxIsValid(s_shadowMap) || !bgfxIsValid(s_shadowDepth))
+        {
+            s_shadowMap = bgfx_create_texture_2d(size, size, false, 1, BGFX_TEXTURE_FORMAT_R32F, colorFlags, nullptr, 0);
+            s_shadowDepth = bgfx_create_texture_2d(size, size, false, 1, s_depthFormat, BGFX_TEXTURE_RT, nullptr, 0);
+            if (!bgfxIsValid(s_shadowMap) || !bgfxIsValid(s_shadowDepth))
+            {
+                LogError("[BGFX] Shadow map texture create failed (%ux%u)", size, size);
+                DestroyShadow();
+                return false;
+            }
+            bgfx_texture_handle_t attachments[2] = { s_shadowMap, s_shadowDepth };
+            s_shadowFb = bgfx_create_frame_buffer_from_handles(2, attachments, true);
+            if (!bgfxIsValid(s_shadowFb))
+            {
+                LogError("[BGFX] Shadow map framebuffer create failed (%ux%u)", size, size);
+                DestroyShadow();
+                return false;
+            }
+        }
         for (u32 i = 1; i < 3; ++i)
         {
+            if (bgfxIsValid(s_sunSmapFb[i]) && bgfxIsValid(s_sunSmap[i]) && bgfxIsValid(s_sunSmapDepth[i]))
+                continue;
             s_sunSmap[i] = bgfx_create_texture_2d(size, size, false, 1, BGFX_TEXTURE_FORMAT_R32F, colorFlags, nullptr, 0);
             s_sunSmapDepth[i] = bgfx_create_texture_2d(size, size, false, 1, s_depthFormat, BGFX_TEXTURE_RT, nullptr, 0);
             if (!bgfxIsValid(s_sunSmap[i]) || !bgfxIsValid(s_sunSmapDepth[i]))
