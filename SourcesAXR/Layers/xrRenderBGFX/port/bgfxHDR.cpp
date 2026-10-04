@@ -5768,8 +5768,12 @@ namespace bgfxHDR
             Fmatrix view;
             view.mul(Device.mView, inv_cascade);
 
-            const u32 clear = (i == 0) ? BGFX_CLEAR_COLOR : BGFX_CLEAR_NONE;
-            BindLightingView(accumViews[i], s_hdrAccumFb, clear);
+            // rt_Accumulator is cleared ONCE per frame, by the view that owns it
+            // (r4_rendertarget_phase_accumulator.cpp:37-38). kAccumView above already
+            // cleared it and the dynamic-light draws filled it, so a second clear here
+            // would wipe the point and spot sources before the resolve reads them. Every
+            // cascade draw is additive into the one target (r2_R_sun.cpp:1313-1319).
+            BindLightingView(accumViews[i], s_hdrAccumFb, BGFX_CLEAR_NONE);
             // Overrides the camera transform BindLightingView bound: the volume is drawn
             // through inverse(cull_xform), which is what RCache.set_xform_world held for
             // this accumulation (r4_rendertarget_accum_direct.cpp:515-528).

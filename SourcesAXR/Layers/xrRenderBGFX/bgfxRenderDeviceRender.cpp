@@ -827,14 +827,16 @@ bgfxHDR::kWallmarkView,
         // that target, so the whole group sits where kAccumView sits: after the last
         // G-buffer writer and the min/max reduction, before the ambient and the resolve.
         bgfxHDR::kAccumNearView, bgfxHDR::kAccumMidView, bgfxHDR::kAccumFarView,
-        bgfxHDR::kVolumetricAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
         // SSFX indirect light (AXR CRenderTarget::phase_ssfx_il, reached from
         // r4_rendertarget_phase_combine.cpp:131-135): the IL and its four blurs, one
-        // view per draw. It runs after the resolve because it reads rt_Accumulator
-        // (s_accumulator) and rt_Position, and before the combine because the
-        // reference binds its result to the combine as ssfx_il (blender_combine.cpp:45).
+        // view per draw. It reads rt_Accumulator (s_accumulator) and rt_Position, so it
+        // sits after every accumulator write above; and hmodel_ps.sc taps its result as
+        // ssfx_il between the two cube stages and s_occ, so it must precede the ambient
+        // and the resolve. bgfx flushes per view, so this array - not the call order in
+        // Render() - is what decides when the tap sees the IL of THIS frame.
         bgfxHDR::kSsfxIlView, bgfxHDR::kSsfxIlBlur1View, bgfxHDR::kSsfxIlBlur2View,
         bgfxHDR::kSsfxIlBlur3View, bgfxHDR::kSsfxIlBlur4View,
+        bgfxHDR::kVolumetricAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
         // Sky + clouds into rt_Generic_0 / rt_Generic_1 (r4_rendertarget_phase_combine.cpp:166,
         // :170), then combine_1 blending over them: the reference's own sequence, with the
         // clear at :143-144 folded into the sky view's clear.
