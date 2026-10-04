@@ -1,4 +1,4 @@
-﻿#include "stdafx.h"
+#include "stdafx.h"
 #pragma hdrstop
 
 #include "bgfxHDR.h"
@@ -5177,6 +5177,159 @@ namespace bgfxHDR
 
     // rt_Accumulator, the AXR r2_RT_accum. Three draws, one target, additive -
     // exactly the accumulations the reference makes into it:
+    // =========================================================================
+    // Hardware occlusion query - R4 phase_occq
+    // (r4_rendertarget_phase_occq.cpp, called from r4_R_render.cpp:409)
+    // =========================================================================
+    //
+    // No view of its own, exactly as in the reference: phase_occq is not a draw, it is
+    // the state the occq draws run in - the scene target, the ">= 1" stencil mask and
+    // colour writes off (r4_rendertarget_phase_occq.cpp:9-12). The draws themselves go
+    // to kSceneView, which is the view that already carries s_hdrFb and therefore the
+    // depth and the coverage stencil the query counts against. A separate view id would
+    // mean a second binding of the same target, i.e. a second clear - the one thing
+    // phase_occq must not do.
+    bgfx_program_handle_t s_occqProgram = BGFX_INVALID_HANDLE;
+    bgfx_vertex_buffer_handle_t s_occqVb = BGFX_INVALID_HANDLE;
+    bgfx_index_buffer_handle_t s_occqIb = BGFX_INVALID_HANDLE;
+    bgfx_vertex_layout_handle_t s_occqLayout = BGFX_INVALID_HANDLE;
+    bool s_occqResourcesTried = false;
+
+    // The unit cube the query box is scaled from: -0.5..0.5 on every axis, so a world
+    // matrix of translate(center) * scale(2*R) spans the sphere exactly.
+    static const float s_occqCubeVerts[8 * 3] =
+    {
+        -0.5f, -0.5f, -0.5f,     0.5f, -0.5f, -0.5f,     0.5f,  0.5f, -0.5f,    -0.5f,  0.5f, -0.5f,
+        -0.5f, -0.5f,  0.5f,     0.5f, -0.5f,  0.5f,     0.5f,  0.5f,  0.5f,    -0.5f,  0.5f,  0.5f,
+    };
+    static const u16 s_occqCubeIdx[36] =
+    {
+         0, 1, 2,  0, 2, 3,   4, 6, 5,  4, 7, 6,
+         0, 4, 5,  0, 5, 1,   1, 5, 6,  1, 6, 2,
+         2, 6, 7,  2, 7, 3,   3, 7, 4,  3, 4, 0,
+    };
+    const u32 kOccqCubeNumVerts = 8;
+    const u32 kOccqCubeNumIdx = 36;
+
+    const float* bgfxOccqCubeVertices(u32& _numVertices)
+    {
+        _numVertices = kOccqCubeNumVerts;
+        return s_occqCubeVerts;
+    }
+
+    const u16* bgfxOccqCubeIndices(u32& _numIndices)
+    {
+        _numIndices = kOccqCubeNumIdx;
+        return s_occqCubeIdx;
+    }
+
+    bool BuildOccqResources()
+    {
+        if (s_occqResourcesTried)
+            return bgfxIsValid(s_occqProgram) && bgfxIsValid(s_occqVb) &&
+                bgfxIsValid(s_occqIb) && bgfxIsValid(s_occqLayout);
+        s_occqResourcesTried = true;
+
+        const bgfx_caps_t* caps = bgfx_get_caps();
+        if (!caps)
+            return false;
+
+        // blender_light_occq.cpp:16 - r_Pass("dumb", "dumb", ...). dumb_vs.sc is the
+        // clip-position-only vertex stage and dumb_ps.sc the `return 0` pixel stage; the
+        // two are the reference's occlusion pair verbatim.
+        s_occqProgram = BuildProgram("dumb_vs.sc", "dumb_ps.sc");
+        if (!bgfxIsValid(s_occqProgram))
+            return false;
+
+        // dumb_vs.sc:1 declares a_position alone, so the layout is the position and
+        // nothing else - the volume carries no normal and no texture.
+        bgfx_vertex_layout_t layoutDesc;
+        bgfx_vertex_layout_begin(&layoutDesc, caps->rendererType);
+        bgfx_vertex_layout_add(&layoutDesc, BGFX_ATTRIB_POSITION, 3, BGFX_ATTRIB_TYPE_FLOAT, false, false);
+        bgfx_vertex_layout_end(&layoutDesc);
+        s_occqLayout = bgfx_create_vertex_layout(&layoutDesc);
+        if (!bgfxIsValid(s_occqLayout))
+            return false;
+
+        s_occqVb = bgfx_create_vertex_buffer(bgfx_copy(s_occqCubeVerts, sizeof(s_occqCubeVerts)),
+            &layoutDesc, 0);
+        if (!bgfxIsValid(s_occqVb))
+            return false;
+        s_occqIb = bgfx_create_index_buffer(bgfx_copy(s_occqCubeIdx, sizeof(s_occqCubeIdx)), 0);
+        if (!bgfxIsValid(s_occqIb))
+            return false;
+
+        LogInfo("[BGFX] occlusion query resources created: program %u, cube %u verts / %u indices",
+            s_occqProgram.idx, kOccqCubeNumVerts, kOccqCubeNumIdx);
+        return true;
+    }
+
+    bool bgfxOccqResourcesGet(bgfx_program_handle_t& _prog, bgfx_vertex_buffer_handle_t& _vb,
+        bgfx_index_buffer_handle_t& _ib, bgfx_vertex_layout_handle_t& _layout)
+    {
+        // r4_rendertarget_phase_occq.cpp:11 tests the volume against the 0x01 mask the
+        // G-buffer writers stamp (StencilWriteScene). Without that plane every fragment
+        // fails ">= 1" and every light would be culled, so the query stays off entirely.
+        if (!HasHdrStencil())
+            return false;
+        if (!BuildOccqResources())
+            return false;
+        _prog = s_occqProgram;
+        _vb = s_occqVb;
+        _ib = s_occqIb;
+        _layout = s_occqLayout;
+        return true;
+    }
+
+    // r4_R_render.cpp:408-428 - phase_occq, LP_normal.clear(), LP_normal.vis_prepare() -
+    // and r4_R_render.cpp:555 - LP.vis_update(). Both halves of the query land in one
+    // place here, for the same reason light_vis.cpp:83 is the only draw between
+    // occq_begin and occq_end: bgfx opens the D3D query inside the submit
+    // (renderer_d3d11.cpp:7343-7345), so a frame that never submits has no query.
+    //
+    // It has to run HERE - after the last G-buffer writer, before BindLightingView -
+    // because the query counts fragments against the scene depth and the 0x01 coverage
+    // stencil, both of which live on s_hdrFb, and BindLightingView takes that target away
+    // for rt_Accumulator.
+    //
+    // The reference walks light_Package's three vectors (Light_Package.cpp vis_prepare /
+    // vis_update); this port's merged accumulator walks RImplementation.lstSpatial
+    // instead (CollectDynamicLights above), so the same set is walked here. The repeat
+    // of vis_prepare / vis_update inside CollectDynamicLights is harmless and is left
+    // where it is: light_vis.cpp:37 returns on `frame < vis.frame2test` and :95 on
+    // `!vis.pending`, and both were just consumed.
+    void OccqPass()
+    {
+        if (!HasHdrStencil() || !g_pGameLevel || !g_SpatialSpace)
+            return;
+
+        // phase_occq.cpp:9-12 - the scene target with the ">= 1" mask on and colour
+        // writes off. The target is already bound on kSceneView (BindScene above); what
+        // is restated here is the mask, because the wallmark and SSAO passes in between
+        // each leave their own stencil behind.
+        StencilMaskLit();
+
+        const Fvector bb_size = { 100.f, 100.f, 100.f };    // ps_r__opt_dist
+        g_SpatialSpace->q_box(RImplementation.lstSpatial, 0, STYPE_LIGHTSOURCE,
+            Device.vCameraPosition, bb_size);
+        for (u32 i = 0; i < (u32)RImplementation.lstSpatial.size(); ++i)
+        {
+            ISpatial* spatial = RImplementation.lstSpatial[i];
+            if (!spatial)
+                continue;
+            light* L = (light*)(spatial->dcast_Light());
+            if (!L)
+                continue;
+            if (L->flags.type != IRender_Light::POINT && L->flags.type != IRender_Light::SPOT)
+                continue;
+            L->vis_prepare();
+            L->vis_update();
+        }
+        StencilOff();
+    }
+
+    // rt_Accumulator, the AXR r2_RT_accum. Two draws, one target, additive -
+    // exactly the pair of accumulations the reference makes into it:
     //   accum_sun_near_ps.sc  the sun lobe, blender_light_direct.cpp:24
     //   accum_base_ps.sc      the point / spot volumes, blender_light_point.cpp:28
     //                          and blender_light_spot.cpp:28 - and, per light class
@@ -5199,6 +5352,10 @@ namespace bgfxHDR
         if (!bgfxIsValid(s_hdrAccumFb) || !bgfxIsValid(s_accumSunProgram) ||
             !bgfxIsValid(s_accumBaseProgram))
             return false;
+
+        // r4_R_render.cpp:409 - the occlusion-testing phase, before the accumulator is
+        // bound. It draws into kSceneView, so it goes first.
+        OccqPass();
 
         // r4_rendertarget_accum_direct.cpp:41-42 swaps the element whenever the
         // min/max reduction is in play, so the reduction runs first and the swap

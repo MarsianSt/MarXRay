@@ -563,6 +563,40 @@ void bgfx_destroy_vertex_buffer(bgfx_vertex_buffer_handle_t _handle);
 bgfx_index_buffer_handle_t bgfx_create_index_buffer(const bgfx_memory_t* _mem, uint16_t _flags);
 void bgfx_destroy_index_buffer(bgfx_index_buffer_handle_t _handle);
 
+// Occlusion query functions.
+//
+// The IMPLEMENTATION is not missing, only the declarations: bgfx_src/bgfx.cpp:7442
+// includes bgfx.idl.inl, and that file already defines
+//   :658  bgfx_create_occlusion_query
+//   :665  bgfx_get_result
+//   :671  bgfx_destroy_occlusion_query
+//   :775  bgfx_encoder_set_condition
+//   :961  bgfx_encoder_submit_occlusion_query
+//   :1132 bgfx_set_condition
+//   :1280 bgfx_submit_occlusion_query
+// (all BGFX_C_API, all registered in the entry table at :1529/:1551/:1579/:1604/:1630),
+// so the symbols are exported from this module already. bgfx_capi.h had no prototype
+// for any of them, which is why the port's occq chain had to stay a stub.
+typedef enum bgfx_occlusion_query_result {
+    BGFX_OCCLUSION_QUERY_RESULT_INVISIBLE = 0,   /**< ( 0) Query failed test.              */
+    BGFX_OCCLUSION_QUERY_RESULT_VISIBLE   = 1,   /**< ( 1) Query passed test.              */
+    BGFX_OCCLUSION_QUERY_RESULT_NORESULT  = 2,   /**< ( 2) Query result is not available yet.*/
+    BGFX_OCCLUSION_QUERY_RESULT_COUNT
+} bgfx_occlusion_query_result_t;
+
+// bgfx_caps_t::supported bit (defines.h:450) and the submit flag that asks bgfx to
+// render the submit only while the query is visible (bgfx_p.h:223).
+#define BGFX_CAPS_OCCLUSION_QUERY                 UINT64_C(0x0000000000004000)
+#define BGFX_SUBMIT_INTERNAL_OCCLUSION_VISIBLE    UINT8_C(0x80)
+
+bgfx_occlusion_query_handle_t bgfx_create_occlusion_query(void);
+bgfx_occlusion_query_result_t bgfx_get_result(bgfx_occlusion_query_handle_t _handle, int32_t* _result);
+void bgfx_destroy_occlusion_query(bgfx_occlusion_query_handle_t _handle);
+void bgfx_set_condition(bgfx_occlusion_query_handle_t _handle, bool _visible);
+void bgfx_submit_occlusion_query(bgfx_view_id_t _id, bgfx_program_handle_t _program, bgfx_occlusion_query_handle_t _occlusionQuery, uint32_t _depth, uint8_t _flags);
+void bgfx_encoder_set_condition(bgfx_encoder_t* _this, bgfx_occlusion_query_handle_t _handle, bool _visible);
+void bgfx_encoder_submit_occlusion_query(bgfx_encoder_t* _this, bgfx_view_id_t _id, bgfx_program_handle_t _program, bgfx_occlusion_query_handle_t _occlusionQuery, uint32_t _depth, uint8_t _flags);
+
 // Transient buffer functions
 uint32_t bgfx_get_avail_transient_vertex_buffer(uint32_t _num, const bgfx_vertex_layout_t* _layout);
 void bgfx_alloc_transient_vertex_buffer(bgfx_transient_vertex_buffer_t* _tvb, uint32_t _num, const bgfx_vertex_layout_t* _layout);
