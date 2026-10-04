@@ -294,7 +294,29 @@ namespace bgfxHDR
     // order table has to hold every id in [0, count) exactly once; it draws
     // nothing yet. Whoever builds it defines its k...View here and inserts it
     // into order[] at its reference slot.
+    //
+    // NOW BUILT. kReservedVolumetricView is CRenderTarget::phase_combine_volumetric
+    // (r4_rendertarget_phase_combine.cpp:806-842), reached from :392-393 under
+    // `if (m_bHasActiveVolumetric)`, and its slot in order[] - after kForwardView,
+    // before kDistortView - is the reference's own position in phase_combine
+    // (combine_1 :299-316, forward :374-388, volumetric :392-393). It writes the
+    // same rt_Generic_0 / rt_Generic_1 pair combine_1 wrote, through
+    // s_hdrGeneric0Fb, which is the bgfx twin of the u_setrt pair at :143-145 and
+    // :816-819.
     const bgfx_view_id_t kReservedVolumetricView = 26;
+    // Volumetric sun-shaft accumulation, rt_Generic_2. The reference has no view id
+    // for it either: CRenderTarget::accum_direct_volumetric
+    // (r4_rendertarget_accum_direct.cpp:1074-1216) is called from inside
+    // accum_direct (at :673-674, from accum_direct_blend, i.e. from
+    // r4_R_render.cpp:520) and switches rt_Generic_2 in and out through
+    // phase_vol_accumulator (r4_rendertarget_phase_accumulator.cpp:63-88). bgfx binds
+    // the framebuffer per view, so the accumulation needs a view of its own. order[]
+    // puts it right after kAccumView - the reference draws it after accum_direct and
+    // before render_lights (r4_R_render.cpp:520 vs :553-557), and since it reads only
+    // the position G-buffer and the sun shadow map, both of which kShadowView and the
+    // scene views have finished by then, the relative order of the two views changes
+    // nothing: the targets are disjoint.
+    const bgfx_view_id_t kVolumetricAccumView = 72;
     // Depth of field (AXR CRenderTarget::phase_dof, xrRender/
     // rendertarget_phase_dof.cpp:3-77, driven by blender_dof.cpp and reached from
     // r4_rendertarget_phase_combine.cpp:508-509 inside the R4FLAG_SSS_ADDON
@@ -470,6 +492,48 @@ namespace bgfxHDR
     // unavailable; the SMAA edge pass then reads the plain combine output, so
     // the frame stays intact exactly as it was before this pass existed.
     bool SunshaftsPass();
+    // Volumetric sun shafts, the ray-marched half of the OGSE sun-shaft feature and
+    // a different pass from SunshaftsPass above: this one accumulates into rt_Generic_2
+    // while the sun cascade runs (CRenderTarget::accum_direct_volumetric,
+    // r4_rendertarget_accum_direct.cpp:1074-1216) and VolumetricCombinePass() below
+    // tone-maps it over rt_Generic_0 / rt_Generic_1 (CRenderTarget::
+    // phase_combine_volumetric, r4_rendertarget_phase_combine.cpp:806-842).
+    // Called from AccumPass(), i.e. right after the sun accumulator draw and before
+    // the point / spot draws, which is where the reference makes it: accum_direct
+    // calls it at :673-674 from accum_direct_blend, and accum_direct_blend is
+    // r4_R_render.cpp:520 - after render_sun_cascades (:515) and before
+    // render_lights (:557).
+    //
+    // The gate is the reference's own, conjunct by conjunct:
+    //   advancedpp && ps_r_sun_shafts > 0        accum_direct.cpp:673 (the caller)
+    //   need_to_render_sunshafts()               :1078, r4_rendertarget.cpp:1354-1367
+    //                                             = the two above plus
+    //                                             envdesc.m_fSunShaftsIntensity >= 0.0001
+    //   ps_sunshafts_mode == R2SS_VOLUMETRIC ||
+    //       R2SS_COMBINE_SUNSHAFTS               :1081
+    // advancedpp is the port's constant: this layer has no advancedpp switch and the
+    // reference default is on (r4.cpp:0 / the shipped config), so the conjunct is a
+    // no-op here, exactly as for SunshaftsPass's own gate above.
+    // sub_phase is SE_SUN_FAR and only SE_SUN_FAR: the single caller passes
+    // SE_SUN_FAR (:673-674), so the D3DCMP_GREATER arm of the ZFunc switch (:1198-1203)
+    // is unreachable and the draw runs with D3DCMP_ALWAYS, i.e. no depth test here.
+    void VolumetricSunPass();
+    // CRenderTarget::phase_combine_volumetric (r4_rendertarget_phase_combine.cpp:
+    // 806-842), reached from :392-393 under `if (m_bHasActiveVolumetric)`. The gate is
+    // that flag alone, which VolumetricSunPass() sets - so the pair is either both on
+    // or both off, exactly as in the reference. Writes the split-HDR pair
+    // (gl_FragData[0] low, gl_FragData[1] high) into s_hdrGeneric0Fb, the same two
+    // attachments combine_1 wrote.
+    //
+    // ORDER NOTE (documented deviation): the reference runs this BEFORE phase_bloom
+    // (:392-393 vs :406), so its bright pass sees the volumetric in the high channel.
+    // This port's order[] puts the bloom chain before kReservedVolumetricView (see the
+    // note on kSunshaftsView), so the bright pass does not. The mode that reaches
+    // this pass - R2SS_VOLUMETRIC or R2SS_COMBINE_SUNSHAFTS - is off by default
+    // (ps_sunshafts_mode = 1 = R2SS_SCREEN_SPACE, bgfxRenderCompat.cpp:55 against the
+    // enum at xrRender_console.h:260-265), so nothing changes for a shipped frame; the
+    // note is here so a future move of the bloom block knows what it has to carry.
+    bool VolumetricCombinePass();
     // The sunshafts output for the SMAA edge pass: the final-combine target when
     // SunshaftsPass ran this frame, the plain combine output otherwise - the bgfx
     // twin of reading rt_Generic_0 after phase_sunshafts copied rt_Generic into

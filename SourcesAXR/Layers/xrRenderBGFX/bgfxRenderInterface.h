@@ -447,6 +447,19 @@ public:
         // nothing when gated off, and the SMAA edge pass then reads the plain
         // combine output.
         bgfxHDR::SunshaftsPass();
+        // Volumetric sun shafts, the OTHER half of the OGSE sun-shaft feature:
+        // CRenderTarget::phase_combine_volumetric
+        // (r4_rendertarget_phase_combine.cpp:806-842, reached from :392-393 under
+        // `if (m_bHasActiveVolumetric)`). The accumulator it reads is
+        // CRenderTarget::accum_direct_volumetric, which bgfxHDR::VolumetricSunPass
+        // submits from inside the accum pass above - i.e. from rt_Accumulator's own
+        // slot, which is where the reference makes it too (accum_direct_blend,
+        // r4_R_render.cpp:520). Gate, mode vector and default are the reference's:
+        // ps_r_sun_shafts > 0, envdesc.m_fSunShaftsIntensity >= 0.0001,
+        // ps_sunshafts_mode VOLUMETRIC or COMBINE_SUNSHAFTS - so with the shipped
+        // ps_sunshafts_mode = 1 (SCREEN_SPACE) neither half of the pair runs and
+        // order[]'s slot draws nothing.
+        bgfxHDR::VolumetricCombinePass();
         // FXAA (AXR r4_rendertarget_phase_FXAA.cpp:4-29, called from
         // r4_rendertarget_phase_combine.cpp:454-460): the reference's second post-AA
         // slot, right after the sunshafts and before the rain drops, under the
