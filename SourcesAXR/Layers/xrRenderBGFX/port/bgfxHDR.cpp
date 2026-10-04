@@ -5751,7 +5751,11 @@ namespace bgfxHDR
 
         // Any of the three failing leaves the frame exactly as it was before this
         // split: the post chain falls back to the unlit attachment 0.
-        if (!AccumPass() || !AmbientPass())
+        // AmbientPass is NOT called here: hmodel_ps.sc taps ssfx_il, and the reference
+        // runs phase_ssfx_il (r4_rendertarget_phase_combine.cpp:131-135) after the
+        // accumulator phase and before the combine, so the driver calls
+        // AccumPass -> SsfxIlPass -> AmbientPass -> ResolvePass instead.
+        if (!AccumPass())
             return false;
 
         BindLightingView(kResolveView, s_hdrLitFb, BGFX_CLEAR_NONE);

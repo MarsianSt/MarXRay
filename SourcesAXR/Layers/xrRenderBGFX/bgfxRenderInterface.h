@@ -389,17 +389,21 @@ public:
         bgfxHDR::SSAOPass();
         // Stage-2 lighting: sun + hemi ambient out of the G-buffer into the lit
         // HDR target (AXR accum_sun.ps + hmodel(), which the reference sums in
-        // combine_1.ps:114-166). Falls back to the unlit attachment 0 when the
-        // resolve is unavailable, so the frame never breaks.
-        bgfxHDR::ResolvePass();
+        // The accumulator phase runs first on its own, because the indirect light it
+        // feeds on is produced from the accumulator and the position G-buffer.
+        bgfxHDR::AccumPass();
         // SSFX indirect light (AXR CRenderTarget::phase_ssfx_il,
         // r4_rendertarget_phase_ssao.cpp:163-300, reached from
         // r4_rendertarget_phase_combine.cpp:131-135 under `o.ssfx_il &&
         // ps_ssfx_il.y > 0`). The IL plus four blurs, out of the position G-buffer
-        // and the accumulator the resolve just filled. Its result is consumed one line
-        // up: AmbientPass binds it to hmodel_ps.sc as ssfx_il, the tap
+        // and the accumulator the phase above filled. Its result is consumed by the
+        // next line: AmbientPass binds it to hmodel_ps.sc as ssfx_il, the tap
         // combine_1.ps:171 makes between the two cube stages and s_occ.
         bgfxHDR::SsfxIlPass();
+        bgfxHDR::AmbientPass();
+        // combine_1.ps:114-166). Falls back to the unlit attachment 0 when the
+        // resolve is unavailable, so the frame never breaks.
+        bgfxHDR::ResolvePass();
         // combine_1 (r4_rendertarget_phase_combine.cpp:299-316, blender_combine.cpp:14-61):
         // the fog, the sky blend and tonemap() over the lit image. Writes BOTH halves of
         // the split-HDR pair - low into rt_Generic_0, high into rt_Generic_1 - as the two

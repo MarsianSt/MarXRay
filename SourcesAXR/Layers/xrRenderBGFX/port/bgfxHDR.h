@@ -414,6 +414,13 @@ namespace bgfxHDR
     // the scene writers produced.
     void SunMaskPass();
     bool BindScene();
+    // The two halves of the stage-2 lighting, split out of ResolvePass so the
+    // driver can interleave phase_ssfx_il between them: the reference runs it
+    // after the accumulator phase and before the combine
+    // (r4_rendertarget_phase_combine.cpp:131-135), and hmodel_ps.sc taps its
+    // result as ssfx_il between the two cube stages and s_occ.
+    bool AccumPass();
+    bool AmbientPass();
     // Stage-2 lighting resolve. Reads the G-buffer the scene views wrote and
     // fills the lit HDR target. Returns false (drawing nothing) when the program
     // or the target is unavailable; GetLitTexture() then hands out the raw
