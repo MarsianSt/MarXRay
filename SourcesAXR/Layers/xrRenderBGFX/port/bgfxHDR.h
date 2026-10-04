@@ -71,6 +71,39 @@ namespace bgfxHDR
     // (shadow_vs.sc / shadow_ps.sc) reads nothing but the vertex position, so
     // nothing in the G-buffer has to exist before it.
     const bgfx_view_id_t kShadowView = 1;
+    // The two extra sun-cascade caster views. r4_R_render.cpp:509-514 takes the
+    // render_sun_cascades() arm - three cascades, NEAR/MIDDLE/FAR, each with its
+    // own caster fit (r2_R_sun.cpp:1175 compute_caster_model_fixed) and its own
+    // shadow map (r2_R_sun.cpp:1274 phase_smap_direct per cascade). The reference
+    // reuses the single r2_RT_smap_depth target for all three, one caster pass per
+    // cascade; bgfx binds a framebuffer per view and cannot re-clear one target
+    // between sub-passes of a single world walk, so the port gives each cascade its
+    // own view and its own target and fills all three from the one walk
+    // (bgfxRenderCompat pass 0 submits each caster into all three) - the same three
+    // maps with the same three fits, kept for the whole accumulation phase instead
+    // of one at a time. Ids 73/74 sit above the highest pass in the table below
+    // (kVolumetricAccumView = 72) so they cannot collide with an existing one.
+    const bgfx_view_id_t kShadowMidView = 73;
+    const bgfx_view_id_t kShadowFarView = 74;
+    // Their accumulation views. r4_rendertarget_accum_direct.cpp:313
+    // accum_direct_cascade draws each cascade's own volume (8 vertices / 16 indices,
+    // :609) into rt_Accumulator under its own m_TexelAdjust and its own m_shadow
+    // (:439-453, the bias is the per-cascade one r2_R_sun.cpp:1337 hands it), so the
+    // three draws cannot share one view transform: three views, the same
+    // rt_Accumulator target, additive, in NEAR / MIDDLE / FAR order.
+    const bgfx_view_id_t kAccumNearView = 75;
+    const bgfx_view_id_t kAccumMidView = 76;
+    const bgfx_view_id_t kAccumFarView = 77;
+    // The cascade volume geometry of accum_direct_cascade: the eight corners of
+    // r4_rendertarget_accum_direct.cpp:8-13 and the twelve triangles of its :14-29.
+    const u32 kSunCuboidNumVerts = 8;
+    const u32 kSunCuboidNumIdx = 12 * 3;
+    // 1 when the three cascade fits of this frame are ready, i.e. the caster walk has to
+    // fill three maps instead of one (r2_R_sun.cpp:1023-1024). bgfxRenderCompat reads it
+    // to know that the sun's shadow submit goes to kShadowMidView / kShadowFarView as
+    // well - one walk, three caster passes, which is what the reference does with three
+    // walks into one target.
+    bool SunCascadesActive();
     // World dynamics and emissive geometry: the last writer into the G-buffer.
     // In the reference the priority-1 geometry is drawn by render_forward
     // (r4_R_render.cpp:633 render_main / r_dsgraph_render_graph(1)) and the

@@ -2019,6 +2019,16 @@ bgfx_uniform_handle_t s_worldDistortSampler = BGFX_INVALID_HANDLE;
 		if (_treeXform)
 			bgfx_set_transform(_treeXform, 1);
 		bgfx_submit(_view, prog, 0, BGFX_DISCARD_ALL);
+		// The two extra cascade maps. r2_R_sun.cpp:1023-1024 renders the caster pass once
+		// per cascade, into the same r2_RT_smap_depth it clears in between; bgfx binds a
+		// framebuffer per view and submits the whole frame up front, so the one walk here
+		// feeds all three maps - the same casters, the same program, three view transforms
+		// (the three cull_xforms of r2_R_sun.cpp:1242).
+		if (_view == bgfxHDR::kShadowView && bgfxHDR::SunCascadesActive())
+		{
+			bgfx_submit(bgfxHDR::kShadowMidView, prog, 0, BGFX_DISCARD_ALL);
+			bgfx_submit(bgfxHDR::kShadowFarView, prog, 0, BGFX_DISCARD_ALL);
+		}
 		if (_treeXform)
 		{
 			static const float s_identityXform[16] =

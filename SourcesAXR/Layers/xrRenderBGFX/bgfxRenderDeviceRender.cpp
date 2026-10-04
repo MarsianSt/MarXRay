@@ -819,9 +819,15 @@ void bgfxRenderDeviceRender::Begin()
     //     (r4_rendertarget_phase_ss_sunshafts.cpp:37, :59, :84, :109, :136), and
     //     bgfx binds per view, copied once per frame (bgfx.cpp:2951). They keep
     //     the reference draw order here.
-    const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSpotSmapView, bgfxHDR::kSunMinmaxView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
+    const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kShadowMidView, bgfxHDR::kShadowFarView, bgfxHDR::kSpotSmapView, bgfxHDR::kSunMinmaxView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
 bgfxHDR::kWallmarkView,
-        bgfxHDR::kSsaoView, bgfxHDR::kAccumView, bgfxHDR::kVolumetricAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
+        bgfxHDR::kSsaoView, bgfxHDR::kAccumView,
+        // The three sun-cascade accumulations. r2_R_sun.cpp:1313-1319 issues them in
+        // NEAR, MIDDLE, FAR order into the one rt_Accumulator, and the resolve reads
+        // that target, so the whole group sits where kAccumView sits: after the last
+        // G-buffer writer and the min/max reduction, before the ambient and the resolve.
+        bgfxHDR::kAccumNearView, bgfxHDR::kAccumMidView, bgfxHDR::kAccumFarView,
+        bgfxHDR::kVolumetricAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
         // SSFX indirect light (AXR CRenderTarget::phase_ssfx_il, reached from
         // r4_rendertarget_phase_combine.cpp:131-135): the IL and its four blurs, one
         // view per draw. It runs after the resolve because it reads rt_Accumulator
