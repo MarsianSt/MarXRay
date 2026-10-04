@@ -4531,9 +4531,18 @@ namespace bgfxHDR
 
     bool BindScene()
     {
-        if (!IsReady() || !EnsureCombineProgram())
+        if (!IsReady())
+        {
+            LogError("[BGFX] BindScene: IsReady failed (fb=%d %ux%u prog=%d)",
+                (int)bgfxIsValid(s_hdrFb), (unsigned)s_width, (unsigned)s_height,
+                (int)bgfxIsValid(s_combineProgram));
             return false;
-
+        }
+        if (!EnsureCombineProgram())
+        {
+            LogError("[BGFX] BindScene: EnsureCombineProgram failed (prog=%d)", (int)bgfxIsValid(s_combineProgram));
+            return false;
+        }
         // The G-buffer writers take their hemi per pixel from the normal now
         // (gbuf_pack.h, gbuf_calc_hemi = max(0, Nw.y), the scalar half of
         // calc_model_hemi_r1(), common_functions.h:99-101); the descriptor's
