@@ -82,6 +82,11 @@ namespace
     bgfx_uniform_handle_t s_lowlandFogParams = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_sunDir = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_sunColor = BGFX_INVALID_HANDLE;
+    // Ldynamic_dir in the mask's own spelling - the intensity-scaled sun direction
+    // accum_sun_mask_nomsaa_ps.sc reads, which is NOT the u_sunDir the accumulators
+    // take. Filled by SetEnvironmentUniforms() from the same two values; see the
+    // note there and SunMaskPass().
+    bgfx_uniform_handle_t s_sunMaskDir = BGFX_INVALID_HANDLE;
     // o.sunstatic switch for the resolve (combine_1.ps:105-117 vs accum_sun_near).
     // Fed from the local r2_sun_static copy (default FALSE); the definition
     // lives in bgfxRenderCompat.cpp with the other unlinked console mirrors.
@@ -227,6 +232,12 @@ namespace
     // At the shipped ps_r3_minmax_sm = 0 the reference never selects it; see
     // UseSunMinmax().
     bgfx_program_handle_t s_accumSunMinmaxProgram = BGFX_INVALID_HANDLE;
+    // SE_MASK_DIRECT, the direct-sun stencil mask: accum_sun_mask_nomsaa
+    // (blender_light_mask.cpp:36, r_Pass "stub_notransform_t" /
+    // "accum_sun_mask_nomsaa"). See SunMaskPass() for what it is for and why the
+    // _nomsaa permutation is the one a single-sampled build compiles
+    // (MSAA_OPTIMIZATION = 0, the flag the wrapper #undefines).
+    bgfx_program_handle_t s_accumSunMaskProgram = BGFX_INVALID_HANDLE;
     // r2_RT_smap_depth_minmax (r4_rendertarget.cpp:640, D3DFMT_R32F at
     // ps_r2_smapsize / 4) and its producer, create_minmax_sm_ps.sc =
     // CBlender_createminmax (dx11MinMaxSMBlender.cpp:11-18).
@@ -1608,6 +1619,8 @@ s_hdrSampler = BGFX_INVALID_HANDLE;
             bgfx_destroy_program(s_accumSunProgram);
         if (bgfxIsValid(s_accumSunMinmaxProgram))
             bgfx_destroy_program(s_accumSunMinmaxProgram);
+        if (bgfxIsValid(s_accumSunMaskProgram))
+            bgfx_destroy_program(s_accumSunMaskProgram);
         if (bgfxIsValid(s_accumBaseProgram))
             bgfx_destroy_program(s_accumBaseProgram);
         if (bgfxIsValid(s_accumOmniUnshadowedProgram))
@@ -1658,13 +1671,16 @@ s_hdrSampler = BGFX_INVALID_HANDLE;
             bgfx_destroy_uniform(s_spotShadowMat);
         if (bgfxIsValid(s_spotSmapSampler))
             bgfx_destroy_uniform(s_spotSmapSampler);
+        if (bgfxIsValid(s_sunMaskDir))
+            bgfx_destroy_uniform(s_sunMaskDir);
         if (bgfxIsValid(s_indirectCount))
             bgfx_destroy_uniform(s_indirectCount);
         if (bgfxIsValid(s_indirect))
             bgfx_destroy_uniform(s_indirect);
         s_resolveProgram = BGFX_INVALID_HANDLE;
 s_accumSunProgram = BGFX_INVALID_HANDLE;
-        s_accumSunMinmaxProgram = BGFX_INVALID_HANDLE;
+s_accumSunMinmaxProgram = BGFX_INVALID_HANDLE;
+    s_accumSunMaskProgram = BGFX_INVALID_HANDLE;
         s_accumBaseProgram = BGFX_INVALID_HANDLE;
         s_accumOmniUnshadowedProgram = BGFX_INVALID_HANDLE;
         s_accumOmniNormalProgram = BGFX_INVALID_HANDLE;
@@ -1689,7 +1705,8 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         s_lights = BGFX_INVALID_HANDLE;
         s_lightParams = BGFX_INVALID_HANDLE;
         s_spotShadowMat = BGFX_INVALID_HANDLE;
-        s_spotSmapSampler = BGFX_INVALID_HANDLE;
+s_spotSmapSampler = BGFX_INVALID_HANDLE;
+    s_sunMaskDir = BGFX_INVALID_HANDLE;
         s_indirectCount = BGFX_INVALID_HANDLE;
         s_indirect = BGFX_INVALID_HANDLE;
         s_lightData.clear();
@@ -2866,6 +2883,21 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         // it, so the pair is wired and idle rather than missing.
         if (UseSunMinmax())
             s_accumSunMinmaxProgram = BuildProgram("combine_1_vs.sc", "accum_sun_near_nomsaa_minmax_ps.sc");
+        // SE_MASK_DIRECT, the direct-sun stencil mask, blender_light_mask.cpp:36.
+        // It runs before the sun accumulator and writes NOTHING into the colour
+        // target - C.r_ColorWriteEnable(false, false, false, false) at
+        // blender_light_mask.cpp:42 - so it is the one accumulator-side program
+        // with no lighting terms in it, and the only thing its draw changes is
+        // the stencil plane. Optional: a missing program costs the plane
+        // refinement and nothing else (the plane keeps the G-buffer coverage
+        // StencilWriteScene stamped), which is exactly the state the port was in
+        // before this program existed, so it must not take the resolve down.
+        s_accumSunMaskProgram = BuildProgram("stub_screen_space_vs.sc", "accum_sun_mask_nomsaa_ps.sc");
+        if (!bgfxIsValid(s_accumSunMaskProgram))
+            LogInfo("[BGFX] accum_sun_mask_nomsaa_ps.sc unavailable, sun stencil mask off");
+        s_sunMaskDir = bgfx_create_uniform("u_Ldynamic_dir", BGFX_UNIFORM_TYPE_VEC4, 1);
+        if (!bgfxIsValid(s_sunMaskDir))
+            LogInfo("[BGFX] u_Ldynamic_dir unavailable, sun stencil mask off");
         s_accumBaseProgram = BuildProgram("combine_1_vs.sc", "accum_base_ps.sc");
         // The six convex-light class programs (see the s_accumOmniUnshadowedProgram
         // declaration). One BuildProgram per class, exactly the six elements R4
@@ -3229,6 +3261,26 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
     }
     if (bgfxIsValid(s_sunSpec))
         bgfx_set_uniform(s_sunSpec, sunSpec, 1);
+        // u_Ldynamic_dir, the sun mask's own vector -
+        // r4_rendertarget_accum_direct.cpp:81-85 (and the sunfilter twin at
+        // :802-806):
+        //     intensity = 0.3f*c.r + 0.48f*c.g + 0.22f*c.b   (c = sun_adapted colour)
+        //     dir       = L_dir.normalize().mul(-_sqrt(intensity + EPS))
+        //     RCache.set_c("Ldynamic_dir", dir.x, dir.y, dir.z, 0)
+        // L_dir is already normalised at :62-63, so the second normalize() is a
+        // no-op and the vector is u_sunDir times that negative scale - which is why
+        // it is NOT the u_sunDir the accumulators read: accum_sun_mask_nomsaa_ps.sc
+        // multiplies it into the hemi * N.L term, so its magnitude carries the sun
+        // intensity and decides the 1/255 clip threshold. .w stays the 0 :85 writes.
+        // Filled here, next to the two values it is derived from, because the
+        // reference sets it in the same breath (one set_c between the two).
+        {
+            const float intensity = 0.3f * sunColor[0] + 0.48f * sunColor[1] + 0.22f * sunColor[2];
+            const float scale = -_sqrt(intensity + EPS);
+            const float maskDir[4] = { sunDir[0] * scale, sunDir[1] * scale, sunDir[2] * scale, 0.0f };
+            if (bgfxIsValid(s_sunMaskDir))
+                bgfx_set_uniform(s_sunMaskDir, maskDir, 1);
+        }
     if (bgfxIsValid(s_hemiColor))
             bgfx_set_uniform(s_hemiColor, hemiColor, 1);
         if (bgfxIsValid(s_ambientColor))
@@ -5357,6 +5409,71 @@ namespace bgfxHDR
     // D3DBLEND_ONE/D3DBLEND_ONE pair every one of those r_Pass calls declares with
     // blend = o.fp16_blend and dest = D3DBLEND_ONE - and the target is cleared to
     // {0,0,0,0} first, the r4_rendertarget_phase_accumulator.cpp:37-38 clear.
+    // SE_MASK_DIRECT - the direct-sun stencil mask, CBlender_accum_direct_mask
+    // element 2 (r2_types.h:140, blender_light_mask.cpp:32-43) driving
+    // accum_sun_mask_nomsaa. Submitted from AccumPass(), immediately before the
+    // sun accumulator draw, which is where r4_rendertarget_accum_direct.cpp:68-123
+    // puts it ("Perform masking (only once - on the first/near phase)").
+    //
+    // What it is: a fullscreen quad that reads the G-buffer normal + hemi
+    // (accum_sun_mask.ps:22-25) and discards where `hemi * dot(Ldynamic_dir, N) +
+    // EPS` falls under 1/255 - i.e. every surface the direct sun cannot reach at
+    // all, faces turned away from it included. Its shader output is dead on
+    // arrival: blender_light_mask.cpp:42 turns all four colour writes off, so the
+    // L,L,L,L the shader computes never reaches rt_Accumulator. The draw exists
+    // for the stencil word and nothing else.
+    //
+    // Why the plane matters: this port's stencil bit 0 is the lit-coverage marker
+    // the whole frame gates on (StencilWriteScene stamps 0x01 per G-buffer writer,
+    // StencilMaskLit tests it). The reference stamps that bit per light instead -
+    // bit 0 the sun, bit 1 the next light, ... (reset_light_marker starts at 5 and
+    // increments by 2, r4_rendertarget_accum_direct.cpp:276) - and the sun mask is
+    // the pass that writes bit 0. So this narrows bit 0 from "geometry covered
+    // this pixel" to "geometry the sun can actually light here", exactly as
+    // :92/:98/:106 set_Stencil's REPLACE does there.
+    //
+    // Two deliberate spellings, both forced by this port and both documented at the
+    // call site in R_Backend.h:
+    //   ref / read mask   R4 tests with read mask 0x01 against dwLightMarkerID = 5,
+    //                     i.e. (stencil & 1) <= 1, which is true for every value the
+    //                     plane can hold here (nothing in this port writes > 1), so
+    //                     the test is the full-mask ref 1 of StencilMaskLit. Note
+    //                     the write mask is NOT free: bgfx derives StencilWriteMask
+    //                     from the same RMASK field (bgfx_p.h:669
+    //                     unpackStencilWriteMask), and R_Backend.h feeds both faces
+    //                     the same word - so 0xff is what makes this a full-plane
+    //                     REPLACE of 1, the outcome :92 produces.
+    //   no stencil plane  HasHdrStencil() is the same gate every other stencil
+    //                     state in the frame uses. Without one the REPLACE has no
+    //                     target and the pass is skipped, leaving the plane exactly
+    //                     as the scene writers left it.
+    void SunMaskPass()
+    {
+        if (!bgfxIsValid(s_accumSunMaskProgram) || !bgfxIsValid(s_sunMaskDir) || !HasHdrStencil())
+            return;
+
+        // ColorWriteEnable(false x4) plus the D3DBLEND_ZERO / D3DBLEND_ONE pair
+        // blender_light_mask.cpp:36 declares: state 0 is no colour write and no
+        // blending, which makes the blend pair unobservable and is the one state
+        // that cannot write back into the accumulator the clears below just made.
+        bgfx_set_state(0, 0);
+        // r4_rendertarget_accum_direct.cpp:92, the non-MSAA arm of the mask draw,
+        // with the ref/mask reasoning above. The vertex buffer is the
+        // AllocResolveTriangle fullscreen triangle and the VS is
+        // stub_screen_space_vs.sc: R4 pairs this element with "stub_notransform_t"
+        // (blender_light_mask.cpp:36), whose port in this tree
+        // (stub_notransform_t_vs.sc) projects raw pixel coordinates through
+        // u_screenRes, and every other fullscreen pass here draws in clip space
+        // through the screen-space stub instead - same uv, one transform less.
+        RCache.set_Stencil(TRUE, D3DCMP_LESSEQUAL, 0x01, 0xff, 0xff,
+            D3DSTENCILOP_KEEP, D3DSTENCILOP_KEEP, D3DSTENCILOP_REPLACE);
+        bgfx_submit(kAccumView, s_accumSunMaskProgram, 0, BGFX_DISCARD_ALL);
+        // Hand the plane back in the state every accumulator draw after this one
+        // expects: the same test, the three ops back at KEEP
+        // (r4_rendertarget_accum_direct.cpp:657).
+        StencilMaskLit();
+    }
+
     bool AccumPass()
     {
         // r4_rendertarget_phase_scene.cpp:79 - m_bHasActiveVolumetric is per frame,
@@ -5406,6 +5523,16 @@ namespace bgfxHDR
         SetEnvironmentUniforms();
         SetShadowUniforms();
         BindLightingTextures();
+        // SE_MASK_DIRECT, r4_rendertarget_accum_direct.cpp:68-123 - the mask is
+        // drawn once per frame, before the near cascade's accumulator, and the
+        // plane it writes is what the accumulators below then test. It comes after
+        // BindLightingTextures() because accum_sun_mask_nomsaa_ps.sc reads the
+        // packed normal + hemi out of stage 2, the same G-buffer tap the accumulators
+        // take (BindLightingView's StencilMaskLit is re-armed inside the pass).
+        SunMaskPass();
+        // Back to the accumulator state the sun draw below needs.
+        bgfx_set_state(BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_ONE, BGFX_STATE_BLEND_ONE) |
+            BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
         if (bgfxIsValid(s_smapSampler))
             bgfx_set_texture(5, s_smapSampler, s_shadowMap, 0);
         // o.sunstatic (r4.cpp:279). With it set, r4_R_render.cpp:303 kills the

@@ -399,6 +399,20 @@ namespace bgfxHDR
     void StencilWriteScene();
     void StencilMaskLit();
     void StencilOff();
+    // SE_MASK_DIRECT - the direct-sun stencil mask (CBlender_accum_direct_mask
+    // element 2, blender_light_mask.cpp:32-43, driving accum_sun_mask_nomsaa).
+    // The reference draws it inside accum_direct, once per frame right before the
+    // near cascade's accumulator (r4_rendertarget_accum_direct.cpp:68-123); it
+    // writes no colour at all and exists only to narrow stencil bit 0 from
+    // "G-buffer coverage" (StencilWriteScene) to "coverage the sun can light",
+    // which is the bit the per-light markers of the reference's accumulator writes
+    // (dwLightMarkerID, :276) hand out per source. Submitted from AccumPass() into
+    // kAccumView, whose framebuffer carries s_hdrDepth, i.e. the same
+    // `u_setrt(rt_Accumulator, NULL, NULL, HW.pBaseZB)` of
+    // r4_rendertarget_phase_accumulator.cpp:10. No-op without a stencil plane
+    // (HasHdrStencil()) or without the program, which leaves the plane in the state
+    // the scene writers produced.
+    void SunMaskPass();
     bool BindScene();
     // Stage-2 lighting resolve. Reads the G-buffer the scene views wrote and
     // fills the lit HDR target. Returns false (drawing nothing) when the program
