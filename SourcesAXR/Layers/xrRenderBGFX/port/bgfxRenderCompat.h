@@ -107,23 +107,33 @@ public:
 	void				set_Feedback(R_feedback* V, u32 id) { val_feedback_breakp = id; val_feedback = V; }
 	void				get_Counters(u32& s, u32& d) { s = counter_S; d = counter_D; }
 	void				clear_Counters() { counter_S = counter_D = 0; }
-	// occq: bgfx has no HW occlusion queries, so no-op keeps the smapvis state
-	// machine compiling (smapvis.cpp:65,70,84) and treats casters as visible.
+	// occq: hardware occlusion queries through bgfx (bgfx.idl.inl:658 bgfx_create_occlusion_query,
+	// :665 bgfx_get_result, :671 bgfx_destroy_occlusion_query, :1280 bgfx_submit_occlusion_query),
+	// i.e. the R_occlusion of archive_sourse/Layers/xrRender/r__occlusion.cpp behind the same
+	// four CRender entry points r4.h:253-256 forward to it. Definitions in bgfxRenderCompat.cpp.
 	//
-	// The reported fragment count is deliberately LARGE, not 1. Both readers read it
+	// The reported fragment count is deliberately LARGE by default, not 1. Both readers read it
 	// as "big = visible" and only the zero end means "culled":
 	//   smapvis::flushoccq   light_smapvis.cpp:84-93  `if (0==fragments) invisible`
 	//   light::vis_update    light_vis.cpp:82-84      `visible = (fragments > 4)`
 	// Returning 1 satisfies the first and fails the second, which would cull every
-	// shadowed light in the frame. The value here is the reference's own worst case
-	// for a fully visible volume: the whole screen.
-	// STILL A STUB - a real query needs the 0x01 scene stencil
-	// (r4_rendertarget_phase_accumulator.cpp:53) plus a per-light volume draw, which
-	// this port's per-pixel accumulator (accum_base_ps.sc) does not have.
-	u32					occq_begin(u32& ID) { (void)ID; return 0; }	// r4.h:253
-	void				occq_end(u32& ID) { (void)ID; }				// r4.h:254
-	u64					occq_get(u32& ID) { (void)ID; return 0xFFFFFFFFull; }	// r4.h:255
-	void				occq_free(u32 ID) { (void)ID; }				// r4.h:256, light.cpp:63
+	// shadowed light in the frame. 0xFFFFFFFF is the reference's own worst case for a fully
+	// visible volume (the whole screen) and is also what the port falls back to whenever the
+	// query has no answer yet.
+	u32					occq_begin(u32& ID);		// r4.h:253
+	void				occq_end(u32& ID);			// r4.h:254
+	u64					occq_get(u32& ID);			// r4.h:255
+	void				occq_free(u32 ID);			// r4.h:256, light.cpp:63
+	// dsgraph: smapvis.cpp:67-68, the static-geometry occlusion pass. NO-OP, AND THAT IS
+	// 1:1 WITH THE REFERENCE: the only two callers are smapvis::begin / smapvis::end
+	// (light_smapvis.cpp:34, :39 and :63-71) and smapvis::flushoccq, and R4 never enters
+	// that state machine - archive_sourse/Layers/xrRenderPC_R4 calls no smapvis::begin /
+	// ::end anywhere (the per-light L->svis.begin() / ::end() of r2_R_lights.cpp:142 /
+	// :178 are a different object, light::svis, and drive the SMAP, not this). The
+	// machine starts at state_counting (smapvis.cpp:17) and only end() advances it to
+	// state_working (:52-58), so without begin()/end() invisible[] stays empty in R4 too
+	// and no static caster is ever culled. light.cpp:210 (invalidate) and light.cpp:58
+	// (resetoccq) are the only two entry points R4 uses, and neither submits a query.
 	void				r_dsgraph_insert_static(dxRender_Visual* p) { (void)p; }	// smapvis.cpp:67
 	void				r_dsgraph_render_graph(u32 prio, bool clr = true) { (void)prio; (void)clr; } // smapvis.cpp:68
 	void				LoadLights(IReader* fs);		// r4_loader.cpp:325-330

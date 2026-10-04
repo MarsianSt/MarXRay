@@ -752,4 +752,26 @@ namespace bgfxHDR
     // The Anomaly bloom (rt_ssfx_bloom1) when SsfxBloomPass ran this frame, else an
     // invalid handle - no pass in the port reads it yet.
     bgfx_texture_handle_t GetSsfxBloomTexture();
+
+    // ---- Hardware occlusion query ----
+    // The GPU-side half of CRender::occq_begin / occq_end (bgfxRenderCompat.cpp), which
+    // is the R_occlusion of archive_sourse/Layers/xrRender/r__occlusion.cpp behind the
+    // CRender entry points r4.h:253-256 forward to it.
+    //
+    // The reference's occq fill is CBlender_light_occq (blender_light_occq.cpp:16,
+    // r_Pass("dumb", "dumb", ...)) rasterizing s_volume against the scene depth and the
+    // 0x01 coverage stencil phase_occq sets (r4_rendertarget_phase_occq.cpp:11). What
+    // this port hands out is that pair of stages plus a unit cube the caller scales to
+    // the volume - the port has no per-light mesh, its accumulators are per pixel
+    // (accum_base_ps.sc).
+    //
+    // Returns false - and the caller must then report "visible" - when the scene target
+    // has no stencil plane (HasHdrStencil(), i.e. the depth format is not D24S8/D32FS8:
+    // the ">= 1" test would reject every fragment and cull every light), or when the
+    // program or the buffers could not be built.
+    bool bgfxOccqResourcesGet(bgfx_program_handle_t& _prog, bgfx_vertex_buffer_handle_t& _vb,
+        bgfx_index_buffer_handle_t& _ib, bgfx_vertex_layout_handle_t& _layout);
+    // Vertices / indices of that cube, so the caller can bind it without repeating the numbers.
+    const float* bgfxOccqCubeVertices(u32& _numVertices);
+    const u16* bgfxOccqCubeIndices(u32& _numIndices);
 }

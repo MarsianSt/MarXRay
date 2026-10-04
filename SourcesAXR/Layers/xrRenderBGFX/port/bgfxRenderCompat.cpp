@@ -229,16 +229,277 @@ void light_Package::vis_update()
     }
 }
 
+// ============================================================================
+// Hardware occlusion queries
+//
+// CRender::occq_begin / occq_end / occq_get / occq_free are r4.h:253-256, which forward
+// to R_occlusion (archive_sourse/Layers/xrRender/r__occlusion.cpp). On top of that shape
+// sits bgfx's hardware query: bgfx_create_occlusion_query (bgfx.idl.inl:658),
+// bgfx_submit_occlusion_query (:1280) and bgfx_get_result (:665), which on D3D11 are
+// OcclusionQueryD3D11::begin / ::end / ::resolve (renderer_d3d11.cpp:6181-6224).
+//
+// ONE DIFFERENCE FROM THE REFERENCE, and it is forced by bgfx: R_occlusion::occq_get
+// SPINS until GetData answers (r__occlusion.cpp:122-132, up to 500 ms), so the caller
+// gets this frame's verdict. bgfx cannot block - getResult only reads what the render
+// thread has already retired (bgfx_p.h:7063-7079) and answers NoResult until then - so a
+// query submitted now is answered a frame or two later. The pool below therefore keeps
+// each handle across tests and reports the answer of the PREVIOUS submit, which is what
+// light_vis.cpp:88-89 (10..20 frames to the next test of a visible light) is built to
+// absorb. Nothing else changes shape: occq_begin still hands back an ID, occq_get still
+// returns a fragment count whose zero end means "culled".
+// ============================================================================
+namespace
+{
+	// R_occlusion::used / pool / fids (r__occlusion.cpp:3-5). The ID handed to the caller
+	// is the slot index - light::vis.query_id (light.h:73) keeps it across frames, so a
+	// slot IS a light, and occq_begin honours the ID it is given when that slot is live.
+	// 64 is well under bgfx's caps.limits.maxOcclusionQueries and over the number of
+	// shadowed point/spot lights a frame can plausibly test.
+	const u32	kOccqSlots = 64;
+	// The reference's worst case for a fully visible volume (r__occlusion.cpp:113 sets
+	// exactly this on a timeout) and this port's "no answer yet" value: both readers -
+	// smapvis::flushoccq (light_smapvis.cpp:85) and light::vis_update (light_vis.cpp:100)
+	// - read "big" as visible and only the zero end as culled.
+	const u64	kOccqVisible = 0xFFFFFFFFull;
+	// How long a submit may go unanswered before its handle is dropped and the light is
+	// declared visible again. A visible light is 10..20 frames from its next test, so four
+	// frames of slack costs nothing and bounds the damage if a backend loses a query.
+	const u32	kOccqResolveTimeout = 4;
+
+	struct SOccqSlot
+	{
+		bgfx_occlusion_query_handle_t	query;
+		u32							submitFrame;
+		u64							fragments;		// what occq_get reports
+		bool						submitted;		// a submit is outstanding on `query`
+	};
+
+	SOccqSlot	s_occqSlots[kOccqSlots];
+	u32			s_occqFree[kOccqSlots];
+	u32			s_occqFreeTop = 0;
+	bool		s_occqInit = false;
+	bool		s_occqUsable = false;
+	u32			s_occqOpen = 0xFFFFFFFFu;		// the slot occq_begin last handed out
+	bool		s_occqDrawArmed = false;		// ...and whether it still wants its volume drawn
+
+	void occq_init()
+	{
+		for (u32 i = 0; i < kOccqSlots; ++i)
+		{
+			s_occqSlots[i].query = BGFX_INVALID_HANDLE;
+			s_occqSlots[i].submitFrame = 0;
+			s_occqSlots[i].fragments = kOccqVisible;
+			s_occqSlots[i].submitted = false;
+			s_occqFree[i] = kOccqSlots - 1 - i;
+		}
+		s_occqFreeTop = kOccqSlots;
+		s_occqInit = true;
+		s_occqUsable = false;
+		s_occqOpen = 0xFFFFFFFFu;
+		s_occqDrawArmed = false;
+
+		// BGFX_CAPS_OCCLUSION_QUERY (defines.h:450). Without it bgfx::getResult asserts
+		// (bgfx.cpp:6637), so the whole chain stays off - which is also how the reference
+		// behaves with no query support: R_occlusion::occq_begin hands back
+		// iInvalidHandle and occq_get then answers 0xffffffff (r__occlusion.cpp:110-111).
+		const bgfx_caps_t* caps = bgfx_get_caps();
+		if (!caps)
+			return;
+		s_occqUsable = (0 != (caps->supported & BGFX_CAPS_OCCLUSION_QUERY)) &&
+			(0 != caps->limits.maxOcclusionQueries);
+	}
+
+	// Reads the answer of the outstanding submit, if the backend has one. Invisible is
+	// bgfx's word for a zero count (bgfx_p.h:7069 case 0), Visible is the only case that
+	// also fills _result - the raw sample count, which is what both readers want.
+	void occq_peek(u32 _id)
+	{
+		SOccqSlot& slot = s_occqSlots[_id];
+		if (!slot.submitted)
+			return;
+
+		int32_t samples = 0;
+		const bgfx_occlusion_query_result_t res = bgfx_get_result(slot.query, &samples);
+		if (BGFX_OCCLUSION_QUERY_RESULT_NORESULT == res)
+		{
+			// Still in flight. light_vis.cpp:88-89 gives a visible light 10..20 frames
+			// before it asks again, so this is the normal state, not an error; the
+			// timeout is only the escape hatch.
+			if (Device.dwFrame - slot.submitFrame <= kOccqResolveTimeout)
+				return;
+			bgfx_destroy_occlusion_query(slot.query);
+			slot.query = bgfx_create_occlusion_query();
+			slot.submitted = false;
+			slot.fragments = kOccqVisible;
+			return;
+		}
+
+		slot.submitted = false;
+		slot.fragments = (BGFX_OCCLUSION_QUERY_RESULT_VISIBLE == res)
+			? (u64)(samples > 0 ? samples : 1)
+			: 0ull;
+	}
+}
+
+// R_occlusion::occq_begin (r__occlusion.cpp:52-97), with the D3D9 query object replaced
+// by a bgfx handle. Returns the query order, which only the D3D9 backend had; bgfx
+// resolves on its own schedule, so it is always 0 - light::vis.query_order (light.h:73)
+// has no other reader (light_vis.cpp:75 only stores it).
+u32 CRender::occq_begin(u32& ID)
+{
+	ID = 0xFFFFFFFFu;
+	s_occqOpen = 0xFFFFFFFFu;
+	s_occqDrawArmed = false;
+
+	if (!s_occqInit)
+		occq_init();
+	if (!s_occqUsable)
+		return 0;
+
+	bgfx_program_handle_t prog = BGFX_INVALID_HANDLE;
+	bgfx_vertex_buffer_handle_t vb = BGFX_INVALID_HANDLE;
+	bgfx_index_buffer_handle_t ib = BGFX_INVALID_HANDLE;
+	bgfx_vertex_layout_handle_t layout = BGFX_INVALID_HANDLE;
+	if (!bgfxHDR::bgfxOccqResourcesGet(prog, vb, ib, layout))
+		return 0;
+
+	u32 id = ID;
+	if (id >= kOccqSlots || !bgfxIsValid(s_occqSlots[id].query))
+	{
+		// A fresh test (or one whose slot was released). Out of slots is the reference's
+		// CreateQuery failure (r__occlusion.cpp:75-82): no ID, and the reader that follows
+		// gets the "visible" answer.
+		if (0 == s_occqFreeTop)
+			return 0;
+		id = s_occqFree[--s_occqFreeTop];
+		s_occqSlots[id].query = bgfx_create_occlusion_query();
+		s_occqSlots[id].fragments = kOccqVisible;
+		s_occqSlots[id].submitted = false;
+		if (!bgfxIsValid(s_occqSlots[id].query))
+		{
+			s_occqFree[s_occqFreeTop++] = id;
+			return 0;
+		}
+	}
+	else
+	{
+		// The slot is live: collect the answer the previous submit produced, if any.
+		occq_peek(id);
+	}
+
+	ID = id;
+	s_occqOpen = id;
+	// A second Begin on a query whose GetData has not come back yet is undefined for
+	// D3D11, so the volume is drawn only when nothing is outstanding. Otherwise the
+	// pending query keeps the one submit it already has and the caller reads the
+	// previous answer - occq_peek has just refreshed it.
+	s_occqDrawArmed = !s_occqSlots[id].submitted;
+	return 0;
+}
+
+// R_occlusion::occq_end (r__occlusion.cpp:99-106). There is no EndQuery to call: bgfx
+// opens and closes the D3D query inside the submit (renderer_d3d11.cpp:7343 and :7460),
+// which CLightTarget::draw_volume makes between this call and the next occq_begin.
+void CRender::occq_end(u32& ID)
+{
+	(void)ID;
+	s_occqOpen = 0xFFFFFFFFu;
+	s_occqDrawArmed = false;
+}
+
+// R_occlusion::occq_get (r__occlusion.cpp:108-147) minus the spin and minus the release:
+// the handle has to outlive the answer (see the block comment above), so occq_free is
+// left to light.cpp:63 and to the pool.
+u64 CRender::occq_get(u32& ID)
+{
+	if (!s_occqUsable || ID >= kOccqSlots || !bgfxIsValid(s_occqSlots[ID].query))
+		return kOccqVisible;
+	occq_peek(ID);
+	if (0 == s_occqSlots[ID].fragments)
+		++RImplementation.stats.o_culled;
+	else
+		++RImplementation.stats.o_queries;
+	return s_occqSlots[ID].fragments;
+}
+
+// R_occlusion::occq_free (r__occlusion.cpp:149-156): destroy the handle and return the
+// slot to the free list. light.cpp:62-63 does this for a light that goes away with a
+// test still pending, and CRender's own teardown is not reached in the port.
+void CRender::occq_free(u32 ID)
+{
+	if (ID >= kOccqSlots)
+		return;
+	SOccqSlot& slot = s_occqSlots[ID];
+	if (!bgfxIsValid(slot.query))
+		return;
+	bgfx_destroy_occlusion_query(slot.query);
+	slot.query = BGFX_INVALID_HANDLE;
+	slot.submitted = false;
+	slot.fragments = kOccqVisible;
+	if (s_occqFreeTop < kOccqSlots)
+		s_occqFree[s_occqFreeTop++] = ID;
+}
+
 // CRenderTarget::draw_volume (r4_rendertarget.cpp), the volume draw light::vis_prepare
-// issues between occq_begin and occq_end (light_vis.cpp:67). The reference counts the
-// fragments that draw survives against the 0x01 scene stencil in the HW occlusion
-// query. This port has no stencil mask pass and no per-light geometry - accum_base_ps.sc
-// evaluates the volumes per pixel instead - so there is nothing to draw here, and the
-// query primitive stays the "always visible" stub CRender::occq_get returns
-// (bgfxRenderCompat.h). The call site is kept so the shape of the reference survives.
+// issues between occq_begin and occq_end (light_vis.cpp:83). The reference rasterizes
+// s_volume - the light's own falloff mesh - and lets the HW occlusion query count the
+// fragments that survive the 0x01 stencil and the scene depth
+// (r4_rendertarget.cpp:242 "dumb test", blender_light_occq.cpp:16-22). This port has no
+// per-light mesh - accum_base_ps.sc evaluates the volumes per pixel - so the query runs
+// over the light's spatial sphere, which is the same volume's bounding sphere. That can
+// only ever be the looser test: the box circumscribes the cone, so it can lose a fragment
+// the reference counted but it cannot cull a light the reference would have kept.
 void CLightTarget::draw_volume(light* L)
 {
-	(void)L;
+	if (!L || 0xFFFFFFFFu == s_occqOpen || !s_occqDrawArmed)
+		return;
+
+	bgfx_program_handle_t prog = BGFX_INVALID_HANDLE;
+	bgfx_vertex_buffer_handle_t vb = BGFX_INVALID_HANDLE;
+	bgfx_index_buffer_handle_t ib = BGFX_INVALID_HANDLE;
+	bgfx_vertex_layout_handle_t layout = BGFX_INVALID_HANDLE;
+	if (!bgfxHDR::bgfxOccqResourcesGet(prog, vb, ib, layout))
+		return;
+
+	// R4's s_volume spans the attenuation range (light.cpp builds it from L->range) and
+	// the sphere is what ISpatial registers the light with. Taking the larger of the two,
+	// with the same 1.01 slack light_vis.cpp:61 gives its own safe-area test, keeps the
+	// box a superset of the reference's volume in every case.
+	const float sphereR = L->spatial.sphere.R;
+	float radius = L->range;
+	if (_valid(sphereR) && sphereR > radius)
+		radius = sphereR;
+	radius *= 1.01f;
+	if (!_valid(radius) || radius <= 0.f)
+		return;
+
+	Fmatrix xform;
+	// scale() sets the matrix up from scratch (_matrix.h:257-261) and translate_over()
+	// only writes the translation column (:242-246), so this order is translate * scale.
+	xform.scale(radius, radius, radius);
+	xform.translate_over(L->position);
+
+	u32 numVerts = 0, numIndices = 0;
+	bgfxHDR::bgfxOccqCubeVertices(numVerts);
+	bgfxHDR::bgfxOccqCubeIndices(numIndices);
+
+	// r4_rendertarget_phase_occq.cpp:10-12 and blender_light_occq.cpp:22-23: colour
+	// writes off, culling off, depth test on with no depth write. The stencil is already
+	// the ">= 1" mask light_vis.cpp:82 set (D3DCMP_LESSEQUAL, 0x01) - it is deliberately
+	// NOT restated here, so the query reads exactly the state vis_prepare set up.
+	bgfx_set_transform(xform.m, 1);
+	bgfx_set_state(BGFX_STATE_DEPTH_TEST_LEQUAL, 0);
+	bgfx_set_vertex_buffer_with_layout(0, vb, 0, numVerts, layout);
+	bgfx_set_index_buffer(ib, 0, numIndices);
+
+	// The submit IS the query: renderer_d3d11.cpp:7343-7345 wraps this draw in
+	// OcclusionQueryD3D11::begin and :7460 in ::end.
+	bgfx_submit_occlusion_query(bgfxHDR::kSceneView, prog,
+		s_occqSlots[s_occqOpen].query, 0, BGFX_SUBMIT_INTERNAL_OCCLUSION_VISIBLE);
+
+	s_occqSlots[s_occqOpen].submitted = true;
+	s_occqSlots[s_occqOpen].submitFrame = Device.dwFrame;
+	s_occqDrawArmed = false;
 }
 
 // Submits one particle visual. CParticleEffect::Render feeds its live PAPI
