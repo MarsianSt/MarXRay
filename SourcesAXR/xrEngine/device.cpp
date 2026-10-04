@@ -30,6 +30,7 @@
 #include "../build_config_defines.h"
 
 #include "backends\imgui_impl_win32.h"
+#include "backends\imgui_impl_dx11.h"
 #include <imgui.h>
 //#include <addons/ImGuizmo/ImGuizmo.h>
 
@@ -244,6 +245,10 @@ void ImGui_NewFrame()
 
 	// Start the frame
 	ImGui_ImplWin32_NewFrame();
+
+	// The renderer backend must be updated before ImGui::NewFrame() - on the
+	// first frame it is what builds the font atlas the new frame reads.
+	ImGui_ImplDX11_NewFrame();
 
 	g_pGamePersistent->EditorOnFrame();
 

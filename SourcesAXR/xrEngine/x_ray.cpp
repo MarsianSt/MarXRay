@@ -57,14 +57,6 @@ XRAPI_API extern EGamePath GCurrentGame;
 BOOL	g_bIntroFinished			= FALSE;
 extern	void	Intro				( void* fn );
 
-// Define and export global pointers that were previously in xrRender.dll
-__declspec(dllexport) CGameMtlLibrary* PGMLib = nullptr;
-__declspec(dllexport) IDebugRender* DRender = nullptr;
-
-extern "C" __declspec(dllexport) void* BGFX_GetGMLib()
-{
-	return PGMLib;
-}
 extern	void	Intro_DSHOW			( void* fn );
 extern	int PASCAL IntroDSHOW_wnd	(HINSTANCE hInstC, HINSTANCE hInstP, LPSTR lpCmdLine, int nCmdShow);
 //int		max_load_stage = 0;

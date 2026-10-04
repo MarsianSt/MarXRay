@@ -9,7 +9,7 @@ public:
     virtual void Copy(IUISequenceVideoItem &_in) = 0;
 
     // Open a video file (OGM/Theora). Called once after creation.
-    virtual bool Open(const char* _videoPath) = 0;
+    virtual bool Open(const char* _videoPath) { return false; }
 
     virtual bool HasTexture() = 0;
     virtual void CaptureTexture() = 0;

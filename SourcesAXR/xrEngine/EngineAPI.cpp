@@ -9,7 +9,7 @@
 
 extern xr_vector<xr_token> vid_quality_token;
 
-constexpr const char* bgfx_name = "xrRenderBGFX";
+constexpr const char* r4_name = "xrRender_R4";
 
 //////////////////////////////////////////////////////////////////////
 // Construction/Destruction
@@ -45,19 +45,21 @@ ENGINE_API bool is_enough_address_space_available	()
 
 void CEngineAPI::InitializeRenderer()
 {
-	LogInfo("%s", "Loading DLL:", bgfx_name);
-	hRender = LoadLibrary(bgfx_name);
+	// This tree ships the original R4 renderer only, so it is loaded
+	// unconditionally - psDeviceFlags depends on the `renderer` console value
+	// which is still R1/R2-era.
+	LogInfo("Loading DLL: %s", r4_name);
+	hRender = LoadLibrary(r4_name);
 	if (0 == hRender)
-		LogInfo("! ...Failed - incompatible hardware.");
+		LogInfo("! ...Failed - incompatible hardware/pre-Vista OS.");
 	else
-		g_current_renderer = renderer_value;
+		g_current_renderer = 4;
 }
 
 void CEngineAPI::Initialize(void)
 {
 	//////////////////////////////////////////////////////////////////////////
 	// render
-	renderer_value = 6; // force bgfx
 	InitializeRenderer();
 
 	if (0 == hRender)
@@ -70,7 +72,7 @@ void CEngineAPI::Initialize(void)
 	// game	
 	{
 		LPCSTR			g_name = "xrGame.dll";
-		LogInfo("%s", "Loading DLL:",g_name);
+		LogInfo("Loading DLL: %s", g_name);
 		hGame			= LoadLibrary	(g_name);
 		if (0==hGame)	R_CHK			(GetLastError());
 		R_ASSERT2		(hGame,"Game DLL raised exception during loading or there is no game DLL at all");
@@ -83,7 +85,7 @@ void CEngineAPI::Initialize(void)
 	tune_enabled		= FALSE;
 	if (strstr(Core.Params,"-tune"))	{
 		LPCSTR			g_name	= "vTuneAPI.dll";
-		LogInfo("%s", "Loading DLL:",g_name);
+		LogInfo("Loading DLL: %s", g_name);
 		hTuner			= LoadLibrary	(g_name);
 		if (0==hTuner)	R_CHK			(GetLastError());
 		R_ASSERT2		(hTuner,"Intel vTune is not installed");
@@ -103,14 +105,8 @@ void CEngineAPI::Destroy	(void)
 	XRC.r_clear_compact		();
 }
 
-void CEngineAPI::SwitchRenderer()
-{
-	// bgfx-only build, no switching
-	LogInfo("Renderer switching not supported in bgfx-only build");
-}
-
 extern "C" {
-	typedef bool _declspec(dllexport) SupportsVulkanRendering();
+	typedef bool _declspec(dllexport) SupportsDX11Rendering();
 };
 
 void CEngineAPI::CreateRendererList()
@@ -122,22 +118,24 @@ void CEngineAPI::CreateRendererList()
 
 	xr_vector<xr_token> modes;
 
-	// try to initialize BGFX
-	LogInfo("%s", "Loading DLL:", bgfx_name);
+	// try to initialize R4
+	LogInfo("Loading DLL: %s", r4_name);
+	//	Hide "d3d10 not found" message box for XP
 	SetErrorMode(SEM_FAILCRITICALERRORS);
-	hRender = LoadLibrary(bgfx_name);
+	hRender = LoadLibrary(r4_name);
+	//	Restore error handling
 	SetErrorMode(0);
 	if (hRender)
 	{
-		SupportsVulkanRendering *test_vk_rendering = (SupportsVulkanRendering*)GetProcAddress(hRender, "SupportsVulkanRendering");
-		if (test_vk_rendering && test_vk_rendering())
-			modes.emplace_back(xr_token("renderer_bgfx", 6));
+		SupportsDX11Rendering *test_dx11_rendering = (SupportsDX11Rendering*)GetProcAddress(hRender, "SupportsDX11Rendering");
+		if (test_dx11_rendering && test_dx11_rendering())
+			modes.emplace_back(xr_token("renderer_r4", 5));
 		FreeLibrary(hRender);
 	}
 
-	hRender = nullptr;
-
 	modes.emplace_back(xr_token(nullptr, -1));
+
+	hRender = nullptr;
 
 	LogInfo(R"(Available render modes[%d]:)", modes.size());
 	for (auto& mode : modes)

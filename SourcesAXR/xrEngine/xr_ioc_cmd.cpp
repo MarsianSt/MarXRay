@@ -380,7 +380,6 @@ class CCC_VID_Reset : public IConsole_Command
 public:
 	CCC_VID_Reset(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = TRUE; };
 	virtual void Execute(LPCSTR args) {
-		Engine.External.SwitchRenderer();
 		if (Device.b_is_Ready) {
 			Device.Reset	();
 		}
@@ -558,8 +557,7 @@ public:
 		//	4 - r3
 		psDeviceFlags.set		(rsR1, renderer_value == 0);
 		psDeviceFlags.set		(rsR2, ((renderer_value>0) && renderer_value<4) );
-		psDeviceFlags.set		(rsR4, (renderer_value==4 || renderer_value==5 || renderer_value==6) );
-		psDeviceFlags.set		(rsBGFX, (renderer_value==6) );
+		psDeviceFlags.set		(rsR4, (renderer_value>=4) );
 
 		r2_sun_static	= (renderer_value<2);
 

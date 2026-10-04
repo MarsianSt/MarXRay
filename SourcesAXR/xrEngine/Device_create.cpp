@@ -7,6 +7,7 @@
 #include "../xrcdb/xrxrc.h"
 
 #include <imgui.h>
+#include "backends\imgui_impl_win32.h"
 
 extern XRCDB_API BOOL *cdb_bDebug;
 extern ENGINE_API float psSVPImageSizeK;
@@ -47,6 +48,22 @@ void CRenderDevice::_SetupStates()
 void CRenderDevice::_Create	(LPCSTR shName)
 {
 	Memory.mem_compact			();
+
+	// The context must exist before the renderer binds its device-specific ImGui
+	// backend (ImGui_ImplDX11_Init from its OnDeviceCreate).
+	ImGuiContext* imgui_ctx = ImGui::GetCurrentContext();
+
+	if (!imgui_ctx)
+	{
+		ImGui::CreateContext();
+		ImGui_ImplWin32_Init(m_hWnd);
+	}
+	else if (ImGui::GetIO().Fonts->Fonts.empty())
+	{
+		// A context that came up without a font makes ImGui::NewFrame crash on
+		// Fonts[0]; this ImGui version no longer pushes the default font.
+		ImGui::GetIO().Fonts->AddFontDefault();
+	}
 
 	// after creation
 	b_is_Ready					= TRUE;
