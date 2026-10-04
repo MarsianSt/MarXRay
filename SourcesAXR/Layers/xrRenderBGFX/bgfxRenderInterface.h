@@ -396,10 +396,9 @@ public:
         // r4_rendertarget_phase_ssao.cpp:163-300, reached from
         // r4_rendertarget_phase_combine.cpp:131-135 under `o.ssfx_il &&
         // ps_ssfx_il.y > 0`). The IL plus four blurs, out of the position G-buffer
-        // and the accumulator the resolve just filled. Its result is produced but not
-        // consumed yet - the reference binds it to the combine as ssfx_il and none
-        // of the port's combine shaders sample that name, and shaders/ is read-only
-        // here; GetSsfxIlTexture() is the handle a future combine asks for.
+        // and the accumulator the resolve just filled. Its result is consumed one line
+        // up: AmbientPass binds it to hmodel_ps.sc as ssfx_il, the tap
+        // combine_1.ps:171 makes between the two cube stages and s_occ.
         bgfxHDR::SsfxIlPass();
         // combine_1 (r4_rendertarget_phase_combine.cpp:299-316, blender_combine.cpp:14-61):
         // the fog, the sky blend and tonemap() over the lit image. Writes BOTH halves of

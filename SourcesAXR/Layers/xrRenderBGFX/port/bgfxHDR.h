@@ -788,10 +788,12 @@ namespace bgfxHDR
     // `FS.exist(r3\ssfx_il.ps)` test (r4.cpp:414), which the port answers with
     // the file it ships (ssfx_il_ps.sc), so the gate reduces to ps_ssfx_il.y > 0.
     // Returns false (drawing nothing) when gated off or when a target or program
-    // is unavailable. The output is produced but NOT consumed yet: the reference
-    // binds it to the combine as ssfx_il (blender_combine.cpp:45), and none of
-    // the port's combine shaders sample that name - shaders/ is read-only here -
-    // so GetSsfxIlTexture() is the handle a future combine can ask for.
+    // is unavailable. The output is consumed: the reference binds it to the combine
+    // as ssfx_il (blender_combine.cpp:45), and hmodel_ps.sc is where the port's
+    // combine reads it - combine_1.ps:171, on the sampler stage between the two
+    // cube stages and s_occ. AmbientPass() asks for it under the same gate and
+    // falls back to the 1x1 black the reference's own pre-gate clear leaves in
+    // rt_ssfx_temp2 (r4_rendertarget_phase_combine.cpp:122-123).
     bool SsfxIlPass();
     // rt_ssfx_prevPos = rt_Position (r4_rendertarget_phase_combine.cpp:368-369),
     // the frame of reference the ssfx_il temporal blend disoccludes against

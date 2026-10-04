@@ -297,6 +297,18 @@ namespace
     bgfx_uniform_handle_t s_litPositionSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_litGbufSampler = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_litOccSampler = BGFX_INVALID_HANDLE;
+    // ssfx_il, the screen-space indirect light combine_1.ps:171 samples on sampler
+    // stage 5, and its ssfx_il_setup vector (combine_1.ps:59). Bound only by
+    // AmbientPass(), because hmodel_ps.sc is the only one of the three lighting
+    // programs that carries the term.
+    bgfx_uniform_handle_t s_ssfxIlSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_ssfxIlSetup = BGFX_INVALID_HANDLE;
+    // The 1x1 black the IL tap falls back to while the phase is gated off, i.e.
+    // the {0,0,0,1} clear r4_rendertarget_phase_combine.cpp:122-123 does on
+    // rt_ssfx_temp2 ahead of the `ps_ssfx_il.y > 0` test at :131. Zero is the
+    // neutral of the whole arm: combine_1.ps:174/179 turn a zero sample into
+    // lerp(1, 0, 0) == 1, so hdiffuse comes out unchanged.
+    bgfx_texture_handle_t s_ssfxIlFallback = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_hemiColor = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_ambientColor = BGFX_INVALID_HANDLE;
     // Anomaly ambient cube, the env_s0 / env_s1 pair of hmodel.h:14-15. Sampler
@@ -1651,6 +1663,10 @@ s_hdrSampler = BGFX_INVALID_HANDLE;
             bgfx_destroy_uniform(s_litGbufSampler);
         if (bgfxIsValid(s_litOccSampler))
             bgfx_destroy_uniform(s_litOccSampler);
+        if (bgfxIsValid(s_ssfxIlSampler))
+            bgfx_destroy_uniform(s_ssfxIlSampler);
+        if (bgfxIsValid(s_ssfxIlSetup))
+            bgfx_destroy_uniform(s_ssfxIlSetup);
         if (bgfxIsValid(s_hemiColor))
             bgfx_destroy_uniform(s_hemiColor);
         if (bgfxIsValid(s_ambientColor))
@@ -1695,7 +1711,9 @@ s_accumSunMinmaxProgram = BGFX_INVALID_HANDLE;
         s_litSampler = BGFX_INVALID_HANDLE;
         s_litPositionSampler = BGFX_INVALID_HANDLE;
         s_litGbufSampler = BGFX_INVALID_HANDLE;
-        s_litOccSampler = BGFX_INVALID_HANDLE;
+s_litOccSampler = BGFX_INVALID_HANDLE;
+        s_ssfxIlSampler = BGFX_INVALID_HANDLE;
+        s_ssfxIlSetup = BGFX_INVALID_HANDLE;
         s_hemiColor = BGFX_INVALID_HANDLE;
         s_ambientColor = BGFX_INVALID_HANDLE;
         s_envCube0 = BGFX_INVALID_HANDLE;
@@ -2953,6 +2971,11 @@ s_spotSmapSampler = BGFX_INVALID_HANDLE;
         // s_occ, the half-resolution occlusion buffer phase_ssao writes
         // (blender_combine.cpp:42 binds the same name in the combine pass).
         s_litOccSampler = bgfx_create_uniform("s_occ", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        // ssfx_il, the indirect light combine_1.ps:171 samples on stage 5 (blender_
+        // combine.cpp:45 binds the same name to r2_RT_ssfx_temp2), and the setup
+        // vector of combine_1.ps:59 - the reference's ps_ssfx_il itself.
+        s_ssfxIlSampler = bgfx_create_uniform("ssfx_il", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_ssfxIlSetup = bgfx_create_uniform("u_ssfx_il_setup", BGFX_UNIFORM_TYPE_VEC4, 1);
         // s_accumulator, the reference's own name for the rt_Accumulator tap
         // (common_samplers.h:55-65, blender_combine.cpp:34), and s_ambient, the
         // hdiffuse hmodel_ps.sc produced. These two are the only samplers of the
@@ -2979,6 +3002,7 @@ s_spotSmapSampler = BGFX_INVALID_HANDLE;
         s_indirect = bgfx_create_uniform("u_indirect", BGFX_UNIFORM_TYPE_VEC4, 3 * kMaxIndirectLights);
         if (!bgfxIsValid(s_litSampler) || !bgfxIsValid(s_litPositionSampler) ||
             !bgfxIsValid(s_litGbufSampler) || !bgfxIsValid(s_litOccSampler) ||
+            !bgfxIsValid(s_ssfxIlSampler) || !bgfxIsValid(s_ssfxIlSetup) ||
             !bgfxIsValid(s_accumSampler) || !bgfxIsValid(s_ambientSampler) ||
             !bgfxIsValid(s_hemiColor) ||
             !bgfxIsValid(s_ambientColor) || !bgfxIsValid(s_envCube0) ||
@@ -5119,6 +5143,35 @@ namespace bgfxHDR
         return s_ssaoFallback;
     }
 
+    // The 1x1 black the ambient's ssfx_il tap reads while the indirect-light phase
+    // is gated off. The reference clears rt_ssfx_temp2 to {0,0,0,1} every frame at
+    // r4_rendertarget_phase_combine.cpp:122-123, BEFORE the `o.ssfx_il &&
+    // ps_ssfx_il.y > 0` test at :131, so the gated-off combine still samples a
+    // defined black - and black is the neutral of the arm: combine_1.ps:174
+    // leaves it 0 and :179 evaluates lerp(1, 0, 0) == 1, so hdiffuse is untouched.
+    // Unlike GetSsaoTexture() this is not a fallback for a failed pass but the
+    // value the gate itself produces, which is why the gate lives at the call
+    // site rather than here.
+    bgfx_texture_handle_t GetSsfxIlNeutralTexture()
+    {
+        if (!bgfxIsValid(s_ssfxIlFallback))
+        {
+            const uint64_t flags = BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP |
+                BGFX_TEXTURE_MIN_POINT | BGFX_TEXTURE_MAG_POINT | BGFX_TEXTURE_MIP_POINT;
+            const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            const uint32_t bytes = (uint32_t)sizeof(black);
+            const bgfx_memory_t* mem = bgfx_copy(black, bytes);
+            s_ssfxIlFallback = bgfx_create_texture_2d(1, 1, false, 1,
+                BGFX_TEXTURE_FORMAT_R16F, flags, mem, 0);
+            if (!bgfxIsValid(s_ssfxIlFallback))
+            {
+                s_ssfxIlFallback = BGFX_INVALID_HANDLE;
+                return BGFX_INVALID_HANDLE;
+            }
+        }
+        return s_ssfxIlFallback;
+    }
+
     // The fullscreen triangle all four lighting programs draw. The VS
     // (combine_1_vs.sc) emits clip space directly and ignores the matrices; the
     // camera transform only reaches the shaders through the predefined u_invView,
@@ -5655,6 +5708,28 @@ namespace bgfxHDR
                         occ.idx, s_ssao.idx, s_ssaoFallback.idx, (int)s_ssaoOk);
             }
         }
+        // combine_1.ps:168-181 - the SSFX indirect light, which scales the hdiffuse
+        // hmodel produced before the occ multiply at :183. blender_combine.cpp:45
+        // binds the name to r2_RT_ssfx_temp2 unconditionally, so the reference
+        // always has a defined texture here; the port's gate is the same one the
+        // producer runs under (r4_rendertarget_phase_combine.cpp:131-135), and the
+        // other half falls back to the 1x1 black that clear produces.
+        //
+        // The setup vector is ps_ssfx_il itself (Blender_Recorder_StandartBinding.
+        // cpp:1012 r_Constant("ssfx_il_setup", &ssfx_il)), which is what
+        // SsfxIlPass feeds the phase as ao_setup - same four floats, so the scale
+        // divisor the producer divided its own target by and the divisor the
+        // consumer divides its tc by are the same number.
+        const float ilSetup[4] = { ps_ssfx_il.x, ps_ssfx_il.y, ps_ssfx_il.z, ps_ssfx_il.w };
+        bgfx_set_uniform(s_ssfxIlSetup, ilSetup, 1);
+        // BGFX_INVALID_HANDLE is a braced initializer, so the gate cannot be a
+        // conditional expression - it is the two-step the reference's own clear
+        // is: run the phase or leave the black it would have cleared to.
+        bgfx_texture_handle_t ilBind = GetSsfxIlTexture();
+        if (!(ps_ssfx_il.y > 0.0f) || !bgfxIsValid(ilBind))
+            ilBind = GetSsfxIlNeutralTexture();
+        if (bgfxIsValid(ilBind))
+            bgfx_set_texture(5, s_ssfxIlSampler, ilBind, 0);
         bgfx_submit(kAmbientView, s_ambientProgram, 0, BGFX_DISCARD_ALL);
         return true;
     }
@@ -8922,6 +8997,9 @@ namespace bgfxHDR
         s_ilHeight = 0;
         s_ilIndex = 0;
         s_ilHasSavedViewProj = false;
+        if (bgfxIsValid(s_ssfxIlFallback))
+            bgfx_destroy_texture(s_ssfxIlFallback);
+        s_ssfxIlFallback = BGFX_INVALID_HANDLE;
     }
 
     void DestroySsfxIlPrograms()

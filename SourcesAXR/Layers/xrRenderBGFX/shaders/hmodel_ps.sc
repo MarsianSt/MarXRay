@@ -19,6 +19,8 @@ $input v_texcoord0
 //   hmodel.h:101-106 the specular arm of the same cube pair
 //   hmodel.h:143-147 hdiffuse, assembled in the reference's own order
 //   combine_1.ps:183 `hdiffuse *= occ`
+//   combine_1.ps:168-181 the SSFX indirect light, which scales that hdiffuse
+//                   between the two lines above
 //
 // The ambient half of the stage-2 lighting: hdiffuse, written into its own target and
 // summed with rt_Accumulator by combine_1_nomsaa_ps.sc. The reference builds it
@@ -51,6 +53,18 @@ SAMPLERCUBE(s_env1, 4);
 // the pass could not run the value is 1, i.e. the constant the reference kernel
 // converges to for an unoccluded surface.
 SAMPLER2D(s_occ, 6);
+// ssfx_il: the blurred screen-space indirect light, r2_RT_ssfx_temp2
+// (blender_combine.cpp:45 binds the same name in the combine pass to that
+// target). Sampler stage 5 - the one gap left in the 0-4 block above.
+// combine_1.ps:171 samples it with smp_linear (common_samplers.h:9: wrap +
+// linear), unlike s_occ's point tap at :133. The IL target is
+// w/Scale x h/Scale (r4_rendertarget_phase_ssao.cpp:174 ScaleFactor =
+// clamp(ps_ssfx_il.x, 1, 8)), which is the divisor at :171 and the reason the
+// sample is not taken 1:1. When the phase did not run the C++ binds a 1x1
+// black, i.e. the {0,0,0,1} clear of rt_ssfx_temp2 the reference does at
+// r4_rendertarget_phase_combine.cpp:122-123 ahead of the `ps_ssfx_il.y > 0`
+// gate - the value for which the whole arm below is the identity.
+SAMPLER2D(ssfx_il, 5);
 
 uniform vec4 u_hemiColor;
 uniform vec4 u_ambient;
@@ -64,6 +78,15 @@ uniform vec4 u_cubeValid;
 // 306) and reaches calc_rough through it (hmodel.h:35), so the value is the sun's
 // own u_diffuse2s, not a literal. See the long note at the calc_rough block.
 uniform vec4 u_sunSpec;
+// ssfx_il_setup - the reference's own uniform name and vector
+// (combine_1.ps:59 `uniform float4 ssfx_il_setup`), fed from the same
+// r_Constant("ssfx_il_setup", &ps_ssfx_il) (Blender_Recorder_StandartBinding.cpp:
+// 1012) that the port already hands the IL phase as its ao_setup. Components:
+// x = resolution divisor, y = intensity, z = vibrance, w = blur
+// (xrRender_console.cpp:1413-1414; the vector is read back verbatim in
+// SsfxIlPass, bgfxHDR.cpp). y is the gate the producer runs under
+// (r4_rendertarget_phase_combine.cpp:131-135).
+uniform vec4 u_ssfx_il_setup;
 
 // game_unpacked/shaders/r3/srgb.h:7-53
 float SRGBToLinearF(float x) { return pow(max(0.0, x), 2.2); }
@@ -80,6 +103,16 @@ vec3 compute_colored_ao(float ao, vec3 albedo)
     vec3 c = 2.7552 * albedo + 0.6903;
 
     return max(ao, ((ao * a + b) * ao + c) * ao);
+}
+
+// common_functions.h:17-21 vibrance, over the luma weights of
+// anomaly_shaders.h:9 (`LUMINANCE_VECTOR float3(0.2125, 0.7154, 0.0721)`) that
+// the reference's own definition dot()s against. Pulls the colour back toward
+// its luminance by (1 - val). Same transcription as ssfx_bloom_combine_ps.sc.
+vec3 vibrance(vec3 img, float val)
+{
+    float luminance = dot(img, vec3(0.2125, 0.7154, 0.0721));
+    return mix(vec3(luminance), img, val);
 }
 
 // common.h:17-18 xmaterial under USE_R2_STATIC_SUN - the lobe id of the static
@@ -499,6 +532,24 @@ void main()
     // so the BRDF half is scaled by spec*2 and the env_d*albedo half is added on top
     // unscaled - the sum of the two is the reference's hdiffuse.
     vec3 hdiffuse = ambientSpecular * (specAmbient * 2.0) + env_d * albedo;
+
+    // combine_1.ps:168-181 - the SSFX indirect-light member of the combine, in the
+    // reference's own slot: after hmodel() at :166 and before `hdiffuse *= occ` at
+    // :183, so it scales the same hdiffuse the SSAO factor then scales.
+    //     float3 IL_sample = ssfx_il.Sample(smp_linear, I.tc0 / ssfx_il_setup.x).rgb;
+    //     IL_sample *= 1.0f / (1.0 + IL_sample);
+    //     IL_sample = vibrance( IL_sample, ssfx_il_setup.z );
+    //     hdiffuse *= lerp(1.0f, IL_sample * (30.0f * ssfx_il_setup.y), IL_sample);
+    // I.tc0 is the plain screen uv, the same coordinate combine_1.ps:133 reads
+    // s_occ with - no reprojection, the 1/scale division is the only mapping.
+    vec3 IL_sample = texture2D(ssfx_il, tc / u_ssfx_il_setup.x).rgb;
+    // Lower highs ~ higher lows (combine_1.ps:173).
+    IL_sample *= 1.0f / (1.0f + IL_sample);
+    IL_sample = vibrance(IL_sample, u_ssfx_il_setup.z);
+    // The factor is the reference's own: lerp(1, IL*30*intensity, IL) - note that
+    // intensity 0 does NOT make it neutral (lerp(1, 0, IL) == 1 - IL), which is why
+    // the C++ binds the black 1x1 instead of relying on the vector.
+    hdiffuse *= mix(vec3(1.0), IL_sample * (30.0f * u_ssfx_il_setup.y), IL_sample);
 
     // combine_1.ps:183 - `hdiffuse *= occ`. It is the WHOLE hdiffuse the factor
     // multiplies, not only the env_d*albedo half of it: by the time this line runs,
