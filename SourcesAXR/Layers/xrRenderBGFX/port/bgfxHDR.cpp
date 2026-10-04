@@ -1930,7 +1930,14 @@ s_spotSmapSampler = BGFX_INVALID_HANDLE;
             s_shadowDepth = bgfx_create_texture_2d(size, size, false, 1, s_depthFormat, BGFX_TEXTURE_RT, nullptr, 0);
             if (!bgfxIsValid(s_shadowMap) || !bgfxIsValid(s_shadowDepth))
             {
-                LogError("[BGFX] Shadow map texture create failed (%ux%u)", size, size);
+                LogError("[BGFX] Shadow map texture create failed (%ux%u) renderer=%d vendor=0x%04x device=0x%04x gpus=%d map.idx=%d depth.idx=%d r32f.ok=%d d24.ok=%d maxTex=%d maxTextures=%d",
+                    size, size, (int)bgfx_get_caps()->rendererType,
+                    (unsigned)bgfx_get_caps()->vendorId, (unsigned)bgfx_get_caps()->deviceId,
+                    (int)bgfx_get_caps()->numGPUs, (int)s_shadowMap.idx, (int)s_shadowDepth.idx,
+                    (int)bgfx_is_texture_valid(0, false, 1, BGFX_TEXTURE_FORMAT_R32F, BGFX_TEXTURE_RT),
+                    (int)bgfx_is_texture_valid(0, false, 1, s_depthFormat, BGFX_TEXTURE_RT),
+                    (int)bgfx_get_caps()->limits.maxTextureSize,
+                    (int)bgfx_get_caps()->limits.maxTextures);
                 DestroyShadow();
                 return false;
             }
