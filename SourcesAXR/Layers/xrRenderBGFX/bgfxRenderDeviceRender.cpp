@@ -623,6 +623,20 @@ void bgfxRenderDeviceRender::Begin()
     bgfx_set_view_mode(bgfxHDR::kReservedVolumetricView, BGFX_VIEW_MODE_SEQUENTIAL);
     bgfx_touch(bgfxHDR::kReservedVolumetricView);
 
+    // Volumetric sun-shaft accumulation (AXR CRenderTarget::accum_direct_volumetric,
+    // r4_rendertarget_accum_direct.cpp:1074-1216, target rt_Generic_2). Same shape as
+    // the slot above: the view always exists so the pass order stays stable, and
+    // bgfxHDR::VolumetricSunPass rebinds it to the volumetric target and submits only
+    // under the reference gate, otherwise the empty view draws nothing. It sits right
+    // after kAccumView because that is where the reference makes the draw:
+    // accum_direct_blend (r4_R_render.cpp:520) runs after the sun cascade and before
+    // render_lights (:557).
+    bgfx_set_view_frame_buffer(bgfxHDR::kVolumetricAccumView, BGFX_INVALID_HANDLE);
+    bgfx_set_view_rect(bgfxHDR::kVolumetricAccumView, 0, 0, (uint16_t)m_width, (uint16_t)m_height);
+    bgfx_set_view_clear(bgfxHDR::kVolumetricAccumView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+    bgfx_set_view_mode(bgfxHDR::kVolumetricAccumView, BGFX_VIEW_MODE_SEQUENTIAL);
+    bgfx_touch(bgfxHDR::kVolumetricAccumView);
+
     // DOF (AXR CRenderTarget::phase_dof, xrRender/rendertarget_phase_dof.cpp:3-77).
     // The reserved id 28 is now the real one: bgfxHDR::DofPass rebinds it to rt_dof
     // and submits only under the reference gate (R4FLAG_SSS_ADDON and R2FLAG_DOF,
@@ -806,7 +820,7 @@ void bgfxRenderDeviceRender::Begin()
     //     the reference draw order here.
     const bgfx_view_id_t order[] = { bgfxHDR::kShadowView, bgfxHDR::kSpotSmapView, bgfxHDR::kSunMinmaxView, bgfxHDR::kSceneView, bgfxHDR::kSceneFxView,
         bgfxHDR::kWallmarkView, bgfxHDR::kSkyView,
-        bgfxHDR::kSsaoView, bgfxHDR::kAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
+        bgfxHDR::kSsaoView, bgfxHDR::kAccumView, bgfxHDR::kVolumetricAccumView, bgfxHDR::kAmbientView, bgfxHDR::kResolveView,
         // SSFX indirect light (AXR CRenderTarget::phase_ssfx_il, reached from
         // r4_rendertarget_phase_combine.cpp:131-135): the IL and its four blurs, one
         // view per draw. It runs after the resolve because it reads rt_Accumulator

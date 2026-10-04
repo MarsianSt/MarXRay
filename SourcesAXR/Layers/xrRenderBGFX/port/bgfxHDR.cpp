@@ -35,6 +35,12 @@ extern ENGINE_API Fvector4 ps_ssfx_il_setup1;  // Distance | HUD | Flora | -
 extern ENGINE_API Fvector4 ps_ssfx_bloom_1;   // Threshold | Exposure | - | Sky
 extern ENGINE_API Fvector4 ps_ssfx_bloom_2;   // Blur Radius | Vibrance | Lens | Dirt
 
+// ps_ssfx_volumetric, the OGSE volumetric shafts vector (xrRender_console.cpp:1404,
+// default (0, 0, 1.0, 1.0)). accum_volumetric_sun.ps:34/:52-55 and
+// combine_volumetric.ps:87/:10 read it; light.h:12 declares the same extern for the
+// light classes, and the definition is in the engine library this project links.
+extern ENGINE_API Fvector4 ps_ssfx_volumetric;
+
 namespace
 {
     bgfx_frame_buffer_handle_t s_hdrFb = BGFX_INVALID_HANDLE;
@@ -229,6 +235,46 @@ namespace
     bgfx_program_handle_t s_minmaxProgram = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_smapMinmaxSampler = BGFX_INVALID_HANDLE;
     bgfx_program_handle_t s_accumBaseProgram = BGFX_INVALID_HANDLE;
+    // The six convex-light class programs, one per (omni/spot) x (element the
+    // reference picks per light at r4_rendertarget_accum_point.cpp:92-100 and
+    // r4_rendertarget_accum_spot.cpp:134-142). In R4 they are six elements of two
+    // blenders - CBlender_accum_point (blender_light_point.cpp:28/:47/:75/:103)
+    // and CBlender_accum_spot (blender_light_spot.cpp:28/:48/:77/:105) - and the
+    // reference picks between them per light, not per frame. Each is the same
+    // accum_base.ps body under a different compile-time permutation of the
+    // USE_SHADOW / USE_LMAP / USE_LMAPXFORM defines (shaders_r4_dead/r3/
+    // accum_omni_*.ps and accum_spot_*.ps are one- or two-line wrappers around
+    // accum_base.ps), so this port keeps one program per permutation and selects
+    // it exactly where the reference selects the element:
+    //   POINT  (accum_point.cpp:92-100)  UNSHADOWED -> omni_unshadowed
+    //                                     NORMAL     -> omni_normal
+    //                                     FULLSIZE   -> omni_normal   (blender_light_point.cpp:75
+    //                                                                        reuses accum_omni_normal
+    //                                                                        for SE_L_FULLSIZE)
+    //                                     TRANSLUENT -> omni_translucent
+    //   SPOT   (accum_spot.cpp:134-142)  UNSHADOWED -> spot_unshadowed
+    //                                     NORMAL     -> spot_normal
+    //                                     FULLSIZE   -> spot_fullsize  (SE_L_TRANSLUENT reuses it too,
+    //                                                                        blender_light_spot.cpp:105)
+    //                                     TRANSLUENT -> spot_fullsize
+    // s_accumBaseProgram stays the fallback and the program for SE_L_FILL's absence:
+    // it is the USE_LMAP + USE_LMAPXFORM permutation (accum_spot_normal's own set).
+    bgfx_program_handle_t s_accumOmniUnshadowedProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_accumOmniNormalProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_accumOmniTranslucentProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_accumSpotUnshadowedProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_accumSpotNormalProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_accumSpotFullsizeProgram = BGFX_INVALID_HANDLE;
+    // The R4 element ids of r2_types.h:131-135, verbatim, as they appear in
+    // RCache.set_Element(shader->E[_id]).
+    enum EAccumLightElement
+    {
+        kAccumLElementFill = 0,
+        kAccumLElementUnshadowed = 1,
+        kAccumLElementNormal = 2,
+        kAccumLElementFullsize = 3,
+        kAccumLElementTransluent = 4,
+    };
     // hmodel_ps.sc, the diffuse half of combine_1.ps:166.
     bgfx_program_handle_t s_ambientProgram = BGFX_INVALID_HANDLE;
     // The two inputs the final sum reads. They have no counterpart in the fused
@@ -283,6 +329,12 @@ namespace
     bgfx_uniform_handle_t s_spotShadowMat = BGFX_INVALID_HANDLE;
     bgfx_uniform_handle_t s_spotSmapSampler = BGFX_INVALID_HANDLE;
     std::vector<float> s_spotShadowData;  // kMaxDynamicLights mat4
+    // The R4 element each collected light accumulates through, i.e. the _id of
+    // r4_rendertarget_accum_point.cpp:92-100 / accum_spot.cpp:134-142, in the same
+    // uniform-array order as s_dynLightGroup below. SubmitDynamicLights() splits its
+    // batches on it so a draw always carries the class the reference would have
+    // picked for those lights.
+    xr_vector<u8> s_dynLightElem;
     // accum_indirect_ps.sc (accum_indirect.ps), the CBlender_accum_reflected element
     // (blender_light_reflected.cpp:15). Its sources are not lights but the per-photon
     // area lights CRender::render_indirect synthesises out of light::indirect
@@ -465,6 +517,74 @@ namespace
     uint16_t s_sunshaftsWidth = 0;
     uint16_t s_sunshaftsHeight = 0;
     bool s_sunshaftsRan = false;
+
+    // ---- Volumetric sun shafts (AXR CRenderTarget::accum_direct_volumetric,
+    // r4_rendertarget_accum_direct.cpp:1074-1216) and its consumer
+    // CRenderTarget::phase_combine_volumetric (r4_rendertarget_phase_combine.cpp:
+    // 806-842, reached from :392-393 under `if (m_bHasActiveVolumetric)`) ----
+    //
+    // Two targets and two passes, and they are NOT the screen-space sunshafts above:
+    // those are the blitted mask (phase_sunshafts, ps_sunshafts_mode SCREEN_SPACE /
+    // COMBINE_SUNSHAFTS), this is the ray-marched shaft the sun cascade accumulates
+    // into a target of its own (rt_Generic_2) while it draws, which
+    // phase_combine_volumetric then tone-maps over rt_Generic_0 / rt_Generic_1.
+    // The two are selected by the same enum and are mutually exclusive per mode
+    // except in COMBINE_SUNSHAFTS, where the reference runs both.
+    //
+    // s_volumetric is rt_Generic_2. The reference clears it to {0,0,0,0} on the FIRST
+    // volumetric draw of the frame and leaves it alone after that
+    // (phase_accumulator.cpp:63-83, the m_bHasActiveVolumetric branch), which is what
+    // s_volumetricActive reproduces: it is set by the accumulation and read by
+    // phase_combine_volumetric's own gate, and reset every frame by
+    // r4_rendertarget_phase_scene.cpp:79.
+    bgfx_frame_buffer_handle_t s_volumetricFb = BGFX_INVALID_HANDLE;
+    bgfx_texture_handle_t s_volumetric = BGFX_INVALID_HANDLE;
+    uint16_t s_volumetricWidth = 0;
+    uint16_t s_volumetricHeight = 0;
+    // CRenderTarget::m_bHasActiveVolumetric (r4_rendertarget.h:373). True from the
+    // frame's first accum_volumetric draw until the frame ends; it is both the
+    // "clear the target" latch of phase_accumulator.cpp:65-67 and the gate of
+    // phase_combine.cpp:392-393.
+    bool s_volumetricActive = false;
+    // accum_volumetric_sun_nomsaa (r4_rendertarget.cpp:666) and its min/max element
+    // (:669), plus the combine (blender-side name r4_rendertarget.cpp:894). The
+    // _msaa / _msaa0.._msaa7 forms of the accumulator are not built: the reference
+    // creates them under `if (RImplementation.o.dx10_msaa)` (:671-691), a state this
+    // port does not have.
+    bgfx_program_handle_t s_volumetricSunProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_volumetricSunMinmaxProgram = BGFX_INVALID_HANDLE;
+    bgfx_program_handle_t s_combineVolumetricProgram = BGFX_INVALID_HANDLE;
+    // s_smap / s_position / jitter0, the three samplers accum_volumetric_sun_nomsaa
+    // declares at stages 0/1/2. jitter0 is the SSAO dither sheet (TEX_jitter,
+    // r2_types.h:118) the ray march offsets by - the reference's jitter0.Sample at
+    // accum_volumetric_sun.ps:61, i.e. the same texture calc_ssao reads at
+    // ssao.ps:156, not the sunshafts sheets above.
+    bgfx_uniform_handle_t s_volSmapSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_volPositionSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_volJitterSampler = BGFX_INVALID_HANDLE;
+    // sun_shafts_intensity, the max_density of accum_volumetric_sun.ps:72. Bound by
+    // the constant setup r4.cpp registers at :433 from envdesc.m_fSunShaftsIntensity.
+    bgfx_uniform_handle_t s_volShaftsIntensity = BGFX_INVALID_HANDLE;
+    // RAY_SAMPLES. accum_volumetric_sun.ps:12-21 turns SUN_SHAFTS_QUALITY into a
+    // compile-time constant (15 / 25 / 30 for 1 / 2 / 3) and the file early-returns
+    // zero without it (:42-43). The port's shaders read it as a uniform instead, and
+    // SUN_SHAFTS_QUALITY is ps_r_sun_shafts verbatim (r4.cpp:1352-1359) - the same
+    // value SunshaftsPass already feeds as u_quality.
+    bgfx_uniform_handle_t s_volRaySamples = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_volScreenRes = BGFX_INVALID_HANDLE;
+    // ssfx_volumetric, the uniform float4 of accum_volumetric_sun.ps:34 (unused in
+    // the shipped configuration, SSFX_SHADOWS being undefined) and the divisor of
+    // combine_volumetric.ps:87, `tc / u_ssfxVolumetric.w`. ps_ssfx_volumetric
+    // (xrRender_console.cpp:1404) defaults to (0, 0, 1.0, 1.0), so .w = 1: the
+    // ray march runs at full resolution, exactly as R4 does when
+    // o.ssfx_volumetric is set but ps_ssfx_volumetric.w is 1 (accum_direct.cpp:1092-1093).
+    bgfx_uniform_handle_t s_volSsfxVolumetric = BGFX_INVALID_HANDLE;
+    // combine_volumetric's own samplers: s_vollight (the rt_Generic_2 the accumulator
+    // wrote, stage 0), s_tonemap (stage 1, the luminance result) and s_noise
+    // (stage 3, the dither the combine subtracts). s_position is stage 2 and is the
+    // same s_position the accumulators bind.
+    bgfx_uniform_handle_t s_vollightSampler = BGFX_INVALID_HANDLE;
+    bgfx_uniform_handle_t s_volNoiseSampler = BGFX_INVALID_HANDLE;
 
     // SMAA working set (AXR blender_smaa.cpp + rendertarget_phase_smaa.cpp).
     // Combine renders its LDR output into s_smaaInput; edge/blend passes run
@@ -1490,6 +1610,18 @@ s_hdrSampler = BGFX_INVALID_HANDLE;
             bgfx_destroy_program(s_accumSunMinmaxProgram);
         if (bgfxIsValid(s_accumBaseProgram))
             bgfx_destroy_program(s_accumBaseProgram);
+        if (bgfxIsValid(s_accumOmniUnshadowedProgram))
+            bgfx_destroy_program(s_accumOmniUnshadowedProgram);
+        if (bgfxIsValid(s_accumOmniNormalProgram))
+            bgfx_destroy_program(s_accumOmniNormalProgram);
+        if (bgfxIsValid(s_accumOmniTranslucentProgram))
+            bgfx_destroy_program(s_accumOmniTranslucentProgram);
+        if (bgfxIsValid(s_accumSpotUnshadowedProgram))
+            bgfx_destroy_program(s_accumSpotUnshadowedProgram);
+        if (bgfxIsValid(s_accumSpotNormalProgram))
+            bgfx_destroy_program(s_accumSpotNormalProgram);
+        if (bgfxIsValid(s_accumSpotFullsizeProgram))
+            bgfx_destroy_program(s_accumSpotFullsizeProgram);
         if (bgfxIsValid(s_accumIndirectProgram))
             bgfx_destroy_program(s_accumIndirectProgram);
         if (bgfxIsValid(s_ambientProgram))
@@ -1534,6 +1666,12 @@ s_hdrSampler = BGFX_INVALID_HANDLE;
 s_accumSunProgram = BGFX_INVALID_HANDLE;
         s_accumSunMinmaxProgram = BGFX_INVALID_HANDLE;
         s_accumBaseProgram = BGFX_INVALID_HANDLE;
+        s_accumOmniUnshadowedProgram = BGFX_INVALID_HANDLE;
+        s_accumOmniNormalProgram = BGFX_INVALID_HANDLE;
+        s_accumOmniTranslucentProgram = BGFX_INVALID_HANDLE;
+        s_accumSpotUnshadowedProgram = BGFX_INVALID_HANDLE;
+        s_accumSpotNormalProgram = BGFX_INVALID_HANDLE;
+        s_accumSpotFullsizeProgram = BGFX_INVALID_HANDLE;
         s_accumIndirectProgram = BGFX_INVALID_HANDLE;
         s_ambientProgram = BGFX_INVALID_HANDLE;
         s_accumSampler = BGFX_INVALID_HANDLE;
@@ -2729,6 +2867,32 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         if (UseSunMinmax())
             s_accumSunMinmaxProgram = BuildProgram("combine_1_vs.sc", "accum_sun_near_nomsaa_minmax_ps.sc");
         s_accumBaseProgram = BuildProgram("combine_1_vs.sc", "accum_base_ps.sc");
+        // The six convex-light class programs (see the s_accumOmniUnshadowedProgram
+        // declaration). One BuildProgram per class, exactly the six elements R4
+        // compiles between CBlender_accum_point (blender_light_point.cpp:19-130) and
+        // CBlender_accum_spot (blender_light_spot.cpp:18-129) - the reference takes
+        // them from the element index _id its own loop computes per light, this port
+        // from the same index recorded per light in CollectDynamicLights.
+        //
+        // The _nomsaa names, not the bare ones and not the _msaa ones: R4's
+        // CBlender_accum_point / CBlender_accum_spot are the non-MSAA elements and
+        // name "accum_omni_unshadowed_nomsaa" etc. (blender_light_point.cpp:28/:47/
+        // :75/:103, blender_light_spot.cpp:28/:48/:77/:105); the bare and _msaa forms
+        // belong to CBlender_accum_point_msaa / CBlender_accum_spot_msaa, which the
+        // reference only reaches under dx10_msaa - a state this port does not have.
+        // Same rule the sun accumulator above follows.
+        //
+        // A failure here is NOT fatal: the reference's own set is a superset of what
+        // one frame needs (a frame with no translucent shadow caster never touches
+        // accum_omni_translucent), so each missing program falls back to
+        // s_accumBaseProgram - the same accum_base.ps body under the
+        // USE_LMAP + USE_LMAPXFORM permutation accum_spot_normal carries.
+        s_accumOmniUnshadowedProgram = BuildProgram("combine_1_vs.sc", "accum_omni_unshadowed_nomsaa_ps.sc");
+        s_accumOmniNormalProgram = BuildProgram("combine_1_vs.sc", "accum_omni_normal_nomsaa_ps.sc");
+        s_accumOmniTranslucentProgram = BuildProgram("combine_1_vs.sc", "accum_omni_transluent_nomsaa_ps.sc");
+        s_accumSpotUnshadowedProgram = BuildProgram("combine_1_vs.sc", "accum_spot_unshadowed_nomsaa_ps.sc");
+        s_accumSpotNormalProgram = BuildProgram("combine_1_vs.sc", "accum_spot_normal_nomsaa_ps.sc");
+        s_accumSpotFullsizeProgram = BuildProgram("combine_1_vs.sc", "accum_spot_fullsize_nomsaa_ps.sc");
         // The reflected/indirect element, the fourth accumulator of the reference:
         // blender_light_reflected.cpp:15 pairs it with the same "accum_volume" VS
         // (accum_volume.vs, which is accum_sun.vs byte for byte - accum_sun_vs.sc is
@@ -2795,9 +2959,12 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
             return false;
         }
 
-        LogInfo("[BGFX] Lighting programs created: resolve=%u sun=%u base=%u hmodel=%u",
+        LogInfo("[BGFX] Lighting programs created: resolve=%u sun=%u base=%u hmodel=%u omniU=%u omniN=%u omniT=%u spotU=%u spotN=%u spotF=%u",
             s_resolveProgram.idx, s_accumSunProgram.idx, s_accumBaseProgram.idx,
-            s_ambientProgram.idx);
+            s_ambientProgram.idx, s_accumOmniUnshadowedProgram.idx,
+            s_accumOmniNormalProgram.idx, s_accumOmniTranslucentProgram.idx,
+            s_accumSpotUnshadowedProgram.idx, s_accumSpotNormalProgram.idx,
+            s_accumSpotFullsizeProgram.idx);
         return true;
     }
 
@@ -3223,6 +3390,66 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
     // one smap_ID group at a time off the back of the vector.
     xr_vector<u16> s_dynLightGroup;
 
+    // The SE_L_* element r4_rendertarget_accum_point.cpp:92-100 /
+    // r4_rendertarget_accum_spot.cpp:134-142 pick for a light, as a single expression
+    // both call sites share. _shadowed is the port's "has a packed atlas slot" test,
+    // i.e. the reference's own L->flags.bShadow guard as this port realises it (see
+    // the u_lightParams.z comment in CollectDynamicLights).
+    u32 AccumLightElementOf(light* L, bool _shadowed)
+    {
+        if (!_shadowed)
+            return kAccumLElementUnshadowed;
+        if (L->X.S.transluent)
+            return kAccumLElementTransluent;
+        if (L->X.S.size == kSunSmapSize)
+            return kAccumLElementFullsize;
+        return kAccumLElementNormal;
+    }
+
+    // The program the reference's CBlender_accum_point / CBlender_accum_spot element
+    // _id resolves to. The mapping is the r_Pass list of the two blenders, read off
+    // the four cases each:
+    //   blender_light_point.cpp  SE_L_UNSHADOWED  :28  accum_omni_unshadowed_nomsaa
+    //                            SE_L_NORMAL      :47  accum_omni_normal_nomsaa
+    //                            SE_L_FULLSIZE    :75  accum_omni_normal_nomsaa
+    //                            SE_L_TRANSLUENT  :103 accum_omni_transluent_nomsaa
+    //   blender_light_spot.cpp   SE_L_UNSHADOWED  :28  accum_spot_unshadowed_nomsaa
+    //                            SE_L_NORMAL      :48  accum_spot_normal_nomsaa
+    //                            SE_L_FULLSIZE    :77  accum_spot_fullsize_nomsaa
+    //                            SE_L_TRANSLUENT  :105 accum_spot_fullsize_nomsaa
+    // (SE_L_FILL, the masking element at :21 / :21, is the projective-texture fill
+    // draw_volume makes for the spot's cookie - copy_nomsaa over the map - which this
+    // port has no geometry for; see the note on accum_spot_unshadowed above.)
+    bgfx_program_handle_t AccumElementProgram(bool _isSpot, u32 _element)
+    {
+        if (_isSpot)
+        {
+            if (_element == kAccumLElementUnshadowed && bgfxIsValid(s_accumSpotUnshadowedProgram))
+                return s_accumSpotUnshadowedProgram;
+            if ((_element == kAccumLElementNormal || _element == kAccumLElementFill) &&
+                bgfxIsValid(s_accumSpotNormalProgram))
+                return s_accumSpotNormalProgram;
+            // SE_L_TRANSLUENT shares accum_spot_fullsize_nomsaa with SE_L_FULLSIZE
+            // (blender_light_spot.cpp:105 vs :77).
+            if ((_element == kAccumLElementFullsize || _element == kAccumLElementTransluent) &&
+                bgfxIsValid(s_accumSpotFullsizeProgram))
+                return s_accumSpotFullsizeProgram;
+        }
+        else
+        {
+            if (_element == kAccumLElementUnshadowed && bgfxIsValid(s_accumOmniUnshadowedProgram))
+                return s_accumOmniUnshadowedProgram;
+            // SE_L_FULLSIZE shares accum_omni_normal_nomsaa with SE_L_NORMAL
+            // (blender_light_point.cpp:75 vs :47).
+            if ((_element == kAccumLElementNormal || _element == kAccumLElementFullsize ||
+                _element == kAccumLElementFill) && bgfxIsValid(s_accumOmniNormalProgram))
+                return s_accumOmniNormalProgram;
+            if (_element == kAccumLElementTransluent && bgfxIsValid(s_accumOmniTranslucentProgram))
+                return s_accumOmniTranslucentProgram;
+        }
+        return s_accumBaseProgram;
+    }
+
     u32 CollectDynamicLights(float* _lights, float* _params, float* _shadow, u32 _capacity)
     {
         // ps_r__opt_dist, the reference's own cull distance (xrRender_console.cpp:472).
@@ -3235,6 +3462,8 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
         u32 count = 0;
         s_dynLightGroup.clear();
         s_dynLightGroup.resize(_capacity, kNoSpotSmapGroup);
+        s_dynLightElem.clear();
+        s_dynLightElem.resize(_capacity, (u8)kAccumLElementUnshadowed);
         u32 n_static_skip = 0;
         u32 n_type_skip = 0;
         u32 n_dist_skip = 0;
@@ -3394,6 +3623,19 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
             }
 
             s_dynLightGroup[count] = spotShadowed ? SpotSmapGroupOf(L) : kNoSpotSmapGroup;
+            // The element R4's own loop would have selected for this light, verbatim:
+            //   r4_rendertarget_accum_point.cpp:92-100 and
+            //   r4_rendertarget_accum_spot.cpp:134-142
+            //     if (!bShadow)            _id = SE_L_UNSHADOWED;
+            //     else if (X.S.translucent) _id = SE_L_TRANSLUENT;
+            //     else if (X.S.size == smapsize) _id = SE_L_FULLSIZE;
+            //     else                      _id = SE_L_NORMAL;
+            // X.S.translucent is FALSE for every light this port produces
+            // (Light_Render_Direct_ComputeXFS.cpp:36 is the only writer), so the
+            // translucent arm is carried, not reachable - exactly as in the reference
+            // build. X.S.size is the adapted atlas extent (:33-74), and the full-size
+            // test is against the same kSunSmapSize the atlas is created at.
+            s_dynLightElem[count] = (u8)AccumLightElementOf(L, spotShadowed);
             ++count;
         }
         // The OMNIPART faces a shadowed POINT fanned out into (light.cpp:307-355).
@@ -3438,6 +3680,10 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
 
             SpotShadowMatrix(L, _shadow + count * 16);
             s_dynLightGroup[count] = SpotSmapGroupOf(L);
+            // An omnipart face rides the SPOT class (the reference accumulates it
+            // through accum_spot, r2_R_lights.cpp:214-221), so its element comes
+            // from the spot ladder - accum_spot.cpp:134-142 - not the point one.
+            s_dynLightElem[count] = (u8)AccumLightElementOf(L, true);
             ++count;
             // r4_rendertarget_accum_spot.cpp:257-259 - the last thing accum_spot does
             // for a spot is render_flare(L), the camera-facing billboard with the
@@ -3511,6 +3757,17 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
     // merged uniform array interleaves the groups, so a run of equal smap_ID inside the
     // batch becomes a draw of its own - the same per-light split the reference gets from
     // its loop, expressed on the batch.
+    //
+    // A batch is split on the accumulator CLASS as well, for the same reason one level
+    // up: R4 selects the element per light (accum_point.cpp:92-100, accum_spot.cpp:
+    // 134-142) and each element is a different program - the six accum_base.ps
+    // permutations named by CBlender_accum_point / CBlender_accum_spot (see
+    // AccumElementProgram). One submit carries one program, so a run of lights sharing
+    // an element (and an atlas, and nothing else) becomes a draw. The run split is a
+    // partition of the same array, so the sum over the batch is unchanged: the
+    // permutations differ in USE_LMAP / USE_LMAPXFORM, i.e. in which lightmap the hemi
+    // and sun-occlusion terms come from, and every light still contributes exactly its
+    // own class's term exactly once.
     void SubmitDynamicLights()
     {
         if (!bgfxIsValid(s_accumBaseProgram) || !bgfxIsValid(s_lightCount))
@@ -3525,9 +3782,18 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
             {
                 const u16 group = run < (u32)s_dynLightGroup.size()
                     ? s_dynLightGroup[run] : kNoSpotSmapGroup;
+                const u8 elem = run < (u32)s_dynLightElem.size()
+                    ? s_dynLightElem[run] : (u8)kAccumLElementUnshadowed;
+                // u_lightParams.x, the omni/spot switch the shader's own volume test
+                // reads (accum_base.ps / the accum_omni_* port bodies: lparam.x > 0.5),
+                // which is also the class selector R4 expresses as accum_point vs
+                // accum_spot.
+                const bool isSpot = s_lightParamData[run * 4 + 0] > 0.5f;
                 u32 run_end = run + 1;
                 while (run_end < end &&
-                    (run_end >= (u32)s_dynLightGroup.size() || s_dynLightGroup[run_end] == group))
+                    (run_end >= (u32)s_dynLightGroup.size() || s_dynLightGroup[run_end] == group) &&
+                    (run_end >= (u32)s_dynLightElem.size() || s_dynLightElem[run_end] == elem) &&
+                    ((s_lightParamData[run_end * 4 + 0] > 0.5f) == isSpot))
                     ++run_end;
                 const u32 m = run_end - run;
                 const float count4[4] = { (float)m, 0.f, 0.f, 0.f };
@@ -3541,7 +3807,8 @@ s_accumSunProgram = BGFX_INVALID_HANDLE;
                 // group is a real atlas here.
                 if (group < kMaxSpotSmaps && bgfxIsValid(s_spotSmap[group]))
                     bgfx_set_texture(7, s_spotSmapSampler, s_spotSmap[group], 0);
-                bgfx_submit(bgfxHDR::kAccumView, s_accumBaseProgram, 0, BGFX_DISCARD_ALL);
+                bgfx_submit(bgfxHDR::kAccumView,
+                    AccumElementProgram(isSpot, elem), 0, BGFX_DISCARD_ALL);
                 run = run_end;
             }
         }
@@ -3683,6 +3950,10 @@ namespace bgfxHDR
     // Rain drops helpers live next to GetSunshaftsOutput below; the destroyer
     // runs from DestroyHDRTarget above.
     void DestroyRainDrops();
+    // The volumetric sun-shaft target / programs (AXR CRenderTarget::
+    // accum_direct_volumetric and phase_combine_volumetric) live next to
+    // GetSunshaftsOutput below; the destroyer runs from DestroyHDRTarget above.
+    void DestroyVolumetric();
     // Flagged post block helpers live next to GetPostCombineSource below; their
     // destroyers run from DestroyHDRTarget above.
     void DestroyFlaggedPost();
@@ -4030,6 +4301,9 @@ namespace bgfxHDR
         DestroySunshaftsJitter();
         DestroySunshaftsPrograms();
         DestroyRainDrops();
+        // Volumetric sun shafts: rt_Generic_2 and the three programs
+        // (CRenderTarget::accum_direct_volumetric / phase_combine_volumetric).
+        DestroyVolumetric();
         DestroyFlaggedPost();
         DestroyFlaggedPostPrograms();
         // FXAA, the HUD block and the cut mask own full-res targets of their own.
@@ -4901,17 +5175,27 @@ namespace bgfxHDR
     // accum pass that submits it.
     void AccumIndirectPass();
 
-    // rt_Accumulator, the AXR r2_RT_accum. Two draws, one target, additive -
-    // exactly the pair of accumulations the reference makes into it:
+    // rt_Accumulator, the AXR r2_RT_accum. Three draws, one target, additive -
+    // exactly the accumulations the reference makes into it:
     //   accum_sun_near_ps.sc  the sun lobe, blender_light_direct.cpp:24
     //   accum_base_ps.sc      the point / spot volumes, blender_light_point.cpp:28
-    //                          and blender_light_spot.cpp:28
+    //                          and blender_light_spot.cpp:28 - and, per light class
+    //                          and element, the six accum_omni_* / accum_spot_*
+    //                          programs instead (see SubmitDynamicLights)
+    // plus, into a target of its own, the volumetric sun shaft
+    // (accum_volumetric_sun_nomsaa, r4_rendertarget_accum_direct.cpp:1074-1216) -
+    // see VolumetricSunPass() below.
     // Both are submitted with BLEND ADD - src ONE / dst ONE, which is the
     // D3DBLEND_ONE/D3DBLEND_ONE pair every one of those r_Pass calls declares with
     // blend = o.fp16_blend and dest = D3DBLEND_ONE - and the target is cleared to
     // {0,0,0,0} first, the r4_rendertarget_phase_accumulator.cpp:37-38 clear.
     bool AccumPass()
     {
+        // r4_rendertarget_phase_scene.cpp:79 - m_bHasActiveVolumetric is per frame,
+        // so the volumetric latch resets before anything can set it. The reference
+        // clears it in phase_scene, which is the whole-frame reset phase; the
+        // accumulator pass is this port's first per-frame hook inside the frame.
+        VolumetricSunPass();
         if (!bgfxIsValid(s_hdrAccumFb) || !bgfxIsValid(s_accumSunProgram) ||
             !bgfxIsValid(s_accumBaseProgram))
             return false;
@@ -5557,6 +5841,409 @@ namespace bgfxHDR
         if (s_sunshaftsRan && bgfxIsValid(s_sunshaftsOut))
             return s_sunshaftsOut;
         return s_smaaInput;
+    }
+
+    // =========================================================================
+    // Volumetric sun shafts
+    // =========================================================================
+    // Reference: archive_sourse/Layers/xrRenderPC_R4/
+    //   r4_rendertarget.cpp:664-692               the three program names + the
+    //                                              advancedpp / dx10_minmax_sm /
+    //                                              dx10_msaa gates
+    //   r4_rendertarget_phase_accumulator.cpp:63-88 phase_vol_accumulator, the
+    //                                              rt_Generic_2 bind and the one-shot
+    //                                              clear (m_bHasActiveVolumetric)
+    //   r4_rendertarget_phase_scene.cpp:79        the per-frame reset of that flag
+    //   r4_rendertarget_accum_direct.cpp:1074-1216 accum_direct_volumetric, the pass
+    //   r4_rendertarget.cpp:673-674               its only call site (SE_SUN_FAR)
+    //   r4_rendertarget.cpp:1354-1367             need_to_render_sunshafts
+    //   r4_rendertarget.cpp:1369-1393             use_minmax_sm_this_frame
+    //   r4_rendertarget_phase_combine.cpp:392-393 the call
+    //   r4_rendertarget_phase_combine.cpp:806-842 phase_combine_volumetric, the pass
+    //
+    // shaders_r4/r3/accum_volumetric_sun.ps is the whole accumulator (the reference
+    // names the _nomsaa / _minmax / _msaaN wrappers, which are one-line #define
+    // shims over it) and combine_volumetric.ps is the consumer.
+    //
+    // NOT carried over, and the reason the accumulator is the only draw: R4 also has
+    // an accum_volumetric pair for the SPOT volumes (r4_rendertarget_accum_spot.cpp:
+    // 262-280, blender_light_spot.cpp:285, "accum_volumetric" / "accum_volumetric_msaa"
+    // over lights\\lights_spot01). Those two .ps files are NOT in the port's shader
+    // set and not in shaders_r4 either - only accum_volumetric.vs is, orphaned - so
+    // there is nothing to bind and the spot half of the feature is absent here exactly
+    // as it is in the reference tree. s_volumetric / s_volumetric_msaa in the port's
+    // light.cpp:87-100 name that pair; they are the AXR-inherited spelling of the
+    // same dead feature and are left alone rather than half-wired.
+
+    void DestroyVolumetric()
+    {
+        if (bgfxIsValid(s_volumetricFb))
+            bgfx_destroy_frame_buffer(s_volumetricFb);
+        s_volumetricFb = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volumetric))
+            bgfx_destroy_texture(s_volumetric);
+        s_volumetric = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volumetricSunProgram))
+            bgfx_destroy_program(s_volumetricSunProgram);
+        s_volumetricSunProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volumetricSunMinmaxProgram))
+            bgfx_destroy_program(s_volumetricSunMinmaxProgram);
+        s_volumetricSunMinmaxProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_combineVolumetricProgram))
+            bgfx_destroy_program(s_combineVolumetricProgram);
+        s_combineVolumetricProgram = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volSmapSampler))
+            bgfx_destroy_uniform(s_volSmapSampler);
+        s_volSmapSampler = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volPositionSampler))
+            bgfx_destroy_uniform(s_volPositionSampler);
+        s_volPositionSampler = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volJitterSampler))
+            bgfx_destroy_uniform(s_volJitterSampler);
+        s_volJitterSampler = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volShaftsIntensity))
+            bgfx_destroy_uniform(s_volShaftsIntensity);
+        s_volShaftsIntensity = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volRaySamples))
+            bgfx_destroy_uniform(s_volRaySamples);
+        s_volRaySamples = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volScreenRes))
+            bgfx_destroy_uniform(s_volScreenRes);
+        s_volScreenRes = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volSsfxVolumetric))
+            bgfx_destroy_uniform(s_volSsfxVolumetric);
+        s_volSsfxVolumetric = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_vollightSampler))
+            bgfx_destroy_uniform(s_vollightSampler);
+        s_vollightSampler = BGFX_INVALID_HANDLE;
+        if (bgfxIsValid(s_volNoiseSampler))
+            bgfx_destroy_uniform(s_volNoiseSampler);
+        s_volNoiseSampler = BGFX_INVALID_HANDLE;
+        s_volumetricWidth = 0;
+        s_volumetricHeight = 0;
+        s_volumetricActive = false;
+    }
+
+    // rt_Generic_2. r4_rendertarget.cpp creates rt_Generic_0..4 as a pool of
+    // same-format full-res targets and rt_Generic_2 is one of them, so RGBA16F with no
+    // depth attachment when o.ssfx_volumetric is set - which it is here, the test at
+    // r4.cpp:412 being FS.exist on ssfx_volumetric_blur.ps and the port shipping
+    // ssfx_volumetric_blur_ps.sc. That is exactly the
+    // `o.ssfx_volumetric ? NULL : HW.pBaseZB` of phase_accumulator.cpp:69-71: no depth,
+    // and phase_vol_accumulator's own RCache.set_Stencil(FALSE) (:85) means no stencil
+    // mask either - the shaft is written over the whole target and the shader's own
+    // per-pixel depth term (accum_volumetric_sun.ps:65/:73) does the culling.
+    bool EnsureVolumetricTargets(uint16_t _width, uint16_t _height)
+    {
+        if (bgfxIsValid(s_volumetricFb) && s_volumetricWidth == _width &&
+            s_volumetricHeight == _height)
+            return true;
+        DestroyVolumetric();
+        if (_width == 0 || _height == 0)
+            return false;
+        const uint64_t flags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
+        s_volumetric = bgfx_create_texture_2d(_width, _height, false, 1,
+            BGFX_TEXTURE_FORMAT_RGBA16F, flags, nullptr, 0);
+        if (!bgfxIsValid(s_volumetric))
+        {
+            LogError("[BGFX] Volumetric target texture create failed (%ux%u)", _width, _height);
+            DestroyVolumetric();
+            return false;
+        }
+        bgfx_texture_handle_t attachment[1] = { s_volumetric };
+        s_volumetricFb = bgfx_create_frame_buffer_from_handles(1, attachment, false);
+        if (!bgfxIsValid(s_volumetricFb))
+        {
+            LogError("[BGFX] Volumetric framebuffer create failed (%ux%u)", _width, _height);
+            DestroyVolumetric();
+            return false;
+        }
+        s_volumetricWidth = _width;
+        s_volumetricHeight = _height;
+        return true;
+    }
+
+    // The three reference programs. Same fullscreen VS as the accumulators - the
+    // reference's own ("accum_sun", "accum_volumetric_sun_nomsaa"), i.e. accum_sun.vs,
+    // whose port twin is combine_1_vs.sc; the quad it rasterises is g_combine
+    // (r4_rendertarget_accum_direct.cpp:1146-1148, the commented-out
+    // set_Geometry(g_combine_2UV) - the geometry is already the combine quad there,
+    // so the fullscreen triangle is 1:1).
+    bool EnsureVolumetricPrograms()
+    {
+        if (bgfxIsValid(s_volumetricSunProgram) && bgfxIsValid(s_volSmapSampler) &&
+            bgfxIsValid(s_volPositionSampler) && bgfxIsValid(s_volJitterSampler) &&
+            bgfxIsValid(s_volShaftsIntensity) && bgfxIsValid(s_volRaySamples) &&
+            bgfxIsValid(s_volScreenRes) && bgfxIsValid(s_volSsfxVolumetric))
+            return true;
+        // r4_rendertarget.cpp:666, "accum_volumetric_sun_nomsaa" - the build without
+        // MSAA_OPTIMIZATION, which is the only configuration this port draws.
+        s_volumetricSunProgram = BuildProgram("combine_1_vs.sc", "accum_volumetric_sun_nomsaa_ps.sc");
+        // r4_rendertarget.cpp:669, "accum_volumetric_sun_nomsaa_minmax" - the element
+        // accum_direct.cpp:1102-1103 substitutes when use_minmax_sm_this_frame() holds.
+        // Built under the same UseSunMinmax() the sun accumulator's minmax element uses
+        // (:2755), i.e. off at the shipped ps_r3_minmax_sm = 0.
+        if (UseSunMinmax())
+            s_volumetricSunMinmaxProgram = BuildProgram("combine_1_vs.sc", "accum_volumetric_sun_minmax_ps.sc");
+        // r4_rendertarget.cpp:894, "combine_volumetric" - phase_combine_volumetric's
+        // element (:836). Same VS: the pass draws g_combine (phase_combine.cpp:838).
+        s_combineVolumetricProgram = BuildProgram("combine_1_vs.sc", "combine_volumetric_ps.sc");
+        // The samplers and uniforms the two .sc files declare, by the stage each
+        // declares it at. u_shadowMat / u_shadowParams / u_sunDir / u_sunColor /
+        // u_fogParams already exist and are fed by SetShadowUniforms() /
+        // SetEnvironmentUniforms(); only what is unique to these two passes is created
+        // here.
+        s_volSmapSampler = bgfx_create_uniform("s_smap", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_volPositionSampler = bgfx_create_uniform("s_position", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_volJitterSampler = bgfx_create_uniform("jitter0", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_volShaftsIntensity = bgfx_create_uniform("u_sunShaftsIntensity", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_volRaySamples = bgfx_create_uniform("u_raySamples", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_volScreenRes = bgfx_create_uniform("u_screenRes", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_volSsfxVolumetric = bgfx_create_uniform("u_ssfxVolumetric", BGFX_UNIFORM_TYPE_VEC4, 1);
+        s_vollightSampler = bgfx_create_uniform("s_vollight", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        s_volNoiseSampler = bgfx_create_uniform("s_noise", BGFX_UNIFORM_TYPE_SAMPLER, 1);
+        if (!bgfxIsValid(s_volumetricSunProgram) || !bgfxIsValid(s_volSmapSampler) ||
+            !bgfxIsValid(s_volPositionSampler) || !bgfxIsValid(s_volJitterSampler) ||
+            !bgfxIsValid(s_volShaftsIntensity) || !bgfxIsValid(s_volRaySamples) ||
+            !bgfxIsValid(s_volScreenRes) || !bgfxIsValid(s_volSsfxVolumetric) ||
+            !bgfxIsValid(s_vollightSampler) || !bgfxIsValid(s_volNoiseSampler))
+        {
+            LogError("[BGFX] Volumetric program/uniform build failed: sun=%u minmax=%u combine=%u",
+                s_volumetricSunProgram.idx, s_volumetricSunMinmaxProgram.idx,
+                s_combineVolumetricProgram.idx);
+            DestroyVolumetric();
+            return false;
+        }
+        LogInfo("[BGFX] Volumetric programs created: sun=%u minmax=%u combine=%u",
+            s_volumetricSunProgram.idx, s_volumetricSunMinmaxProgram.idx,
+            s_combineVolumetricProgram.idx);
+        return true;
+    }
+
+    // need_to_render_sunshafts() - r4_rendertarget.cpp:1354-1367. advancedpp is a
+    // constant here (see the note in port/bgfxHDR.h), so what is left is
+    // ps_r_sun_shafts > 0 and envdesc.m_fSunShaftsIntensity >= 0.0001.
+    bool NeedToRenderSunshafts()
+    {
+        if (ps_r_sun_shafts == 0)
+            return false;
+        CEnvDescriptorMixer* env = g_pGamePersistent
+            ? g_pGamePersistent->Environment().CurrentEnv
+            : nullptr;
+        if (!env)
+            return false;
+        return env->m_fSunShaftsIntensity >= 0.0001f;
+    }
+
+    // CRenderTarget::accum_direct_volumetric (r4_rendertarget_accum_direct.cpp:
+    // 1074-1216) and the phase_vol_accumulator bind it opens with
+    // (r4_rendertarget_phase_accumulator.cpp:63-88). Called from AccumPass(), right
+    // after the sun accumulator draw - the reference's position is inside
+    // accum_direct, between the SE_SUN_FAR accumulator and render_lights.
+    void VolumetricSunPass()
+    {
+        // The flag is the reference's per-frame latch: phase_scene.cpp:79 clears it at
+        // the top of every frame, phase_vol_accumulator sets it on the first
+        // volumetric draw of the frame and the combine reads it at :392. Resetting it
+        // here rather than in phase_scene is the same statement at the only point
+        // this port has a per-frame hook - the accumulator pass - and the two are in
+        // the same frame by construction.
+        s_volumetricActive = false;
+        // need_to_render_sunshafts() - :1078, the caller's own conjunct at :673 and
+        // this one are the same test.
+        if (!NeedToRenderSunshafts())
+            return;
+        // :1081, the mode. This is what separates the volumetric shafts from the
+        // screen-space ones SunshaftsPass runs on (mode SCREEN_SPACE /
+        // COMBINE_SUNSHAFTS, phase_combine.cpp:450).
+        if (ps_sunshafts_mode != R2SS_VOLUMETRIC && ps_sunshafts_mode != R2SS_COMBINE_SUNSHAFTS)
+            return;
+        // R4 draws once, for SE_SUN_FAR (:673-674), so there is one submit here - and
+        // the ZFunc switch at :1198-1203 resolves to D3DCMP_ALWAYS on that arm, i.e.
+        // no depth test, which is the state SubmitVolumetric sets. The D3DCMP_GREATER
+        // near arm is unreachable from the only call site.
+        if (!IsReady() || !EnsureVolumetricTargets(s_width, s_height) ||
+            !EnsureVolumetricPrograms() || !bgfxIsValid(s_shadowMap) ||
+            !EnsureSunshaftsJitter() || !EnsureSsaoJitter())
+            return;
+        const bgfx_texture_handle_t position = GetPositionTexture();
+        if (!bgfxIsValid(position))
+            return;
+
+        // phase_vol_accumulator: the first draw of the frame clears rt_Generic_2 to
+        // {0,0,0,0} (:74-75) and sets m_bHasActiveVolumetric (:67); later draws in
+        // the same frame bind it without clearing (:79-83), because the shaft
+        // accumulates additively across the cascades. One submit per frame here, so
+        // the clear is unconditional - it IS the first draw.
+        const bool first = !s_volumetricActive;
+        s_volumetricActive = true;
+
+        bgfx_set_view_frame_buffer(kVolumetricAccumView, s_volumetricFb);
+        bgfx_set_view_rect(kVolumetricAccumView, 0, 0, s_width, s_height);
+        bgfx_set_view_clear(kVolumetricAccumView,
+            first ? BGFX_CLEAR_COLOR : BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kVolumetricAccumView, BGFX_VIEW_MODE_SEQUENTIAL);
+        // The fullscreen quad, so the camera transform does not move it; see
+        // CombinePass1 for why the transform is still bound.
+        bgfx_set_view_transform(kVolumetricAccumView, Device.mView.m, Device.mProject.m);
+        bgfx_touch(kVolumetricAccumView);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        if (!AllocResolveTriangle(tvb))
+            return;
+
+        // Additive, src ONE / dst ONE: the D3DBLEND_ONE/D3DBLEND_ONE pair of
+        // CBlender_accum_direct_volumetric_sun_msaa::Compile (blender_light_direct.cpp:
+        // 359), the blender bound to the "accum_volumetric_sun_*" names. No depth test
+        // and no depth write - phase_vol_accumulator binds no Z surface when
+        // o.ssfx_volumetric is set (:69/:71) and D3DCMP_ALWAYS is chosen at :1203.
+        bgfx_set_state(BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_ONE, BGFX_STATE_BLEND_ONE) |
+            BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+
+        // m_shadow, SMAP_size, Ldynamic_dir, Ldynamic_color and fog_params - the same
+        // five the sun accumulator above already binds for accum_sun_near, off the same
+        // two setters (accum_direct.cpp:1154-1155 and :1177 here).
+        SetShadowUniforms();
+        SetEnvironmentUniforms();
+
+        // sun_shafts_intensity (accum_volumetric_sun.ps:72, max_density). R4 binds it
+        // through the constant setup registered at r4.cpp:433; the value is
+        // envdesc.m_fSunShaftsIntensity, the same number need_to_render_sunshafts()
+        // just tested.
+        CEnvDescriptorMixer* env = g_pGamePersistent->Environment().CurrentEnv;
+        const float intensity[4] = { env->m_fSunShaftsIntensity, 0.f, 0.f, 0.f };
+        bgfx_set_uniform(s_volShaftsIntensity, intensity, 1);
+        // RAY_SAMPLES, the loop count of accum_volumetric_sun.ps:95 and the divisor of
+        // :62/:73. The reference bakes it in from SUN_SHAFTS_QUALITY =
+        // ps_r_sun_shafts (r4.cpp:1352-1359) through the #define ladder at
+        // accum_volumetric_sun.ps:12-21: 1 -> 15, 2 -> 25, 3 -> 30. Those three
+        // numbers, not a fitted one - and note the shader early-returns zero when the
+        // value is 0, i.e. when SUN_SHAFTS_QUALITY is undefined, which is why the
+        // ps_r_sun_shafts > 0 conjunct of the gate is load-bearing and not just a
+        // switch.
+        u32 raySamples = 25;
+        if (ps_r_sun_shafts == 1)
+            raySamples = 15;
+        else if (ps_r_sun_shafts >= 3)
+            raySamples = 30;
+        const float ray[4] = { float(raySamples), 0.f, 0.f, 0.f };
+        bgfx_set_uniform(s_volRaySamples, ray, 1);
+        // screen_res, accum_volumetric_sun.ps:61 - the jitter lookup divides the
+        // texcoord by JITTER_TEXTURE_SIZE (64, :10) and scales by screen_res.x / ResScale.
+        const float screenRes[4] =
+        {
+            float(s_width), float(s_height), 1.f / float(s_width), 1.f / float(s_height),
+        };
+        bgfx_set_uniform(s_volScreenRes, screenRes, 1);
+        // ssfx_volumetric (accum_volumetric_sun.ps:34, :52-55). ResScale = .w divides
+        // both the screen position and the jitter lookup; at the reference default
+        // (xrRender_console.cpp:1404, (0, 0, 1.0, 1.0)) it is 1, i.e. no downscale -
+        // which is also what R4 does at accum_direct.cpp:1092-1093, where .w == 1
+        // leaves the viewport at full resolution.
+        const Fvector4& ssfxVol = ps_ssfx_volumetric;
+        const float ssfx[4] = { ssfxVol.x, ssfxVol.y, ssfxVol.z, ssfxVol.w };
+        bgfx_set_uniform(s_volSsfxVolumetric, ssfx, 1);
+
+        // s_smap = r2_RT_smap_depth, the sun map kShadowView filled (stage 0, the
+        // shadow() comparison sampler of accum_volumetric_sun.ps:29/:101 reduced to a
+        // step() against the sampled depth). s_position = r2_RT_P (stage 1) and
+        // jitter0 (stage 2), both point-sampled exactly as the reference's
+        // smp_nofilter / smp_jitter.
+        const uint64_t pointFlags =
+            BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT;
+        bgfx_set_texture(0, s_volSmapSampler, s_shadowMap, pointFlags);
+        bgfx_set_texture(1, s_volPositionSampler, position, pointFlags);
+        bgfx_set_texture(2, s_volJitterSampler, s_ssaoJitter, pointFlags);
+
+        // accum_direct.cpp:1102-1103 - the min/max element when the reduction ran.
+        // The reduction is the same one the sun accumulator's min/max element keys on
+        // (SunMinmaxPass, :110-111 of UseSunMinmax's own contract), so both agree.
+        const bool minmax = bgfxIsValid(s_volumetricSunMinmaxProgram) && UseSunMinmax();
+        bgfx_submit(kVolumetricAccumView,
+            minmax ? s_volumetricSunMinmaxProgram : s_volumetricSunProgram,
+            0, BGFX_DISCARD_ALL);
+    }
+
+    bool SubmitVolumetricCombine()
+    {
+        bgfx_set_view_frame_buffer(kReservedVolumetricView, s_hdrGeneric0Fb);
+        bgfx_set_view_rect(kReservedVolumetricView, 0, 0, s_width, s_height);
+        // r4_rendertarget_phase_combine.cpp:816-819 - the low/high pair with
+        // HW.pBaseZB, i.e. the same two attachments combine_1 wrote at :143-145. The
+        // port's pair carries no depth, and the pass tests none: R4's own u_setrt
+        // there binds the depth but phase_combine_volumetric never sets a Z func, and
+        // the D3DCOLORWRITEENABLE_RGB mask at :821/:841 (RGB only, alpha preserved) is
+        // the only state the reference changes - both channels are written whole by
+        // gl_FragData, so WRITE_RGB|WRITE_A is the same pixels.
+        bgfx_set_view_clear(kReservedVolumetricView, BGFX_CLEAR_NONE, 0, 1.0f, 0);
+        bgfx_set_view_mode(kReservedVolumetricView, BGFX_VIEW_MODE_SEQUENTIAL);
+        bgfx_set_view_transform(kReservedVolumetricView, Device.mView.m, Device.mProject.m);
+        bgfx_touch(kReservedVolumetricView);
+
+        bgfx_transient_vertex_buffer_t tvb;
+        if (!AllocResolveTriangle(tvb))
+            return false;
+        // No blend: R4's element has no blend arguments (the r_Pass at
+        // phase_combine.cpp:836 goes through the default, blend FALSE) - the pass
+        // OVERWRITES rt_Generic_0 / rt_Generic_1 rather than adding to them.
+        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
+
+        // s_vollight = rt_Generic_2 (stage 0), s_tonemap = r2_RT_luminance_cur
+        // (stage 1), s_position = r2_RT_P (stage 2), s_noise (stage 3).
+        // u_ssfxVolumetric.w divides the lookup (:87), u_screenRes fixes the noise
+        // aspect (:92-93), and u_ppImg / u_ppCg are the CDL the shader's own
+        // color_grading reads (combine_volumetric.ps:24-25, 43-44).
+        bgfx_set_texture(0, s_vollightSampler, s_volumetric, 0);
+        const bgfx_texture_handle_t tonemap = GetTonemapTexture();
+        if (bgfxIsValid(tonemap))
+            bgfx_set_texture(1, s_tonemapSampler, tonemap, 0);
+        const bgfx_texture_handle_t position = GetPositionTexture();
+        if (bgfxIsValid(position))
+            bgfx_set_texture(2, s_positionSampler, position, 0);
+        // The dither the combine subtracts. The reference's own is fx\\fx_noise
+        // (combine_volumetric.ps:8 in this port's transcription); the port's noise
+        // sheets are the ones generate_jitter produces for the sunshafts
+        // (r4_rendertarget.cpp:270-291), which is the same texture family the
+        // reference samples here.
+        if (bgfxIsValid(s_sunshaftsNoiseTex))
+            bgfx_set_texture(3, s_volNoiseSampler, s_sunshaftsNoiseTex, 0);
+        const float screenRes[4] =
+        {
+            float(s_width), float(s_height), 1.f / float(s_width), 1.f / float(s_height),
+        };
+        bgfx_set_uniform(s_volScreenRes, screenRes, 1);
+        const Fvector4& ssfxVol = ps_ssfx_volumetric;
+        const float ssfx[4] = { ssfxVol.x, ssfxVol.y, ssfxVol.z, ssfxVol.w };
+        bgfx_set_uniform(s_volSsfxVolumetric, ssfx, 1);
+        bgfx_submit(kReservedVolumetricView, s_combineVolumetricProgram, 0, BGFX_DISCARD_ALL);
+        return true;
+    }
+
+    // CRenderTarget::phase_combine_volumetric (r4_rendertarget_phase_combine.cpp:
+    // 806-842), reached from :392-393. The whole gate is m_bHasActiveVolumetric, which
+    // VolumetricSunPass() above sets - so the two are on and off together, as in the
+    // reference.
+    bool VolumetricCombinePass()
+    {
+        if (!s_volumetricActive)
+            return false;
+        if (!IsReady() || !bgfxIsValid(s_volumetric) || !bgfxIsValid(s_volumetricFb) ||
+            !bgfxIsValid(s_hdrGeneric0Fb) || !EnsureCombineProgram() ||
+            !EnsureVolumetricPrograms())
+            return false;
+        if (!bgfxIsValid(s_combineVolumetricProgram))
+            return false;
+        // u_ppImg / u_ppCg, the CDL combine_volumetric.ps:43-44 reads. The combine
+        // program created them (EnsureCombineProgram) with the reference's own
+        // defaults, xrRender_console.cpp:411-414, which is where the same values come
+        // from for combine_2_naa_ps.sc - nothing frame-specific feeds them.
+        static const float ppImg[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+        static const float ppCg[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+        bgfx_set_uniform(s_ppImg, ppImg, 1);
+        bgfx_set_uniform(s_ppCg, ppCg, 1);
+        return SubmitVolumetricCombine();
     }
 
     void DestroyRainDrops()
