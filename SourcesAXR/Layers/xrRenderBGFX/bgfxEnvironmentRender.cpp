@@ -28,8 +28,8 @@ extern "C"
 namespace
 {
     // The view id lives in port/bgfxHDR.h (kSkyView, id 8 in the reference frame
-    // order, right after the lighting resolve and the high channel) so the
-    // renderer can order it; this file just uses it.
+    // order, right before combine_1 - r4_rendertarget_phase_combine.cpp:166 / :170
+    // against :299-316) so the renderer can order it; this file just uses it.
     using bgfxHDR::kSkyView;
 
     Fvector3 hbox_verts[24] =
@@ -505,10 +505,10 @@ void bgfxEnvironmentRender::RenderSky(CEnvironment &env)
             bgfx_set_texture(1, s_sky1, mix->sky_b, 0);
             bgfx_set_texture(2, s_skyTonemap, tonemapTex, 0);
             // r4_rendertarget_phase_combine.cpp:154 sets no stencil on the sky and
-            // the clouds, and :178's ">= 1" mask then leaves the sky unlit - which
-            // is exactly what has to happen here, where the sky is a G-buffer writer
-            // instead of a post-combine overlay. So the plane must still read 0 on
-            // every pixel the cube covers.
+            // the clouds, and :178's ">= 1" mask then leaves every sky pixel exactly
+            // as this pass wrote it into rt_Generic_0 / rt_Generic_1 - which is the
+            // whole reason the sky has to stay out of the G-buffer. So the plane must
+            // still read 0 on every pixel the cube covers.
             bgfxHDR::StencilOff();
             bgfx_submit(kSkyView, s_skyProg, 0, BGFX_DISCARD_ALL);
             bgfx_set_transform(s_identityXform, 1);

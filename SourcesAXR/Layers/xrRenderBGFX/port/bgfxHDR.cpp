@@ -4067,7 +4067,18 @@ namespace bgfxHDR
 
         const uint64_t colorFlags = BGFX_TEXTURE_RT | BGFX_TEXTURE_U_CLAMP | BGFX_TEXTURE_V_CLAMP;
         const uint64_t depthFlags = BGFX_TEXTURE_RT;
-        s_hdrColor = bgfx_create_texture_2d(_width, _height, false, 1, s_colorFormat, colorFlags, nullptr, 0);
+        // rt_Color / r2_RT_albedo, G-buffer attachment 0 - 8-bit, the reference's
+        // D3DFMT_A8R8G8B8 (r4_rendertarget.cpp:455 mrtmixdepth, :470 dx10_gbuffer_opt,
+        // :476 the no-fp-blend arm; Anomaly runs the gbuffer_opt path, which is also why
+        // the normal is folded into the position target and only THREE colour
+        // attachments exist - :443 Position 16F, :449 Normal 16F only when
+        // !dx10_gbuffer_opt, :455 albedo 8-bit). It is plain albedo and nothing else:
+        // the only reader is the lighting resolve's s_diffuse tap
+        // (BindLightingTextures below, combine_1.ps:91 / s_diffuse,
+        // blender_combine.cpp:33), and the lit image it used to double as went to
+        // s_hdrLit when the resolve target was split out. The sky stopped writing it
+        // when kSkyView moved to rt_Generic_0 / rt_Generic_1 (see GetSkyFrameBuffer).
+        s_hdrColor = bgfx_create_texture_2d(_width, _height, false, 1, s_genericFormat, colorFlags, nullptr, 0);
         s_hdrPosition = bgfx_create_texture_2d(_width, _height, false, 1, s_positionFormat, colorFlags, nullptr, 0);
         s_hdrGbuf = bgfx_create_texture_2d(_width, _height, false, 1, s_gbufFormat, colorFlags, nullptr, 0);
         s_hdrDepth = bgfx_create_texture_2d(_width, _height, false, 1, s_hdrDepthFormat, depthFlags, nullptr, 0);
@@ -4202,14 +4213,18 @@ namespace bgfxHDR
             DestroyTextures();
             return false;
         }
-        // rt_Generic_0 + rt_Generic_1 (r4_rendertarget_phase_combine.cpp:143-145), the
-        // pair the reference holds for the whole of phase_combine. combine_1 writes
-        // both halves here in one MRT pass (common_functions.h:23-33), the bloom
-        // bright pass reads the high attachment and combine_2 reads the low one -
-        // no depth attachment, because the combine tests nothing: it covers the
-        // whole viewport.
-        bgfx_texture_handle_t genericAttachments[2] = { s_hdrGeneric0, s_hdrHigh };
-        s_hdrGeneric0Fb = bgfx_create_frame_buffer_from_handles(2, genericAttachments, false);
+        // rt_Generic_0 + rt_Generic_1 + the scene depth, i.e. the bgfx twin of
+        // u_setrt(rt_Generic_0, rt_Generic_1, 0, HW.pBaseZB)
+        // (r4_rendertarget_phase_combine.cpp:143-145). The reference holds that one
+        // binding for the whole of the sky + combine_1 block: the sky and the clouds
+        // are drawn into it at :166 / :170 and combine_1 blends over them at :299-316,
+        // with pBaseZB attached for both - it is what the sky's depth test runs
+        // against and what carries the ">= 1" stencil plane combine_1 is masked with
+        // (:178). combine_1 writes both halves here in one MRT pass
+        // (common_functions.h:23-33) and tests nothing, the bloom bright pass reads the
+        // high attachment and combine_2 reads the low one.
+        bgfx_texture_handle_t genericAttachments[3] = { s_hdrGeneric0, s_hdrHigh, s_hdrDepth };
+        s_hdrGeneric0Fb = bgfx_create_frame_buffer_from_handles(3, genericAttachments, false);
         if (!bgfxIsValid(s_hdrGeneric0Fb))
         {
             LogError("[BGFX] Generic low/high framebuffer create failed (%ux%u)", _width, _height);
@@ -8149,7 +8164,25 @@ namespace bgfxHDR
         std::memcpy(tvb.data, vertices, sizeof(vertices));
 
         const float exposure[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
+        // r4_rendertarget_phase_combine.cpp:299-316 renders this pass with the
+        // blend and the mask of blender_combine.cpp:16-18:
+        //   r_Pass(..., TRUE, D3DBLEND_INVSRCALPHA, D3DBLEND_SRCALPHA)
+        //   r_Stencil(TRUE, D3DCMP_LESSEQUAL, 0xff, 0x00) / r_StencilRef(0x01)
+        // and :178 sets the same mask on the state before it. Both are load-bearing
+        // for the sky, which the reference draws into this very pair at :166 / :170:
+        //   * the stencil ("ref <= stencil", i.e. StencilMaskLit) rejects every pixel
+        //     no G-buffer writer covered, which is where the sky's LEQUAL depth test
+        //     left rt_Generic_0 alone - so the combine never overwrites the sky;
+        //   * the blend is src * (1 - skyblend) + dst * skyblend, and skyblend is what
+        //     combine_1.ps:214-215 puts in o.low.a / o.high.a (skyblend = saturate(fog
+        //     * fog), :204). At skyblend 0 the pixel is the pass's own output, and as
+        //     the fog saturates the fogged geometry hands over to what the sky left in
+        //     the target. Without either half the sky cannot survive this pass, which
+        //     is why the port's combine used to be opaque and why kSkyView had to sit
+        //     in the G-buffer block.
+        StencilMaskLit();
+        bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A |
+            BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_INV_SRC_ALPHA, BGFX_STATE_BLEND_SRC_ALPHA), 0);
         bgfx_set_transient_vertex_buffer(0, &tvb, 0, 3);
         SetEnvironmentUniforms();
         bgfx_set_texture(0, s_hdrSampler, GetLitTexture(), 0);
@@ -8157,6 +8190,10 @@ namespace bgfxHDR
         bgfx_set_texture(2, s_positionSampler, GetPositionTexture(), 0);
         bgfx_set_uniform(s_exposure, exposure, 1);
         bgfx_submit(kCombineView, s_combineProgram, 0, BGFX_DISCARD_ALL);
+        // The lit mask is the last stencil state of the sky+combine block: the bloom
+        // chain and everything after it is a full-screen pass that has to run over the
+        // sky pixels the mask just rejected.
+        StencilOff();
         return true;
     }
 
@@ -9724,6 +9761,19 @@ namespace bgfxHDR
     {
         if (bgfxIsValid(s_hdrAlbedoFb))
             return s_hdrAlbedoFb;
+        return BGFX_INVALID_HANDLE;
+    }
+
+    // rt_Generic_0 + rt_Generic_1 + HW.pBaseZB - the binding phase_combine holds
+    // across the sky and combine_1 (r4_rendertarget_phase_combine.cpp:145). Both
+    // halves matter for the sky: sky2.ps:59-60 / sky2_ps.sc:336-337 write o.low AND
+    // o.high = o.low / def_hdr, exactly as the reference does, so a single-output
+    // binding would drop the high channel the bloom bright pass reads
+    // (blender_bloom_build.cpp:18 s_image = r2_RT_generic1).
+    bgfx_frame_buffer_handle_t GetSkyFrameBuffer()
+    {
+        if (bgfxIsValid(s_hdrGeneric0Fb))
+            return s_hdrGeneric0Fb;
         return BGFX_INVALID_HANDLE;
     }
 
