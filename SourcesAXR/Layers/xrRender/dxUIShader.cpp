@@ -9,16 +9,14 @@ static ref_shader& GetCachedUIShader(const char* sh, const char* tex)
     key += "_";
     key += sh;
 
-    if (const auto it = g_UIShadersCache.find(key); it != g_UIShadersCache.end())
-    {
-        return it->second;
-    }
-    else
-    {
-        auto& shader = g_UIShadersCache[key];
+    // A cached entry can hold an empty shader when the first attempt ran before
+    // the shader library was ready; handing that out again leaves the UI drawing
+    // with a null element.
+    auto& shader = g_UIShadersCache[key];
+    if (!shader)
         shader.create(sh, tex);
-        return shader;
-    }
+
+    return shader;
 }
 
 void dxUIShader::Copy(IUIShader&_in)

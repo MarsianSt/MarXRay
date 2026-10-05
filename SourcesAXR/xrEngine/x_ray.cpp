@@ -1,4 +1,4 @@
-﻿//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
 // File: x_ray.cpp
 //
 // Programmers:
@@ -338,6 +338,22 @@ void execUserScript				( )
 	Console->ExecuteScript(Console->ConfigFile);
 }
 
+// Console commands taken from the command line. Both run before the game exists,
+// so they are replayed later: g_deferredStartup from the first rendered frame
+// (the game itself is created there), g_deferredLoad once the level is up and
+// the ALife simulator the "load" command needs is running.
+ENGINE_API char	g_deferredStartup[256] = "";
+ENGINE_API char	g_deferredLoad[256] = "";
+
+// Take the command that follows "-start "/"-load ", up to the next command line
+// switch (a space followed by a dash) - the command itself may contain spaces.
+static void	capture_command		(char* dst, LPCSTR src)
+{
+	strncpy_s						(dst, 256, src, _TRUNCATE);
+	if (char* end = strstr(dst, " -"))
+		*end							= 0;
+}
+
 void Startup()
 {
 	InitSound1		();
@@ -347,11 +363,13 @@ void Startup()
 	// ...command line for auto start
 	{
 		LPCSTR	pStartup			= strstr				(Core.Params,"-start ");
-		if (pStartup)				Console->Execute		(pStartup+1);
+		if (pStartup)
+			capture_command		(g_deferredStartup, pStartup+1);
 	}
 	{
 		LPCSTR	pStartup			= strstr				(Core.Params,"-load ");
-		if (pStartup)				Console->Execute		(pStartup+1);
+		if (pStartup)
+			capture_command		(g_deferredLoad, pStartup+1);
 	}
 
 	// Initialize APP

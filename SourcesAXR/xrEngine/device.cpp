@@ -26,6 +26,7 @@
 
 #include "xrSash.h"
 #include "igame_persistent.h"
+#include "xr_IOConsole.h"
 
 #include "../build_config_defines.h"
 
@@ -37,6 +38,8 @@ ENGINE_API CLoadScreenRenderer load_screen_renderer;
 ENGINE_API bool prefetching_in_progress = false;
 
 ENGINE_API BOOL g_bRendering = FALSE; 
+
+extern ENGINE_API char g_deferredStartup[256]; 
 
 extern BOOL debugSecondVP;
 
@@ -244,6 +247,21 @@ void CRenderDevice::on_idle		()
 	if (!b_is_Ready) {
 		Sleep	(100);
 		return;
+	}
+
+	// "-start <cmd>" was read before the game existed. Wait for the main menu to be
+	// up: the loading screen the command needs does not exist before that.
+	if (g_deferredStartup[0] && IGame_Persistent::IsMainMenuActive())
+	{
+		// A bare "start" gets the single-player default the menu would supply.
+		// The command comes from the command line, where its argument may or may
+		// not have survived parsing.
+		const char*	cmd	= g_deferredStartup;
+		bool			bare	= (0==strncmp(cmd,"start",5)) && (0==strstr(cmd,"client"));
+		const char*	use	= bare ? "start server(single)" : cmd;
+		LogInfo("deferred start: %s", use);
+		Console->Execute(use);
+		g_deferredStartup[0]	= 0;
 	}
 
 	const u64 frameStartTime = TimerGlobal.GetElapsed_ms();
