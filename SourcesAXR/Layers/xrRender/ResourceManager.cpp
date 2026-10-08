@@ -283,18 +283,10 @@ Shader*		CResourceManager::Create	(LPCSTR s_shader,	LPCSTR s_textures,	LPCSTR s_
 		//	TODO: DX10: When all shaders are ready switch to common path
 #ifdef USE_DX11
 		if	(_lua_HasShader(s_shader))
+			return	_lua_Create	(s_shader,s_textures); // Если есть .s шейдер, начнёт его грузить.
+		else								
 		{
-			// The script library can name a shader without defining any of its
-			// elements; _lua_Create then hands back a shader whose E[0] is null
-			// and the caller dereferences it. Fall through to the compiled path
-			// in that case.
-			if (Shader* pLua = _lua_Create(s_shader,s_textures))
-				if (pLua->E[0])
-					return pLua;
-		}
-
-		{
-			Shader* pShader = _cpp_Create	(s_shader,s_textures,s_constants,s_matrices);  // пїЅпїЅпїЅпїЅ .s пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ, пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ
+			Shader* pShader = _cpp_Create	(s_shader,s_textures,s_constants,s_matrices);  // Если .s шейдера нет, создаст новый
 			if (pShader)
 				return pShader;
 			else
@@ -354,7 +346,7 @@ void CResourceManager::DeferredUpload()
 
 	Msg("CResourceManager::DeferredUpload [%s] -> START, size = [%u]", ps_mt_texture_load ? "MT" : "NO MT", m_textures.size());
 
-	// пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ, пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ.
+	// Теперь многопоточная загрузка текстур даёт очень существенный прирост скорости, проверено.
 	if (ps_mt_texture_load)
 		std::for_each(std::execution::par_unseq, m_textures.begin(), m_textures.end(), [](auto& pair) { pair.second->Load(); });
 	else
