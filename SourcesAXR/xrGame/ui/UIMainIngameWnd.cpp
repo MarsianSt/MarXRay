@@ -1,4 +1,4 @@
-#include "stdafx.h"
+﻿#include "stdafx.h"
 
 #include "UIMainIngameWnd.h"
 #include "UIMessagesWindow.h"
@@ -25,12 +25,6 @@
 #include "../game_cl_base.h"
 #include "../Level.h"
 #include "../seniority_hierarchy_holder.h"
-
-#include "../../xrEngine/xr_IOConsole.h"
-
-// Set by Startup() from the command line; executed here because the command
-// needs a running game.
-extern ENGINE_API char g_deferredLoad[256];
 
 #include "../date_time.h"
 #include "../xrServerEntities/xrServer_Objects_ALife_Monsters.h"
@@ -419,16 +413,6 @@ void CUIMainIngameWnd::Init()
 	m_QuickSlotText4				= UIHelper::CreateTextWnd(uiXml, "quick_slot3_text", this);
 
 	HUD_SOUND_ITEM::LoadSound				("maingame_ui", "snd_new_contact", m_contactSnd, SOUND_TYPE_IDLE);
-
-	// "-load <cmd>" is read in Startup, before the game (and therefore the ALife
-	// simulator the command requires) exists. Run it here instead: this runs once
-	// a level is up.
-	if (g_deferredLoad[0])
-	{
-		LogInfo("deferred load: %s", g_deferredLoad);
-		Console->Execute(g_deferredLoad);
-		g_deferredLoad[0]		= 0;
-	}
 }
 
 float UIStaticDiskIO_start_time = 0.0f;
@@ -826,6 +810,7 @@ void CUIMainIngameWnd::SetPickUpItem	(CInventoryItem* PickUpItem)
 void CUIMainIngameWnd::OnConnected()
 {
 	ZoneScoped;
+
 	if (UIZoneMap)
 		UIZoneMap->SetupCurrentMap();
 
