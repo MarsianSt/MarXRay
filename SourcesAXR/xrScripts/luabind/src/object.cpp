@@ -64,13 +64,10 @@ LUABIND_PROXY_ASSIGNMENT_OPERATOR(proxy_array_object)
 
 		void proxy_object::pushvalue() const
 		{
-			assert((m_key.is_valid()) && "you cannot call pushvalue() on an uninitialized object");
-
 			lua_State* L = m_obj->lua_state();
 			m_obj->pushvalue();
 			m_key.get(L);
 			lua_gettable(L, -2);
-			// remove the table and leave the value on top of the stack
 			lua_remove(L, -2);
 		}
 

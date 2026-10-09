@@ -46,7 +46,6 @@ IC	bool compare_safe(const luabind::object &o1 , const luabind::object &o2)
 				if (m_functor) {\
 					VERIFY		(m_functor.is_valid());\
 					if (m_object.is_valid()) {\
-						VERIFY	(m_object.is_valid());\
 						macros_return_operator (m_functor(m_object _5 _6));\
 					}\
 					else\
