@@ -1,4 +1,4 @@
-// xrAsyncLogger.h
+﻿// xrAsyncLogger.h
 #pragma once
 
 #include <string>
@@ -21,10 +21,10 @@ enum class LogLevel {
 
 struct LogMessage {
     LogLevel level;
-    const char* module;   // статический литерал, не удаляем
+    const char* module;   // ╤Б╤В╨░╤В╨╕╤З╨╡╤Б╨║╨╕╨╣ ╨╗╨╕╤В╨╡╤А╨░╨╗, ╨╜╨╡ ╤Г╨┤╨░╨╗╤П╨╡╨╝
     std::string text;
     std::string timestamp;
-    unsigned long thread_id;  // ID потока-отправителя
+    unsigned long thread_id;  // ID ╨┐╨╛╤В╨╛╨║╨░-╨╛╤В╨┐╤А╨░╨▓╨╕╤В╨╡╨╗╤П
 };
 
 class XRCORE_API xrAsyncLogger {
@@ -52,7 +52,7 @@ public:
     void vinerror(const char* module, const char* format, va_list args);
     void vindebug(const char* module, const char* format, va_list args);
 
-    // LogCB support — callback is invoked from writer thread after formatting
+    // LogCB support тАФ callback is invoked from writer thread after formatting
     LogCallback set_log_callback(LogCallback cb);
     LogCallback get_log_callback() const;
 
@@ -61,6 +61,8 @@ public:
 
     // Centralized formatting: [HH:MM:SS.mmm][Level][Module] Message
     static void format_message(const LogMessage& msg, string4096& out);
+
+    void emergency_dump(const char* reason, unsigned long code = 0, const void* addr = nullptr);
 
 private:
     xrAsyncLogger() = default;
@@ -80,14 +82,14 @@ private:
     std::ofstream m_engineFile;
     std::ofstream m_debugFile;
     std::queue<LogMessage> m_queue;
-    std::vector<LogMessage> m_preInitBuffer;  // хранит сообщения до вызова start()
+    std::vector<LogMessage> m_preInitBuffer;  // ╤Е╤А╨░╨╜╨╕╤В ╤Б╨╛╨╛╨▒╤Й╨╡╨╜╨╕╤П ╨┤╨╛ ╨▓╤Л╨╖╨╛╨▓╨░ start()
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::thread m_thread;
     std::atomic<bool> m_running{ false };
     std::atomic<LogCallback> m_logCB{ nullptr };
     bool m_started = false;
-    static constexpr size_t MAX_PREINIT_MSGS = 4096;  // лимит pre-init буфера
+    static constexpr size_t MAX_PREINIT_MSGS = 4096;  // ╨╗╨╕╨╝╨╕╤В pre-init ╨▒╤Г╤Д╨╡╤А╨░
 };
 
 #define VPUSH(a)	((a).x), ((a).y), ((a).z)

@@ -1,4 +1,4 @@
-#define LOG_MODULE "xrAsyncLogger"
+﻿#define LOG_MODULE "xrAsyncLogger"
 
 #include "stdafx.h"
 #include "xrAsyncLogger.h"
@@ -31,7 +31,7 @@ void xrAsyncLogger::start(const char* engineLogPath, const char* debugLogPath) {
     m_thread = std::thread(&xrAsyncLogger::writer_thread, this);
     m_started = true;
 
-    // Сбрасываем pre-init буфер в очередь — ни одно сообщение не потеряно
+    // ╨б╨▒╤А╨░╤Б╤Л╨▓╨░╨╡╨╝ pre-init ╨▒╤Г╤Д╨╡╤А ╨▓ ╨╛╤З╨╡╤А╨╡╨┤╤М тАФ ╨╜╨╕ ╨╛╨┤╨╜╨╛ ╤Б╨╛╨╛╨▒╤Й╨╡╨╜╨╕╨╡ ╨╜╨╡ ╨┐╨╛╤В╨╡╤А╤П╨╜╨╛
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& msg : m_preInitBuffer) {
@@ -89,10 +89,10 @@ void xrAsyncLogger::write_message(const LogMessage& msg) {
     if (m_debugFile.is_open())
         m_debugFile << formatted << std::endl;
 
-    // Feed the status console — fully formatted, same as log file
+    // Feed the status console тАФ fully formatted, same as log file
     CXRStatusConsole::instance().add_line(formatted);
 
-    // Invoke registered callback — fully formatted, same as log file
+    // Invoke registered callback тАФ fully formatted, same as log file
     LogCallback cb = m_logCB.load(std::memory_order_relaxed);
     if (cb)
         cb(formatted);
@@ -148,7 +148,7 @@ void xrAsyncLogger::push_message(LogLevel level, const char* module, const std::
     unsigned long tid = GetCurrentThreadId();
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_started) {
-        // Буферизуем сообщения до инициализации логера
+        // ╨С╤Г╤Д╨╡╤А╨╕╨╖╤Г╨╡╨╝ ╤Б╨╛╨╛╨▒╤Й╨╡╨╜╨╕╤П ╨┤╨╛ ╨╕╨╜╨╕╤Ж╨╕╨░╨╗╨╕╨╖╨░╤Ж╨╕╨╕ ╨╗╨╛╨│╨╡╤А╨░
         if (m_preInitBuffer.size() < MAX_PREINIT_MSGS) {
             m_preInitBuffer.emplace_back(LogMessage{ level, module, text, ts, tid });
         }
@@ -262,7 +262,7 @@ void xrAsyncLogger::initialize_logs(bool no_log) {
         m_thread = std::thread(&xrAsyncLogger::writer_thread, this);
         m_started = true;
 
-        // Сбрасываем pre-init буфер — сообщения, пришедшие до инициализации
+        // ╨б╨▒╤А╨░╤Б╤Л╨▓╨░╨╡╨╝ pre-init ╨▒╤Г╤Д╨╡╤А тАФ ╤Б╨╛╨╛╨▒╤Й╨╡╨╜╨╕╤П, ╨┐╤А╨╕╤И╨╡╨┤╤И╨╕╨╡ ╨┤╨╛ ╨╕╨╜╨╕╤Ж╨╕╨░╨╗╨╕╨╖╨░╤Ж╨╕╨╕
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             for (auto& msg : m_preInitBuffer) {
@@ -287,4 +287,9 @@ void xrAsyncLogger::archive_current_logs() {
 
     std::vector<std::string> files = { m_engineLogPath, m_debugLogPath };
     xrArchiver::compress_files_sequential(archiveDir, fname, files, 3);
+}
+
+void xrAsyncLogger::emergency_dump(const char* reason, unsigned long /*code*/, const void* /*addr*/)
+{
+    flush();
 }
