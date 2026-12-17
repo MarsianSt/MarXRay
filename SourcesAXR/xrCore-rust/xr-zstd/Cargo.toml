@@ -1,0 +1,10 @@
+[package]
+name = "xr-zstd"
+version = "0.1.0"
+edition = "2021"
+description = "Static Zstandard library linked into xr-core"
+links = "xr_zstd"
+build = "build.rs"
+
+[build-dependencies]
+cc = "1.0"

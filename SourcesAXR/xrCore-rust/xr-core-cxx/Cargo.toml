@@ -1,0 +1,17 @@
+[package]
+name = "xr-core-cxx"
+version = "0.1.0"
+edition = "2021"
+description = "cxx bridge between the X-Ray C++ engine and xr-core"
+
+[lib]
+name = "xrCore"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+xr-core = { path = "../xr-core" }
+cxx = "1.0"
+encoding_rs = "0.8"
+
+[build-dependencies]
+cxx-build = "1.0"

@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["xr-core", "xr-core-cxx", "xr-zstd"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
